@@ -25,6 +25,7 @@ mod pt_functions;
 mod ro;
 mod ru;
 mod sr;
+mod th;
 mod tr;
 mod uk;
 mod vi;
@@ -54,10 +55,12 @@ pub enum Language {
     Vi,
     Nl,
     Ro,
+    #[serde(rename = "th")]
+    Th,
 }
 
 impl Language {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::En,
         Self::Es,
         Self::El,
@@ -77,6 +80,7 @@ impl Language {
         Self::Nl,
         Self::Ro,
         Self::Tr,
+        Self::Th,
     ];
 
     /// Every language in the order the switcher lists them: English first (the source language),
@@ -110,7 +114,13 @@ impl Language {
             Self::Vi => "Tiếng Việt",
             Self::Nl => "Nederlands",
             Self::Ro => "Română",
+            Self::Th => "ไทย",
         }
+    }
+
+    /// The language's name as shown to the user, matching [`Self::name`].
+    pub fn display_name(self) -> &'static str {
+        self.name()
     }
 
     /// The language's code, as saved in `ui.json` and taken by `app.language.set`.
@@ -135,6 +145,7 @@ impl Language {
             Self::Vi => "vi",
             Self::Nl => "nl",
             Self::Ro => "ro",
+            Self::Th => "th",
         }
     }
 
@@ -169,6 +180,7 @@ impl Language {
             "vi" => Some(Self::Vi),
             "nl" => Some(Self::Nl),
             "ro" => Some(Self::Ro),
+            "th" => Some(Self::Th),
             _ => None,
         }
     }
@@ -235,6 +247,7 @@ impl Language {
             Self::Vi => vi::translate(text),
             Self::Nl => nl::translate(text),
             Self::Ro => ro::translate(text),
+            Self::Th => th::translate(text),
         }
     }
 
@@ -839,5 +852,50 @@ mod tests {
         let keys: Vec<String> = order[1..].iter().map(|l| name_sort_key(l.name())).collect();
         assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
         assert_eq!(name_sort_key("Čeština"), "cestina");
+    }
+
+    #[test]
+    fn thai_language_roundtrips_and_is_named() {
+        assert_eq!(Language::Th.name(), "ไทย");
+        assert_eq!(Language::Th.display_name(), "ไทย");
+        assert_eq!(Language::Th.code(), "th");
+        let json = serde_json::to_string(&Language::Th).unwrap();
+        assert_eq!(json, "\"th\"");
+        let restored: Language = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, Language::Th);
+        assert_eq!(Language::parse("th"), Some(Language::Th));
+        assert_eq!(Language::from_tag("th-TH"), Some(Language::Th));
+        assert_eq!(Language::from_tag("th_TH"), Some(Language::Th));
+        assert_eq!(Language::from_tag("th_TH.UTF-8"), Some(Language::Th));
+        assert_eq!(Language::Th.tr_tab("Insert"), Language::Th.tr("Insert"));
+    }
+
+    #[test]
+    fn thai_falls_back_to_english_and_has_at_least_a_thousand_keys() {
+        assert_eq!(Language::Th.tr("Not in any catalog|Untranslated"), "Untranslated");
+        assert_eq!(Language::Th.tr("Sheet1!A1"), "Sheet1!A1");
+        let source = include_str!("i18n/th.rs");
+        let mut rows = 0;
+        let mut translated = 0;
+        let mut lines = source.lines().map(str::trim);
+        while let Some(line) = lines.next() {
+            let Some(rest) = line.strip_prefix('"') else { continue };
+            let Some((key, after)) = rest.split_once("\" => ") else { continue };
+            rows += 1;
+            let value = if let Some(value) = after.strip_prefix('"') {
+                value.trim_end_matches(',').trim_end_matches('"')
+            } else if after.starts_with('{') {
+                // rustfmt wraps long rows as `"key" => {\n    "value"\n},`.
+                lines.next().unwrap_or("").trim().trim_end_matches(',').trim_matches('"')
+            } else {
+                panic!("unexpected Thai catalog row: {line}");
+            };
+            assert!(!value.trim().is_empty(), "empty Thai translation for {key:?}");
+            if value != key {
+                translated += 1;
+            }
+        }
+        assert!(rows >= 1000, "Thai catalog has {rows} rows");
+        assert!(translated >= 1000, "Thai catalog has {translated} translated keys");
     }
 }

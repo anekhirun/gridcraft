@@ -53,7 +53,7 @@ pub fn render(catalogs: &BTreeMap<String, BTreeSet<String>>) -> String {
         format!("i18n-report: {} interface strings across {} catalogs; a string a catalog lacks shows in English\n", reference.len(), catalogs.len());
     for (language, keys) in catalogs {
         let missing: Vec<&&String> = reference.iter().filter(|key| !keys.contains(key.as_str())).collect();
-        let _ = writeln!(out, "  {language}: {} missing", missing.len());
+        let _ = writeln!(out, "  {language}: {} keys, {} missing", keys.len(), missing.len());
         list(&mut out, missing.iter().map(|key| key.as_str()), missing.len());
     }
     out
@@ -278,7 +278,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> { None }
 
         let report = render(&BTreeMap::from([("de".to_owned(), de), ("ja".to_owned(), ja)]));
         assert!(report.starts_with("i18n-report: 3 interface strings across 2 catalogs"), "{report}");
-        assert!(report.contains("  de: 1 missing\n      \"Long …\"\n"), "{report}");
-        assert!(report.contains("  ja: 1 missing\n      \"Line\\nbreak \\\"quoted\\\"\"\n"), "{report}");
+        assert!(report.contains("  de: 2 keys, 1 missing\n      \"Long …\"\n"), "{report}");
+        assert!(report.contains("  ja: 2 keys, 1 missing\n      \"Line\\nbreak \\\"quoted\\\"\"\n"), "{report}");
     }
 }
