@@ -21,6 +21,7 @@
 mod arabic;
 mod metrics;
 mod symbol;
+mod thai;
 
 pub use symbol::{symbol_code, symbol_width};
 
@@ -267,7 +268,7 @@ impl Font {
 /// not reordered right to left and holding no bidi controls. A prefix's width is then a running sum.
 pub fn width_is_char_sum(font: Font, text: &str, direction: TextDirection) -> bool {
     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
-    !arabic::shaped(font, text) && arabic::is_logical_order(text, direction)
+    !thai::shaped(font, text) && !arabic::shaped(font, text) && arabic::is_logical_order(text, direction)
 }
 
 /// Width of `text` in points when set in `font` at `size` points.
@@ -280,6 +281,9 @@ pub fn text_width(font: Font, size: f32, text: &str) -> f32 {
 /// Width measured with the same base direction as drawing.
 pub fn text_width_with_direction(font: Font, size: f32, text: &str, direction: TextDirection) -> f32 {
     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
+    if thai::shaped(font, text) {
+        return thai::layout(font, text, direction).map(|layout| layout.width * size / 1000.0).unwrap_or(0.0);
+    }
     if arabic::shaped(font, text) {
         return arabic::layout(font, text, direction).map(|layout| layout.width * size / 1000.0).unwrap_or(0.0);
     }
@@ -632,8 +636,10 @@ pub struct Page {
     refused: u32,
     links: Vec<LinkAnnotation>,
     arabic: arabic::Subset,
+    thai: thai::Subset,
     error: Option<Error>,
     missing_arabic_font: bool,
+    missing_thai_font: bool,
 }
 
 /// Most bytes of content per page before further drawing is dropped (keeps hostile inputs from
@@ -922,6 +928,15 @@ impl Page {
 
     /// Arabic ink extents with an explicit paragraph base direction.
     pub fn text_vertical_extents_with_direction(&mut self, font: Font, size: f32, text: &str, direction: TextDirection) -> Option<(f32, f32)> {
+        if thai::shaped(font, text) {
+            return match thai::vertical_extents(font, text, direction) {
+                Ok((ascent, descent)) => Some((ascent * size / 1000.0, descent * size / 1000.0)),
+                Err(error) => {
+                    self.error.get_or_insert(error);
+                    None
+                }
+            };
+        }
         if !arabic::shaped(font, text) {
             return None;
         }
@@ -961,6 +976,12 @@ impl Page {
         // Clockwise in y-down = counter-clockwise negated in PDF's y-up space.
         let matrix = format!("{} {} {} {} {} {}", n(cs), n(-sn), n(sn), n(cs), n(origin.x), n(self.y(origin.y)));
         let size = size.min(10_000.0);
+        let thai_shaping = thai::shaping(font, text);
+        self.missing_thai_font |= thai_shaping == thai::Shaping::NoFont;
+        if thai_shaping == thai::Shaping::Shaped {
+            self.shaped_thai_text(&matrix, size, font, color, text, direction);
+            return;
+        }
         let shaping = arabic::shaping(font, text);
         self.missing_arabic_font |= shaping == arabic::Shaping::NoFont;
         if shaping == arabic::Shaping::Shaped {
@@ -968,6 +989,31 @@ impl Page {
         } else {
             self.standard_text(&matrix, size, font, color, text, direction);
         }
+    }
+
+    fn shaped_thai_text(&mut self, matrix: &str, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
+        if self.saved.len() >= MAX_SAVE_DEPTH {
+            return;
+        }
+        let body = match self.thai.text(font, text, size, direction) {
+            Ok(body) => body,
+            Err(error) => {
+                self.error.get_or_insert(error);
+                return;
+            }
+        };
+        let ext = self.thai.uses_ext.get(font.index()).copied().unwrap_or(false).then_some(EXT_FONT + font.index());
+        for slot in [Some(font.index()), self.thai.uses_cid.then_some(CID_FONT), ext].into_iter().flatten() {
+            if let Some(f) = self.fonts.get_mut(slot) {
+                *f = true;
+            }
+        }
+        let mut s = format!("q\n{matrix} cm\n");
+        push_rgb(&mut s, color, false);
+        s.push(' ');
+        push_rgb(&mut s, color, true);
+        let _ = write!(s, "\n{body}\nQ");
+        self.text_op(&s);
     }
 
     fn shaped_text(&mut self, matrix: &str, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
@@ -1198,8 +1244,10 @@ impl PdfDoc {
             saved: Vec::new(),
             refused: 0,
             arabic: arabic::Subset::default(),
+            thai: thai::Subset::default(),
             error: None,
             missing_arabic_font: false,
+            missing_thai_font: false,
         });
         let i = self.pages.len() - 1;
         &mut self.pages[i]
@@ -1249,6 +1297,12 @@ impl PdfDoc {
     /// because no Arabic face was found for its weight.
     pub fn missing_arabic_font(&self) -> bool {
         self.pages.iter().any(|page| page.missing_arabic_font)
+    }
+
+    /// Whether some Thai text was set in the standard and CID fonts, which have no Thai glyphs,
+    /// because no Thai face was found for its weight.
+    pub fn missing_thai_font(&self) -> bool {
+        self.pages.iter().any(|page| page.missing_thai_font)
     }
 
     /// Serializes the document. A document without pages gets one blank Letter page.
@@ -1337,7 +1391,8 @@ impl PdfDoc {
         let mut written: HashMap<u64, Vec<(usize, usize, u32)>> = HashMap::new();
         for (pi, ((page, content), links)) in self.pages.iter().zip(contents).zip(page_links).enumerate() {
             let arabic_fonts = page.arabic.write_objects(&mut next, &mut out)?;
-            let page_fonts = format!("{font_dict}{arabic_fonts}");
+            let thai_fonts = page.thai.write_objects(&mut next, &mut out)?;
+            let page_fonts = format!("{font_dict}{arabic_fonts}{thai_fonts}");
             let mut xobjects = String::new();
             for (k, img) in page.images.iter().enumerate() {
                 let known = written.get(&img.hash).and_then(|c| {

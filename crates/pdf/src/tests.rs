@@ -206,6 +206,63 @@ fn widths() {
 }
 
 #[test]
+fn thai_text_is_shaped_with_to_unicode_for_stacked_marks() {
+    if !thai::available() {
+        return;
+    }
+    let text = "น้ำ ผู้ กึ่ง สวัสดี ประเทศไทย";
+    let mut doc = PdfDoc::new();
+    doc.add_page(600.0, 300.0).text(30.0, 70.0, 20.0, Font::Helvetica, [0, 0, 0], text);
+    let pdf = doc.finish().unwrap();
+    check_xref(&pdf).unwrap();
+    assert_eq!(utf16_entry(&pdf, "/ActualText").unwrap(), text);
+    assert!(find(&pdf, b"/Subtype /Type3").is_some(), "Thai is set in Type 3 subsets");
+    assert!(find(&pdf, b"/ToUnicode").is_some());
+    assert!(find(&pdf, b"beginbfchar").is_some());
+    for cluster in ["น้ำ", "ผู้", "กึ่ง", "สวัสดี", "ประเทศไทย"] {
+        let units: String = cluster.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        assert!(find(&pdf, units.as_bytes()).is_some(), "ToUnicode lacks {cluster} ({units})");
+    }
+    assert!(!String::from_utf8_lossy(&pdf).contains(".notdef"));
+    assert!(find(&pdf, b"/UniGB-UTF16-H").is_none(), "Thai is not set in the CJK font");
+}
+
+#[test]
+fn thai_bold_uses_synthetic_bold_stroke() {
+    if !thai::available() {
+        return;
+    }
+    let mut doc = PdfDoc::new();
+    doc.add_page(300.0, 150.0).text(20.0, 60.0, 18.0, Font::HelveticaBold, [0, 0, 0], "น้ำ ผู้ กึ่ง");
+    let pdf = doc.finish().unwrap();
+    check_xref(&pdf).unwrap();
+    let s = String::from_utf8_lossy(&pdf);
+    assert!(s.contains("/Subtype /Type3"));
+    assert!(s.contains(" 1 j\n"), "synthetic bold strokes the glyph outline: {s}");
+    assert!(s.contains("B\n"), "the emboldened glyph fills and strokes");
+    assert!(!s.contains(".notdef"));
+}
+
+#[test]
+fn mixed_thai_and_latin_text_keeps_latin_in_its_standard_font() {
+    if !thai::available() {
+        return;
+    }
+    let text = "สวัสดี ABC 123";
+    let mut doc = PdfDoc::new();
+    doc.add_page(500.0, 200.0).text(20.0, 60.0, 16.0, Font::Helvetica, [0, 0, 0], text);
+    let pdf = doc.finish().unwrap();
+    check_xref(&pdf).unwrap();
+    let s = String::from_utf8_lossy(&pdf);
+    assert!(s.contains("/Subtype /Type3"));
+    assert!(s.contains("/F1 16 Tf"), "Latin run uses the standard face: {s}");
+    assert!(s.contains("( ABC 123) Tj"), "Latin run keeps its text: {s}");
+    assert!(find(&pdf, b"/BaseFont /Helvetica /Encoding /WinAnsiEncoding").is_some());
+    assert!(utf16_entry(&pdf, "/ActualText").unwrap().contains("สวัสดี"));
+    assert!(!s.contains("(?)"));
+}
+
+#[test]
 fn hostile_inputs_never_panic() -> Result<(), Box<dyn Error>> {
     let mut d = PdfDoc::new();
     let p = d.add_page(f32::NAN, -5.0);

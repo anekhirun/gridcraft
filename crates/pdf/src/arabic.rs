@@ -47,14 +47,14 @@ pub(crate) fn needed(text: &str) -> bool {
     text.chars().any(|ch| matches!(ch as u32, 0x0600..=0x06ff | 0x0750..=0x077f | 0x0870..=0x089f | 0x08a0..=0x08ff | 0xfb50..=0xfdff | 0xfe70..=0xfefc | 0x10e60..=0x10e7f | 0x1ee00..=0x1eeff))
 }
 
-fn bold(font: Font) -> bool {
+pub(crate) fn bold(font: Font) -> bool {
     matches!(
         font,
         Font::HelveticaBold | Font::HelveticaBoldOblique | Font::TimesBold | Font::TimesBoldItalic | Font::CourierBold | Font::CourierBoldOblique
     )
 }
 
-fn italic(font: Font) -> bool {
+pub(crate) fn italic(font: Font) -> bool {
     matches!(
         font,
         Font::HelveticaOblique
@@ -115,7 +115,7 @@ fn bundled_match(fonts: &[(&str, &'static [u8])], is_bold: bool) -> Option<&'sta
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn system_font_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn system_font_dirs() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut dirs: Vec<PathBuf> = [
         "/usr/share/fonts/noto",
@@ -144,7 +144,7 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn system_font_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn system_font_dirs() -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
@@ -191,7 +191,7 @@ fn needs_synthetic_bold(name: &str, bytes: &[u8], is_bold: bool) -> bool {
     is_bold && !name.ends_with(":Bold") && !has_weight_axis(bytes)
 }
 
-fn has_weight_axis(bytes: &[u8]) -> bool {
+pub(crate) fn has_weight_axis(bytes: &[u8]) -> bool {
     FontRef::from_index(bytes, 0).is_ok_and(|font| font.axes().iter().any(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght")))
 }
 
