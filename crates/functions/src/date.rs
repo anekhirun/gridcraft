@@ -947,6 +947,17 @@ mod tests {
     }
 
     #[test]
+    fn thai_datevalue_reads_thai_months_digits_and_buddhist_year() {
+        let spec = crate::lookup("DATEVALUE").unwrap();
+        let mut ctx = TestCtx { region: gridcraft_core::region::find("th-TH").unwrap(), ..TestCtx::default() };
+        close(crate::call(spec, &[t("14 ต.ค. 2569")], &mut ctx), d(2026.0, 10.0, 14.0));
+        close(crate::call(spec, &[t("14 ตุลาคม 2569")], &mut ctx), d(2026.0, 10.0, 14.0));
+        close(crate::call(spec, &[t("๑๔ ตุลาคม ๒๕๖๙")], &mut ctx), d(2026.0, 10.0, 14.0));
+        close(crate::call(spec, &[t("14/10/2569")], &mut ctx), d(2026.0, 10.0, 14.0));
+        is_err(crate::call(spec, &[t("31/02/2569")], &mut ctx), CellError::Value);
+    }
+
+    #[test]
     /// Apply regional date order under both 1900 and 1904 workbook calendars.
     fn regional_datevalue_and_timevalue_respect_the_date_system() {
         let date = crate::lookup("DATEVALUE").unwrap();

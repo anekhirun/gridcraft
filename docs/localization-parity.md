@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-18 · **Change:** minor (Polish formula language; earlier: Paste Special's Add and Text to Columns' Comma get their own keys); previously minor (Ukrainian Chart is Діаграма); previously minor (Diagram and Decorative Text labels, Diagram distinct from Chart); previously minor (CJK fallback baseline alignment); previously minor (Arabic bidi display, editing and cell reading direction; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (Arabic font fallback; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (number formats honour the `B1`/`B2` calendar prefixes, checked against Excel; earlier: fill-handle and Home › Fill menu labels in every catalog); previously minor (RaTeX equation parser messages follow the interface language); previously minor (status bar statistics, resize tips, picture-in-cell text, sheet notes, Format Control title, equation errors, Goal Seek and macro toasts follow the interface language); previously minor (Arabic PDF export no longer fails when a character or the Arabic font is missing; Arabic PDF cells keep their reading direction and RTL pages mirror); previously minor (Brazilian Portuguese function help); previously minor (Ukrainian Chart is Діаграма); previously minor (Diagram and Decorative Text labels, Diagram distinct from Chart); previously minor (CJK fallback baseline alignment); previously minor (Arabic bidi display, editing and cell reading direction; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (Arabic font fallback; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (number formats honour the `B1`/`B2` calendar prefixes, checked against Excel; earlier: missing translations are listed by `cargo xtask i18n-report` and never fail a check; Arabic text sorts by its letters, not its vowel marks); previously minor (AutoFit estimates Arabic text width from measured glyph widths); previously minor (missing translations are listed by `cargo xtask i18n-report` and never fail a check; Arabic text sorts by its letters, not its vowel marks) · **Target:** Microsoft Excel (Microsoft 365), Excel for Mac 16.113.4
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-24 · **Change:** minor (Thai region, Buddhist-era years, Thai digits and calendar byte; earlier: Polish formula language; earlier: Paste Special's Add and Text to Columns' Comma get their own keys); previously minor (Ukrainian Chart is Діаграма); previously minor (Diagram and Decorative Text labels, Diagram distinct from Chart); previously minor (CJK fallback baseline alignment); previously minor (Arabic bidi display, editing and cell reading direction; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (Arabic font fallback; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (number formats honour the `B1`/`B2` calendar prefixes, checked against Excel; earlier: fill-handle and Home › Fill menu labels in every catalog); previously minor (RaTeX equation parser messages follow the interface language); previously minor (status bar statistics, resize tips, picture-in-cell text, sheet notes, Format Control title, equation errors, Goal Seek and macro toasts follow the interface language); previously minor (Arabic PDF export no longer fails when a character or the Arabic font is missing; Arabic PDF cells keep their reading direction and RTL pages mirror); previously minor (Brazilian Portuguese function help); previously minor (Ukrainian Chart is Діаграма); previously minor (Diagram and Decorative Text labels, Diagram distinct from Chart); previously minor (CJK fallback baseline alignment); previously minor (Arabic bidi display, editing and cell reading direction; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (Arabic font fallback; missing translations are listed by `cargo xtask i18n-report` and never fail a check); previously minor (number formats honour the `B1`/`B2` calendar prefixes, checked against Excel; earlier: missing translations are listed by `cargo xtask i18n-report` and never fail a check; Arabic text sorts by its letters, not its vowel marks); previously minor (AutoFit estimates Arabic text width from measured glyph widths); previously minor (missing translations are listed by `cargo xtask i18n-report` and never fail a check; Arabic text sorts by its letters, not its vowel marks) · **Target:** Microsoft Excel (Microsoft 365), Excel for Mac 16.113.4
 
 Per-language status against Excel, which ships its UI in dozens of languages (Windows language
 packs cover 100+), with localized function names, argument separators, number and date formats,
@@ -65,8 +65,13 @@ Cell text now uses shared Unicode bidi layout while retaining logical source ind
   in a `B2` section with a weekday and a month name, Excel prints the weekday for
   `mmmm`/`mmmmm` after `ddd`/`dddd`, and the weekday numbered by the month (Saturday from
   month 7) for `ddd`/`dddd` after `mmm`/`mmmm`; a `B2` section showing only the weekday uses
-  the real weekday for serials 0–59 and gives `#VALUE!` for the last days of 9999. Excel's
-  Buddhist-year `b`/`bb`/`bbbb` tokens are not supported.
+  the real weekday for serials 0–59 and gives `#VALUE!` for the last days of 9999. `bb` and
+  `bbbb` show the Buddhist-era year (Gregorian + 543), with or without a locale tag, as Excel
+  documents (`d/m/bbbb` shows 1 January 2000 as `1/1/2543`); other runs of `b` stay text. A
+  Thai locale tag (`[$-th-TH]`, `[$-41E]`, or an LCID such as `D07041E` whose language is Thai)
+  shows Thai month and weekday names (#1233). A tag's Thai numeral byte (`D0`/`0D`, as in
+  `[$-D00041E]` and `[$-D07041E]`) shows Thai digits ๐–๙, and its Buddhist calendar byte `07`
+  makes `yyyy` the Buddhist year too; other languages' tags still show English names.
 - **Desktop number settings.** With no region override, the grid and typed numeric cells use
   the formatting locale, independent of the interface. Windows and macOS use the system's
   decimal and grouping marks; Linux follows the numeric locale (`LC_ALL`, `LC_NUMERIC`, `LANG`),
@@ -92,7 +97,13 @@ Cell text now uses shared Unicode bidi layout while retaining logical source ind
   default is `auto`: the desktop follows the system's regional format, and a session without a
   host region uses en-US. It is independent of UI language and not stored in XLSX. Formula
   names and separators and programmatic input do not follow the region; API input and generic
-  numeric text coercion retain their canonical en-US contracts.
+  numeric text coercion retain their canonical en-US contracts. The Thai region reads Thai
+  digits and four-digit Buddhist-era years in regional date text (`14 ต.ค. 2569` is 14 October
+  2026).
+- **Thai region and number formats.** `Region::TH_TH` (`th-TH`/`th_TH`) uses `d/m/yyyy`, Thai
+  month and weekday names and ฿. Thai locale and extended LCID tags select Thai month/weekday
+  names, `bb`/`bbbb` Buddhist-era years, and the Thai numeral and Buddhist calendar bytes
+  (#5416, #4739, #1233).
 - **en-US formats; formulas en-US outside the formula bar.** Function names, `,` argument
   separator, `.` decimal separator, en-US number and date formats (`crates/numfmt` says "en-US
   only"). Users ask for localized function names and `;` separators (#45). German with localized
@@ -114,7 +125,10 @@ Cell text now uses shared Unicode bidi layout while retaining logical source ind
   month name, Excel prints the weekday for `mmmm`/`mmmmm` after `ddd`/`dddd`, and the weekday
   numbered by the month (Saturday from month 7) for `ddd`/`dddd` after `mmm`/`mmmm`; a `B2`
   section showing only the weekday uses the real weekday for serials 0–59 and gives `#VALUE!`
-  for the last days of 9999. Excel's Buddhist-year `b`/`bb`/`bbbb` tokens are not supported.
+  for the last days of 9999. `bb` and `bbbb` show the Buddhist-era year (Gregorian + 543), with
+  or without a locale tag; a Thai locale tag shows Thai month and weekday names, its Thai numeral
+  byte (`D0`/`0D`) shows Thai digits, and its Buddhist calendar byte `07` makes `yyyy` the
+  Buddhist year (#1233).
 - **Script support.** System-font fallback for CJK, Thai and Hebrew landed in #38 (closes #32;
   #142 is still open pending confirmation). Native CJK fallback also probes Flatpak's read-only
   `/run/host/fonts`, `/run/host/local-fonts` and `/run/host/user-fonts` layouts, so installed
@@ -193,6 +207,7 @@ language (none so far) and of localized function names.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | Thai region (`th-TH`) and Thai/Buddhist number formats: Thai month and weekday names (`[$-th-TH]`, `[$-41E]`, extended LCID), Buddhist-era years (`bb`/`bbbb` and calendar byte `07`), Thai digits (`D0`/`0D`) and Thai regional parsing of Thai digits and Buddhist years (#5416, #4739, #1233) |
 | 2026-11-18 | minor | The fill-handle menus (right-drag menu and Auto Fill Options: Copy Cells, Fill Series, Fill Formatting Only, Fill Without Formatting, Fill Days, Fill Weekdays, Fill Months, Fill Years, and the button's own name) have a row in all 18 non-English catalogs, and Series…, Down and Up from the Home › Fill menu in the nine catalogs that lacked them; the Ukrainian rows that held English are translated. A test fails when one goes missing (#4458). The translations are AI-assisted and not yet reviewed by native speakers |
 | 2026-11-15 | minor | The RaTeX equation parser's messages follow the interface language: its 33 fixed messages are catalog keys, and its 33 messages that carry a piece of the source (a command, token, environment name or count) are read back into templates (`i18n::unfill`) whose translation is filled with the same pieces. A message of another shape, such as RaTeX's internal ones or the chemistry parser's, stays English. 66 new keys in every catalog (#4261) |
 | 2026-11-10 | minor | Ukrainian Chart is `Діаграма`, matching [craft-i18n#211](https://github.com/storytold/craft-i18n/pull/211) and distinct from Diagram (`Схема`) |

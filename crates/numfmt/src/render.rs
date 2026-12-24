@@ -3,10 +3,10 @@
 use std::fmt::Write as _;
 
 use gridcraft_core::DateSystem;
-use gridcraft_core::date::{datetime_from_serial, max_serial};
+use gridcraft_core::date::{DateTime, datetime_from_serial, max_serial};
 use gridcraft_core::region::{Grouping, Region};
 
-use crate::calendar::Calendar;
+use crate::calendar::{Calendar, CalendarDate};
 use crate::decimal::{decimal_digits, fixed, fixed_from_digits};
 use crate::parse::{DatePart, Section, Tok};
 
@@ -37,6 +37,34 @@ impl Out {
         if let Some((_, p)) = &mut self.fill {
             *p += s.len();
         }
+    }
+    /// Rewrites ASCII digits as Thai digits ๐–๙ (U+0E50..U+0E59), keeping a repeat-fill's byte
+    /// position aligned with the longer UTF-8 text.
+    pub(crate) fn thai_digits(&mut self) {
+        if !self.text.bytes().any(|b| b.is_ascii_digit()) {
+            return;
+        }
+        let old_fill = self.fill.take();
+        let mut new_text = String::with_capacity(self.text.len() + self.text.len() / 2);
+        let mut old_idx = 0usize;
+        let mut new_fill = None;
+        for ch in self.text.chars() {
+            if let Some((_, p)) = old_fill
+                && old_idx == p
+            {
+                new_fill = Some(new_text.len());
+            }
+            old_idx += ch.len_utf8();
+            if ch.is_ascii_digit() {
+                new_text.push(char::from_u32(0x0E50 + (ch as u32 - u32::from(b'0'))).unwrap_or(ch));
+            } else {
+                new_text.push(ch);
+            }
+        }
+        if let Some((c, _)) = old_fill {
+            self.fill = Some((c, new_fill.unwrap_or(new_text.len())));
+        }
+        self.text = new_text;
     }
 }
 
@@ -96,6 +124,49 @@ pub(crate) fn render_general(sec: &Section, general: &str) -> Out {
     out
 }
 
+/// Month and weekday names a date section shows: Hijri Arabic names under `B2`, Thai names under
+/// a Thai locale tag (weekdays without the วัน prefix for `dddd`), and otherwise the region's.
+struct DateNames {
+    month_full: &'static str,
+    month_abbr: &'static str,
+    month_initial: &'static str,
+    day_full: &'static str,
+    day_abbr: &'static str,
+}
+
+fn date_names(sec: &Section, hijri: bool, date: &CalendarDate, dt: &DateTime, with_day: bool, region: &Region) -> DateNames {
+    let thai = sec.thai.then(|| gridcraft_core::region::lookup("th-TH"));
+    let month_idx = (date.month as usize).wrapping_sub(1);
+    let weekday = dt.weekday as usize;
+    match (thai, hijri) {
+        (Some(th), false) => {
+            let day = th.weekdays.get(weekday).copied().unwrap_or("");
+            DateNames {
+                month_full: th.month_name(date.month, with_day),
+                month_abbr: th.months_abbr.get(month_idx).copied().unwrap_or(""),
+                month_initial: th.months.get(month_idx).copied().unwrap_or(""),
+                // Excel's Thai locale tag shows the weekday name without the วัน prefix (`พุธ`).
+                day_full: day.strip_prefix("วัน").unwrap_or(day),
+                day_abbr: th.weekdays_abbr.get(weekday).copied().unwrap_or(""),
+            }
+        }
+        (_, true) => DateNames {
+            month_full: date.month_name,
+            month_abbr: date.month_short,
+            month_initial: date.month_name,
+            day_full: date.day_name,
+            day_abbr: date.day_short,
+        },
+        (_, false) => DateNames {
+            month_full: region.month_name(date.month, with_day),
+            month_abbr: region.months_abbr.get(month_idx).copied().unwrap_or(""),
+            month_initial: region.months.get(month_idx).copied().unwrap_or(""),
+            day_full: region.weekdays.get(weekday).copied().unwrap_or(""),
+            day_abbr: region.weekdays_abbr.get(weekday).copied().unwrap_or(""),
+        },
+    }
+}
+
 /// Renders a date/time from the section's tokens (or the region's, for `[$-F800]`) in `calendar`,
 /// the calendar of the section being shown (`B2` shows Hijri dates in its own Arabic names).
 /// Month and day names and AM/PM are the region's. `None` when the serial is outside the
@@ -128,13 +199,7 @@ pub(crate) fn render_date(sec: &Section, calendar: Calendar, v: f64, sys: DateSy
     let hijri = calendar == Calendar::Hijri;
     // A month name next to a day is the form dates use (Russian `1 января`).
     let with_day = sec.toks.iter().any(|t| matches!(t, Tok::Date(DatePart::Day(n)) if *n <= 2));
-    // `B2` shows the Hijri calendar's own Arabic names; otherwise the region names the months and weekdays.
-    let month_idx = (date.month as usize).wrapping_sub(1);
-    let month_full = if hijri { date.month_name } else { region.month_name(date.month, with_day) };
-    let month_abbr = if hijri { date.month_short } else { region.months_abbr.get(month_idx).copied().unwrap_or("") };
-    let month_initial = if hijri { date.month_name } else { region.months.get(month_idx).copied().unwrap_or("") };
-    let day_full = if hijri { date.day_name } else { region.weekdays.get(dt.weekday as usize).copied().unwrap_or("") };
-    let day_abbr = if hijri { date.day_short } else { region.weekdays_abbr.get(dt.weekday as usize).copied().unwrap_or("") };
+    let DateNames { month_full, month_abbr, month_initial, day_full, day_abbr } = date_names(sec, hijri, &date, &dt, with_day, region);
     let mut out = Out::default();
     for t in &sec.toks {
         match t {
@@ -142,7 +207,12 @@ pub(crate) fn render_date(sec: &Section, calendar: Calendar, v: f64, sys: DateSy
                 let text = &mut out.text;
                 match *d {
                     DatePart::Year(n) => {
-                        let _ = if n <= 2 { write!(text, "{:02}", date.year.rem_euclid(100)) } else { write!(text, "{:04}", date.year) };
+                        let year = if sec.buddhist_calendar && !hijri { date.year + 543 } else { date.year };
+                        let _ = if n <= 2 { write!(text, "{:02}", year.rem_euclid(100)) } else { write!(text, "{:04}", year) };
+                    }
+                    DatePart::BuddhistYear(n) => {
+                        let year = i64::from(dt.year) + 543;
+                        let _ = if n <= 2 { write!(text, "{:02}", year.rem_euclid(100)) } else { write!(text, "{year:04}") };
                     }
                     DatePart::Month(n) => match n {
                         1 | 2 => push_padded(text, date.month as i64, n),

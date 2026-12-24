@@ -388,6 +388,9 @@ impl NumberFormat {
         if minus && sec.kind != SecKind::Text && !out.zero {
             out.prepend("-");
         }
+        if sec.thai_digits {
+            out.thai_digits();
+        }
         (Formatted { text: out.text, color: sec.color, fill: out.fill, numeric: true }, false)
     }
 

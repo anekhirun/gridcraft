@@ -9,6 +9,8 @@ const MAX_SECTIONS: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum DatePart {
     Year(u8),
+    /// `bb` or `bbbb`: the year of the Buddhist era (the Gregorian year + 543).
+    BuddhistYear(u8),
     Month(u8),
     Minute(u8),
     Day(u8),
@@ -31,7 +33,7 @@ impl DatePart {
     }
 
     pub(crate) fn is_calendar(self) -> bool {
-        matches!(self, DatePart::Year(_) | DatePart::Month(_) | DatePart::Day(_))
+        matches!(self, DatePart::Year(_) | DatePart::BuddhistYear(_) | DatePart::Month(_) | DatePart::Day(_))
     }
 }
 
@@ -155,6 +157,13 @@ pub(crate) struct Section {
     /// Date sections: has `AM/PM` or `A/P`, so hours show on the 12-hour clock.
     pub ampm: bool,
     pub calendar: Calendar,
+    /// A Thai locale tag (`[$-th-TH]`, `[$-41E]`): month and weekday names are Thai.
+    pub thai: bool,
+    /// A tag whose numeral byte is Thai (`[$-D07041E]`, `[$-D00041E]`): ASCII digits show as ๐–๙.
+    pub thai_digits: bool,
+    /// A tag whose calendar byte is Buddhist (`[$-107041E]`, `[$-D07041E]`): `yyyy` shows the
+    /// Buddhist-era year (Gregorian + 543) too.
+    pub buddhist_calendar: bool,
     /// Excel rejects the whole code because of this section: a `B` and digit that is not a
     /// calendar prefix, or a prefix before a number format (`B20.00`).
     pub invalid: bool,
@@ -282,6 +291,14 @@ fn parse_cond(s: &str) -> Option<Cond> {
     value.is_finite().then_some(Cond { op, value })
 }
 
+/// Locale features a `[$...]` tag asks for.
+#[derive(Clone, Copy, Debug, Default)]
+struct TagFlags {
+    thai: bool,
+    thai_digits: bool,
+    buddhist_calendar: bool,
+}
+
 struct Raw {
     toks: Vec<Tok>,
     color: Option<FormatColor>,
@@ -294,6 +311,7 @@ struct Raw {
     prefix: Option<char>,
     /// An unquoted `B` and digit that is not a calendar prefix: Excel rejects the code.
     invalid: bool,
+    tag: TagFlags,
 }
 
 /// Where a section's body starts: after its leading `[...]` tags, read as `tokenize` reads them.
@@ -313,10 +331,32 @@ fn after_leading_brackets(cs: &[char]) -> (usize, bool) {
     (i, locale)
 }
 
+/// Reads the run of `b`s at `i`: one to four `b`s (1, 2 or 4) are the Buddhist-era year, whatever
+/// the locale; other runs stay text. Returns the run's length.
+fn buddhist_year(cs: &[char], i: usize, toks: &mut Vec<Tok>) -> usize {
+    let n = cs.get(i..).unwrap_or(&[]).iter().take_while(|d| d.eq_ignore_ascii_case(&'b')).count().max(1);
+    if matches!(n, 1 | 2 | 4) {
+        toks.push(Tok::Date(DatePart::BuddhistYear(n as u8)));
+    } else {
+        let run: String = cs.get(i..i + n).unwrap_or(&[]).iter().collect();
+        push_lit(toks, &run);
+    }
+    n
+}
+
 fn tokenize(src: &str) -> Raw {
     let cs: Vec<char> = src.chars().collect();
-    let mut raw =
-        Raw { toks: Vec::new(), color: None, cond: None, currency: false, system: None, calendar: Calendar::Gregorian, prefix: None, invalid: false };
+    let mut raw = Raw {
+        toks: Vec::new(),
+        color: None,
+        cond: None,
+        currency: false,
+        system: None,
+        calendar: Calendar::Gregorian,
+        prefix: None,
+        invalid: false,
+        tag: TagFlags::default(),
+    };
     let toks = &mut raw.toks;
     // With no `]` at or after a `[`, that `[` is a literal; checking this once keeps the scan linear.
     let last_close = cs.iter().rposition(|&c| c == ']');
@@ -342,6 +382,10 @@ fn tokenize(src: &str) -> Raw {
             'B' | 'b' if cs.get(i + 1).is_some_and(char::is_ascii_digit) => {
                 raw.invalid = true;
                 push_lit(toks, c.encode_utf8(&mut [0; 4]));
+            }
+            'B' | 'b' => {
+                i += buddhist_year(&cs, i, toks);
+                continue;
             }
             '"' => {
                 let mut s = String::new();
@@ -389,7 +433,7 @@ fn tokenize(src: &str) -> Raw {
                 let close = if last_close.is_some_and(|l| l > i) { cs.get(i + 1..).and_then(|r| r.iter().position(|&d| d == ']')) } else { None };
                 if let Some(p) = close {
                     let content: String = cs.get(i + 1..i + 1 + p).unwrap_or(&[]).iter().collect();
-                    bracket(&mut raw_parts(toks, &mut raw.color, &mut raw.cond, &mut raw.currency, &mut raw.system), &content);
+                    bracket(&mut raw_parts(toks, &mut raw.color, &mut raw.cond, &mut raw.currency, &mut raw.system, &mut raw.tag), &content);
                     i += p + 2;
                 } else {
                     push_lit(toks, "[");
@@ -480,6 +524,7 @@ struct RawParts<'a> {
     cond: &'a mut Option<Cond>,
     currency: &'a mut bool,
     system: &'a mut Option<System>,
+    tag: &'a mut TagFlags,
 }
 
 /// Bundles the section fields a `[...]` tag can set, so [`bracket`] takes one argument.
@@ -489,8 +534,54 @@ fn raw_parts<'a>(
     cond: &'a mut Option<Cond>,
     currency: &'a mut bool,
     system: &'a mut Option<System>,
+    tag: &'a mut TagFlags,
 ) -> RawParts<'a> {
-    RawParts { toks, color, cond, currency, system }
+    RawParts { toks, color, cond, currency, system, tag }
+}
+
+/// Whether the locale part of a `[$sym-locale]` tag names Thai, directly (`th`, `th-TH`), by
+/// LCID (`41E`), or through an extended LCID (`D07041E`, `D00041E`, `107041E`; `NNCCLLLL` with
+/// NN the numeral byte, CC the calendar byte and LLLL the LCID). Also records the Thai numeral
+/// and Buddhist calendar bytes when present.
+fn locale_tag(locale: &str, p: &mut RawParts<'_>) {
+    let l = locale.trim();
+    if l.is_empty() {
+        return;
+    }
+    let lc = l.to_ascii_lowercase();
+    if lc == "th" || lc.starts_with("th-") || lc.starts_with("th_") {
+        p.tag.thai = true;
+        return;
+    }
+    match l.to_ascii_uppercase().as_str() {
+        "D0" | "0D" => {
+            p.tag.thai_digits = true;
+            return;
+        }
+        "D07" | "0D07" => {
+            p.tag.thai = true;
+            p.tag.thai_digits = true;
+            p.tag.buddhist_calendar = true;
+            return;
+        }
+        _ => {}
+    }
+    if l.len() <= 8
+        && l.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(v) = u32::from_str_radix(l, 16)
+    {
+        if v & 0xFFFF == 0x041E {
+            p.tag.thai = true;
+        }
+        let calendar = (v >> 16) & 0xFF;
+        let numeral = (v >> 24) & 0xFF;
+        if numeral == 0x0D {
+            p.tag.thai_digits = true;
+        }
+        if calendar == 0x07 {
+            p.tag.buddhist_calendar = true;
+        }
+    }
 }
 
 /// Handles the content of a `[...]` tag.
@@ -519,10 +610,13 @@ fn bracket(p: &mut RawParts<'_>, content: &str) {
         _ => {}
     }
     if let Some(body) = content.strip_prefix('$') {
-        let sym = body.split('-').next().unwrap_or("");
+        let (sym, locale) = body.split_once('-').map_or((body, None), |(s, l)| (s, Some(l)));
         if !sym.is_empty() {
             *p.currency = true;
             push_lit(p.toks, sym);
+        }
+        if let Some(locale) = locale {
+            locale_tag(locale, p);
         }
         return;
     }
@@ -546,7 +640,18 @@ fn date_part(t: &Tok) -> Option<DatePart> {
 }
 
 fn analyze(raw: Raw) -> Section {
-    let Raw { toks, color, cond, currency, system, calendar, prefix, invalid } = raw;
+    let Raw { mut toks, color, cond, currency, system, calendar, prefix, invalid, tag } = raw;
+    // A lone `b` in a number section (`0 b`) is text; with no other date part or alongside digits
+    // it stays literal. In a date section (`b`, `d/m/b`) it is the Buddhist year.
+    let lone_b = toks.iter().any(|t| matches!(t, Tok::Date(DatePart::BuddhistYear(1))));
+    let other_date = toks.iter().any(|t| matches!(t, Tok::Date(d) if *d != DatePart::BuddhistYear(1)));
+    if lone_b && !other_date && toks.iter().any(|t| matches!(t, Tok::Digit(_))) {
+        for t in &mut toks {
+            if matches!(t, Tok::Date(DatePart::BuddhistYear(1))) {
+                *t = Tok::Lit("b".into());
+            }
+        }
+    }
     let is_date = system.is_some() || toks.iter().any(|t| matches!(t, Tok::Date(_)));
     let has_general = toks.iter().any(|t| matches!(t, Tok::General));
     let mut sec = Section {
@@ -568,6 +673,9 @@ fn analyze(raw: Raw) -> Section {
         needs_date: false,
         ampm: false,
         calendar,
+        thai: tag.thai,
+        thai_digits: tag.thai_digits,
+        buddhist_calendar: tag.buddhist_calendar,
         invalid,
     };
     if is_date {

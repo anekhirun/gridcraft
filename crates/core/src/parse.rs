@@ -43,10 +43,30 @@ pub fn parse_input_in(s: &str, sys: DateSystem, region: &Region) -> Parsed {
     if let Some(e) = CellError::parse(t) {
         return Parsed { value: Value::Error(e), format: None };
     }
+    let normalized;
+    let t = if is_thai_region(region) {
+        normalized = thai_digits_to_ascii(t);
+        normalized.as_deref().unwrap_or(t)
+    } else {
+        t
+    };
     if let Some((n, f)) = parse_numeric(t, sys, region) {
         return Parsed { value: Value::number(n), format: f };
     }
     Parsed { value: Value::text(s), format: None }
+}
+
+/// True for the Thai regional format, whose dates and numerals Excel writes in Thai.
+fn is_thai_region(region: &Region) -> bool {
+    region.lcid == 0x041E
+}
+
+/// `s` with Thai digits ๐–๙ (U+0E50..U+0E59) written as ASCII digits, `None` when it has none.
+fn thai_digits_to_ascii(s: &str) -> Option<String> {
+    if !s.chars().any(|c| ('\u{0E50}'..='\u{0E59}').contains(&c)) {
+        return None;
+    }
+    Some(s.chars().map(|c| if ('\u{0E50}'..='\u{0E59}').contains(&c) { char::from(b'0' + (c as u32 - 0x0E50) as u8) } else { c }).collect())
 }
 
 /// The canonical spelling of human-entered plain numeric text with regional marks. Validates
@@ -488,6 +508,13 @@ fn full_year(y: i64, digits: usize) -> i64 {
     if digits <= 2 { if y < 30 { 2000 + y } else { 1900 + y } } else { y }
 }
 
+/// A four-digit year typed in the Thai region is a Buddhist-era year from 2443 (1900 CE) up:
+/// 2569 is 2026 CE. Smaller years stay Gregorian, as Excel's Thai date entry reads them.
+fn region_year(y: i64, digits: usize, r: &Region) -> i64 {
+    let year = full_year(y, digits);
+    if is_thai_region(r) && digits >= 3 && (2443..=9999).contains(&year) { year - 543 } else { year }
+}
+
 /// Words that join the parts of a long date in some regions (`25 de septiembre de 2026`).
 fn is_connector(w: &str, r: &Region) -> bool {
     let w = w.to_lowercase();
@@ -516,7 +543,7 @@ fn parse_date(t: &str, sys: DateSystem, r: &Region) -> Option<(f64, &'static str
             // A year-first region typing its own short date keeps the system short date.
             let own = r.date_order == DateOrder::Ymd && t.contains(r.date_sep) && r.date_sep != '-';
             let fmt = if own { "m/d/yyyy" } else { "yyyy-mm-dd" };
-            return valid_ymd(sys, y, m, d).map(|s| (s, fmt));
+            return valid_ymd(sys, region_year(y, 4, r), m, d).map(|s| (s, fmt));
         }
         if let (Some(x), Some(y), Some(z)) = (num(a), num(b), num(c)) {
             let (m, d, yy, ydigits) = match r.date_order {
@@ -524,11 +551,11 @@ fn parse_date(t: &str, sys: DateSystem, r: &Region) -> Option<(f64, &'static str
                 DateOrder::Dmy => (y, x, z, c.len()),
                 DateOrder::Ymd => (y, z, x, a.len()),
             };
-            return valid_ymd(sys, full_year(yy, ydigits), m, d).map(|s| (s, "m/d/yyyy"));
+            return valid_ymd(sys, region_year(yy, ydigits, r), m, d).map(|s| (s, "m/d/yyyy"));
         }
         // 4-Mar-2026
         if let (Some(d), Some(m), Some(y)) = (num(a), month_name(b), num(c)) {
-            return valid_ymd(sys, full_year(y, c.len()), m as i64, d).map(|s| (s, "d-mmm-yy"));
+            return valid_ymd(sys, region_year(y, c.len(), r), m as i64, d).map(|s| (s, "d-mmm-yy"));
         }
     }
     if parts.len() == 2 {
@@ -545,17 +572,17 @@ fn parse_date(t: &str, sys: DateSystem, r: &Region) -> Option<(f64, &'static str
             }
             // month/yyyy (and yyyy/month in year-first regions).
             if b.len() == 4 && (1..=12).contains(&x) {
-                return valid_ymd(sys, y, x, 1).map(|s| (s, "mmm-yy"));
+                return valid_ymd(sys, region_year(y, 4, r), x, 1).map(|s| (s, "mmm-yy"));
             }
             if a.len() == 4 && r.date_order == DateOrder::Ymd && (1..=12).contains(&y) {
-                return valid_ymd(sys, x, y, 1).map(|s| (s, "mmm-yy"));
+                return valid_ymd(sys, region_year(x, 4, r), y, 1).map(|s| (s, "mmm-yy"));
             }
         }
         if let (Some(d), Some(m)) = (num(a), month_name(b)) {
             return valid_ymd(sys, current_year(), m as i64, d).map(|s| (s, "d-mmm"));
         }
         if let (Some(m), Some(y)) = (month_name(a), num(b)) {
-            return valid_ymd(sys, full_year(y, b.len()), m as i64, 1).map(|s| (s, "mmm-yy"));
+            return valid_ymd(sys, region_year(y, b.len(), r), m as i64, 1).map(|s| (s, "mmm-yy"));
         }
     }
     // "Mar 4, 2026" / "March 4 2026" / "4 March 2026" / "25 de septiembre de 2026" / "25. září 2026"
@@ -564,7 +591,7 @@ fn parse_date(t: &str, sys: DateSystem, r: &Region) -> Option<(f64, &'static str
     if let [w0, w1, w2] = words.as_slice() {
         let num_w = |w: &str| if day_dot { num(w.trim_end_matches('.')) } else { num(w) };
         // Two-digit years follow the same 2029 rule as the dashed forms above.
-        let year_w = |w: &str| num_w(w).map(|y| full_year(y, w.trim_end_matches('.').len()));
+        let year_w = |w: &str| num_w(w).map(|y| region_year(y, w.trim_end_matches('.').len(), r));
         if let (Some(m), Some(d), Some(y)) = (month_name(w0), num_w(w1), year_w(w2)) {
             return valid_ymd(sys, y, m as i64, d).map(|s| (s, "d-mmm-yy"));
         }
@@ -1145,6 +1172,20 @@ mod tests {
         assert_eq!(d("en-GB", "Sep 25, 2026"), Value::Number(46290.0));
         assert_eq!(d("de-DE", "25. Sepxx 2026"), Value::text("25. Sepxx 2026"));
         assert_eq!(pin("de-DE", "25-Sep-2026").format, Some("d-mmm-yy"));
+    }
+
+    #[test]
+    fn thai_region_digits_and_buddhist_year() {
+        let p = |s: &str| pin("th-TH", s);
+        assert_eq!(p("14 ต.ค. 2569").value, Value::Number(46309.0));
+        assert_eq!(p("14 ตุลาคม 2569").value, Value::Number(46309.0));
+        assert_eq!(p("14/10/2569").value, Value::Number(46309.0));
+        assert_eq!(p("๑๔ ตุลาคม ๒๕๖๙").value, Value::Number(46309.0));
+        assert_eq!(p("๑๔/๑๐/๒๕๖๙").value, Value::Number(46309.0));
+        assert_eq!(p("๑,๒๓๔.๕๐").value, Value::Number(1234.5));
+        assert_eq!(p("๑,๒๓๔.๕๐").format, Some("#,##0.00"));
+        // Ordinary Gregorian years below the Buddhist range stay as typed.
+        assert_eq!(p("14/10/2026").value, Value::Number(46309.0));
     }
 
     #[test]

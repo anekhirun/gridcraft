@@ -1164,6 +1164,55 @@ fn b2_prefix_renders_hijri_date() {
     assert_eq!(f("B2d/m/yyyy;@", 46314.0), "8/5/1448");
 }
 
+/// #1233: a Thai locale tag shows Thai month and weekday names; `bb` and `bbbb` are the
+/// Buddhist-era year (Gregorian + 543), with or without a tag.
+#[test]
+fn thai_locale_tags_and_buddhist_year() {
+    // Wednesday 14 October 2026 (2569 BE).
+    let day = 46309.0;
+    assert_eq!(f("[$-th-TH]d mmmm yyyy", day), "14 ตุลาคม 2026");
+    assert_eq!(f("[$-th-TH]d mmm bbbb", day), "14 ต.ค. 2569");
+    assert_eq!(f("[$-th-TH]dddd", day), "พุธ");
+    assert_eq!(f("[$-41E]ddd d/m/bb", day), "พ. 14/10/69");
+    assert_eq!(f("[$-41E]d mmmm bbbb;@", 46351.0), "25 พฤศจิกายน 2569");
+    // The year code works without a tag, as Excel documents: 1/1/2000 is 1/1/2543.
+    assert_eq!(f("d/m/bbbb", 36526.0), "1/1/2543");
+    assert_eq!(f("BBBB", 36526.0), "2543");
+    // Other tags keep English names, and the tag's currency symbol still shows.
+    assert_eq!(f("[$-409]mmmm", day), "October");
+    assert_eq!(f("[$-41D]mmmm", day), "October");
+    assert_eq!(f("[$฿-41E]#,##0", 1234.0), "฿1,234");
+    // A lone `b` is still text in a number section; in a date section it is the Buddhist year.
+    assert_eq!(f("0 b", 5.0), "5 b");
+    assert_eq!(f("b", 36526.0), "43");
+    assert_eq!(f("d/m/b", 36526.0), "1/1/43");
+    // Under `B2` the Hijri names win over the tag.
+    assert_eq!(f("B2[$-41E]dddd", 46314.0), "الإثنين");
+}
+
+/// Thai numeral byte `D0` (0D) turns ASCII digits into ๐–๙; the Buddhist calendar byte `07`
+/// makes `yyyy` the Buddhist year too, and `bbbb` is never counted twice.
+#[test]
+fn thai_digits_and_buddhist_calendar_byte() {
+    let day = 46309.0; // 2026-10-14
+    assert_eq!(f("[$-D00041E]#,##0.00", 1234.5), "๑,๒๓๔.๕๐");
+    assert_eq!(f("[$-D07041E]d mmmm bbbb", day), "๑๔ ตุลาคม ๒๕๖๙");
+    assert_eq!(f("[$-107041E]d mmm yyyy", day), "14 ต.ค. 2569");
+    assert_eq!(f("[$-D07041E]d mmm yyyy", day), "๑๔ ต.ค. ๒๕๖๙");
+    assert_eq!(f("[$-D07041E]d/m/bbbb", day), "๑๔/๑๐/๒๕๖๙");
+    assert_eq!(f("[$-D00041E]yyyy-mm-dd", day), "๒๐๒๖-๑๐-๑๔");
+    assert_eq!(f("[$-D00041E]General", 1234.5), "๑๒๓๔.๕");
+    // TEXT() goes through the same paths.
+    assert_eq!(text_function(&Value::Number(1234.5), "[$-D00041E]#,##0.00", S).as_deref(), Ok("๑,๒๓๔.๕๐"));
+    assert_eq!(text_function(&Value::Number(day), "[$-D07041E]d mmmm bbbb", S).as_deref(), Ok("๑๔ ตุลาคม ๒๕๖๙"));
+    assert_eq!(text_function(&Value::Number(day), "[$-th-TH]dddd d mmm bbbb", S).as_deref(), Ok("พุธ 14 ต.ค. 2569"));
+    // Thai digits survive grouping, a minus sign and a repeat fill.
+    assert_eq!(f("[$-D00041E]#,##0.00", -1234.5), "-๑,๒๓๔.๕๐");
+    let filled = full("[$-D00041E]0*x", Value::Number(12.0));
+    assert_eq!(filled.text, "๑๒");
+    assert_eq!(filled.fill, Some(('x', 6)));
+}
+
 /// Under `B2`, Excel shows Arabic weekday names, the full name for `ddd` as well as `dddd`.
 #[test]
 fn b2_prefix_names_weekdays_in_arabic() {
