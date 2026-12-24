@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_xlsx::{
-    CellFormula as CraftFormula, CellValue as CraftValue, FormulaKind as CraftFormulaKind, Row as CraftRow, SheetEntry as CraftSheetEntry,
-    SheetKind as CraftSheetKind, SheetPart as CraftSheetPart, Visibility as CraftVisibility,
+    Cell as CraftCell, CellFormula as CraftFormula, CellValue as CraftValue, Column as CraftColumn, FormulaKind as CraftFormulaKind, Row as CraftRow,
+    SheetEntry as CraftSheetEntry, SheetKind as CraftSheetKind, SheetPart as CraftSheetPart, StringItem as CraftStringItem,
+    Visibility as CraftVisibility,
 };
 use gridcraft_core::date::{serial_from_ymd, time_fraction};
 use gridcraft_core::{CellError, CellRef, DateSystem, MAX_COLS, MAX_ROWS, RangeRef, Value};
@@ -18,7 +19,7 @@ use gridcraft_model::{
 
 use crate::IoError;
 use crate::fmla::{from_file, mentions_dummy_function, unwrap_google_sheets};
-use crate::package::{Rel, craft_error};
+use crate::package::{Rel, StreamZip, craft_error};
 use crate::read::Ctx;
 use crate::styles::read_color;
 use crate::tables::{col_width_to_px, paper_name, pt_to_px, px_to_col_width};
@@ -239,29 +240,54 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         visibility: CraftVisibility::Visible,
         part: Some(part.to_string()),
     };
-    let prev_warnings = cx.pkg.craft_mut().warnings().len();
+    let prev_warnings = cx.pkg.craft_mut()?.warnings().len();
+    let (cells_before, warnings_before, legacy_before) = (cx.cells, cx.report.warnings.len(), cx.legacy_formulas.len());
     let mut remaining_cells = MAX_CELLS.saturating_sub(cx.cells);
-    let mut rows = Vec::new();
-    let sheet_part = cx
-        .pkg
-        .craft_mut()
-        .sheet(&entry, |row| {
+    let mut total_cells: u64 = 0;
+    // Worksheets past the buffered cap stream row by row from the zip inflate (RFC-0138)
+    // instead of asking `craft-xlsx` to read the whole part into memory.
+    let stream_worksheet = cx.pkg.part_size(part).is_some_and(|size| size > crate::package::worksheet_buffer_limit());
+    let sheet_part = if stream_worksheet {
+        let mut stream = cx.pkg.take_stream()?;
+        let read = read_sheet_streamed(&mut stream, cx, part, name, &mut sheet, &mut st, &mut remaining_cells);
+        cx.pkg.put_stream(stream);
+        let (sheet_part, cells) = read?;
+        total_cells = cells;
+        sheet_part
+    } else {
+        // Rows go into the sheet as they are read: keeping every craft row until the end doubled the
+        // memory of a big sheet while it opened. A sheet found damaged afterwards puts back what it
+        // charged.
+        let mut row_error: Option<IoError> = None;
+        let mut craft = cx.pkg.take_craft().ok_or_else(|| IoError::Format("the sheet package is in use".into()))?;
+        let read = craft.sheet(&entry, |row| {
             let n = row.cells.len() as u64;
             if n > remaining_cells {
                 return Err(craft_xlsx::Error::TooLarge(format!("the workbook has more than {MAX_CELLS} cells")));
             }
             remaining_cells -= n;
-            rows.push(row);
+            total_cells += n;
+            if let Err(e) = read_craft_row(cx, &mut sheet, &mut st, &row) {
+                row_error = Some(craft_error(e));
+                return Err(craft_xlsx::Error::Invalid("row".into()));
+            }
             Ok(())
-        })
-        .map_err(|e| match e {
+        });
+        cx.pkg.put_craft(craft);
+        if let Some(e) = row_error {
+            return Err(e);
+        }
+        read.map_err(|e| match e {
             craft_xlsx::Error::TooLarge(m) if m.contains("XML") || m.contains("node") || m.contains("nested") => {
                 IoError::Format(format!("sheet \"{name}\" is damaged ({m})"))
             }
             other => craft_error(other),
-        })?;
-    let total_cells: u64 = rows.iter().map(|r| r.cells.len() as u64).sum();
+        })?
+    };
     if sheet_part.dropped_cells > 0 && sheet_part.dropped_cells.saturating_add(total_cells) > crate::xml::MAX_XML_NODES as u64 {
+        cx.cells = cells_before;
+        cx.report.warnings.truncate(warnings_before);
+        cx.legacy_formulas.truncate(legacy_before);
         cx.warn(format!("sheet \"{name}\" is damaged: more than {} cells", crate::xml::MAX_XML_NODES));
         return Ok((Sheet::new(name), Default::default()));
     }
@@ -269,11 +295,8 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     if too_many_merges {
         cx.warn(format!("sheet \"{name}\" is damaged: more than {} merge cells", crate::xml::MAX_XML_NODES));
     }
-    for row in &rows {
-        read_craft_row(cx, &mut sheet, &mut st, row).map_err(craft_error)?;
-    }
     charge_cells(cx, sheet_part.dropped_cells)?;
-    let new_warnings: Vec<String> = cx.pkg.craft_mut().warnings().get(prev_warnings..).unwrap_or_default().to_vec();
+    let new_warnings: Vec<String> = cx.pkg.craft_mut()?.warnings().get(prev_warnings..).unwrap_or_default().to_vec();
     for w in new_warnings {
         cx.warn(w);
     }
@@ -290,6 +313,249 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         cx.google_sheets_fallbacks.record_sheet(&sheet, known);
     }
     Ok((sheet, read_controls))
+}
+
+/// Attributes of a `craft-xlsx` row, so the streaming row converter matches its `RowReader`.
+const CRAFT_ROW_ATTRS: &[&str] = &["r", "spans", "ht", "customHeight", "hidden", "outlineLevel", "collapsed", "s", "customFormat"];
+
+/// Converts streamed worksheet rows one at a time into `craft-xlsx` rows and into the model as they
+/// arrive, mirroring `craft-xlsx`'s row reader for worksheets over the buffered cap.
+#[derive(Default)]
+struct StreamRows {
+    next_row: u32,
+    rows: u64,
+    dropped: u64,
+    dropped_cells: u64,
+}
+
+impl StreamRows {
+    /// `None` for a row outside the grid (counted in `dropped`).
+    fn row(&mut self, e: &El) -> Option<CraftRow> {
+        self.rows += 1;
+        let index = match e.attr_u32("r") {
+            Some(r) if (1..=MAX_ROWS).contains(&r) => r - 1,
+            Some(_) => {
+                self.dropped += 1;
+                self.dropped_cells += e.children.iter().filter(|c| c.name == "c").count() as u64;
+                return None;
+            }
+            None if self.next_row < MAX_ROWS => self.next_row,
+            None => {
+                self.dropped += 1;
+                self.dropped_cells += e.children.iter().filter(|c| c.name == "c").count() as u64;
+                return None;
+            }
+        };
+        self.next_row = index + 1;
+        let mut row = CraftRow {
+            index,
+            height: e.attr_f64("ht"),
+            custom_height: e.flag("customHeight", false),
+            hidden: e.flag("hidden", false),
+            outline_level: e.attr_u32("outlineLevel").unwrap_or(0).min(7) as u8,
+            collapsed: e.flag("collapsed", false),
+            style: if e.flag("customFormat", false) { e.attr_u32("s") } else { None },
+            cells: Vec::new(),
+            attrs: e.attrs.iter().filter(|(k, _)| !CRAFT_ROW_ATTRS.contains(&k.as_str())).cloned().collect(),
+        };
+        let mut next_col = 0u32;
+        for c in e.children.iter().filter(|c| c.name == "c") {
+            let at = match c.attr("r") {
+                Some(a) => match craft_xlsx::CellRef::parse(a.trim()) {
+                    Some(p) => p,
+                    None => {
+                        self.dropped += 1;
+                        self.dropped_cells += 1;
+                        continue;
+                    }
+                },
+                None if next_col < MAX_COLS => craft_xlsx::CellRef::new(index, next_col),
+                None => {
+                    self.dropped += 1;
+                    self.dropped_cells += 1;
+                    continue;
+                }
+            };
+            next_col = at.col + 1;
+            row.cells.push(stream_cell(c, at));
+        }
+        Some(row)
+    }
+}
+
+fn stream_cell(c: &El, at: craft_xlsx::CellRef) -> CraftCell {
+    let v = c.child("v").map(|v| v.text.clone());
+    let v = v.as_deref();
+    let value = match c.attr("t").unwrap_or("n") {
+        "s" => match v.map(str::trim) {
+            Some(t) => t.parse().map_or_else(|_| CraftValue::Invalid(t.to_string()), CraftValue::Shared),
+            None => CraftValue::Empty,
+        },
+        "str" => v.map_or(CraftValue::Empty, |v| CraftValue::Text(craft_xlsx::decode_xstring(v).into())),
+        "inlineStr" => match c.child("is") {
+            Some(is) => CraftValue::Inline(CraftStringItem { text: crate::xml::rich_text(is).into(), ..Default::default() }),
+            None => v.map_or(CraftValue::Empty, |v| CraftValue::Text(craft_xlsx::decode_xstring(v).into())),
+        },
+        "b" => v.map_or(CraftValue::Empty, |v| CraftValue::Bool(matches!(v.trim(), "1" | "true" | "TRUE"))),
+        "e" => v.map_or(CraftValue::Empty, |v| CraftValue::Error(craft_xlsx::CellError::parse(v.trim()).unwrap_or(craft_xlsx::CellError::Value))),
+        "d" => match v.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(d) => CraftValue::Date(d.to_string()),
+            None => CraftValue::Empty,
+        },
+        _ => match v.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(t) => match t.parse::<f64>() {
+                Ok(n) if n.is_finite() => CraftValue::Number(if n == 0.0 { 0.0 } else { n }),
+                _ => CraftValue::Invalid(t.to_string()),
+            },
+            None => CraftValue::Empty,
+        },
+    };
+    let formula = c.child("f").map(|f| CraftFormula {
+        kind: match f.attr("t") {
+            Some("shared") => CraftFormulaKind::Shared,
+            Some("array") => CraftFormulaKind::Array,
+            Some("dataTable") => CraftFormulaKind::DataTable,
+            _ => CraftFormulaKind::Normal,
+        },
+        text: f.text.trim().to_string(),
+        shared_index: f.attr_u32("si"),
+        range: f.attr("ref").and_then(craft_xlsx::Range::parse),
+        attrs: f.attrs.clone(),
+    });
+    CraftCell {
+        at,
+        style: c.attr_u32("s").unwrap_or(0),
+        value,
+        formula,
+        value_metadata: c.attr_u32("vm"),
+        cell_metadata: c.attr_u32("cm"),
+        phonetic: c.flag("ph", false),
+    }
+}
+
+fn to_craft_el(e: &El) -> craft_xml::El {
+    let mut out = craft_xml::El {
+        name: e.name.clone(),
+        attrs: e.attrs.clone(),
+        children: e.children.iter().map(|c| craft_xml::Node::El(to_craft_el(c))).collect(),
+    };
+    if !e.text.is_empty() {
+        out.children.push(craft_xml::Node::Text(e.text.clone()));
+    }
+    out
+}
+
+/// Streams a worksheet part past the buffered cap from the zip inflate: each `<row>` is converted
+/// and placed into the sheet as it arrives, never collected into a `Vec<Row>` or whole XML tree.
+fn read_sheet_streamed(
+    stream: &mut StreamZip<'_>,
+    cx: &mut Ctx<'_>,
+    part: &str,
+    name: &str,
+    sheet: &mut Sheet,
+    st: &mut RowState,
+    remaining_cells: &mut u64,
+) -> Result<(CraftSheetPart, u64), IoError> {
+    let mut rows = StreamRows::default();
+    let mut total_cells: u64 = 0;
+    let parsed = {
+        let mut each = |row_el: El| -> Result<(), IoError> {
+            if let Some(row) = rows.row(&row_el) {
+                let n = row.cells.len() as u64;
+                if n > *remaining_cells {
+                    return Err(IoError::TooLarge(format!("the workbook has more than {MAX_CELLS} cells")));
+                }
+                *remaining_cells -= n;
+                total_cells += n;
+                read_craft_row(cx, sheet, st, &row).map_err(craft_error)?;
+            }
+            Ok(())
+        };
+        stream.parse_xml_streaming(part, xml::Streaming { split: &["row"], children: &[("c", usize::MAX)] }, &mut each)?
+    };
+    let Some(parsed) = parsed else { return Err(IoError::Format(format!("missing part {part}"))) };
+    let (root, damaged) = match parsed {
+        Ok(streamed) => (streamed.root, None),
+        Err(failure) => {
+            if let IoError::TooLarge(_) = &failure.error {
+                return Err(failure.error);
+            }
+            let damaged = failure.error.to_string();
+            cx.warn(format!("sheet \"{name}\" is damaged ({damaged}); kept {} rows", rows.rows));
+            (El::default(), Some(damaged))
+        }
+    };
+    let rels = cx.pkg.craft_mut()?.rels(part).map_err(craft_error)?;
+    let mut columns = Vec::new();
+    if let Some(cols) = root.child("cols") {
+        for c in cols.children.iter().filter(|c| c.name == "col") {
+            let (Some(min), Some(max)) = (c.attr_u32("min"), c.attr_u32("max")) else { continue };
+            if min == 0 || min > MAX_COLS || max < min {
+                continue;
+            }
+            columns.push(CraftColumn {
+                first: min - 1,
+                last: max.min(MAX_COLS) - 1,
+                width: c.attr_f64("width"),
+                custom_width: c.flag("customWidth", false),
+                best_fit: c.flag("bestFit", false),
+                hidden: c.flag("hidden", false),
+                outline_level: c.attr_u32("outlineLevel").unwrap_or(0).min(7) as u8,
+                collapsed: c.flag("collapsed", false),
+                style: c.attr_u32("style"),
+            });
+        }
+    }
+    let mut merges = Vec::new();
+    if let Some(m) = root.child("mergeCells") {
+        merges.extend(
+            m.children
+                .iter()
+                .filter(|c| c.name == "mergeCell")
+                .filter_map(|c| c.attr("ref").and_then(craft_xlsx::Range::parse))
+                .filter(|r| !r.is_single()),
+        );
+    }
+    if root.children.iter().any(|c| {
+        matches!(
+            c.name.as_str(),
+            "sheetViews"
+                | "sheetFormatPr"
+                | "conditionalFormatting"
+                | "dataValidations"
+                | "hyperlinks"
+                | "printOptions"
+                | "pageMargins"
+                | "pageSetup"
+                | "headerFooter"
+                | "rowBreaks"
+                | "colBreaks"
+                | "autoFilter"
+                | "tableParts"
+                | "drawing"
+                | "legacyDrawing"
+        )
+    }) {
+        cx.warn(format!(
+            "sheet \"{name}\": streamed past {} bytes; sheet view/format/validation/drawing properties were not kept",
+            crate::package::WORKSHEET_BUFFER_LIMIT
+        ));
+    }
+    Ok((
+        CraftSheetPart {
+            part: part.to_string(),
+            root: to_craft_el(&root),
+            rels,
+            columns,
+            merges,
+            rows: rows.rows,
+            dropped: rows.dropped,
+            dropped_cells: rows.dropped_cells,
+            damaged,
+            features: Default::default(),
+        },
+        total_cells,
+    ))
 }
 
 fn apply_craft_sheet_part(
@@ -427,14 +693,14 @@ fn apply_craft_sheet_part(
 }
 
 fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
-    let tables = cx.pkg.craft_mut().tables(sp).map_err(craft_error)?;
+    let tables = cx.pkg.craft_mut()?.tables(sp).map_err(craft_error)?;
     for (part, t) in tables {
         let mut model = parts::from_craft_table(cx, &t);
         parts::read_query_table(cx, &part, &t, &mut model);
         model.id = cx.next_object_id();
         sheet.tables.push(model);
     }
-    if let Some(comments) = cx.pkg.craft_mut().comments(sp).map_err(craft_error)? {
+    if let Some(comments) = cx.pkg.craft_mut()?.comments(sp).map_err(craft_error)? {
         parts::apply_craft_comments(&comments, sheet);
     }
     for rel in rels.iter().filter(|r| r.kind == "threadedComment") {
@@ -443,7 +709,7 @@ fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Re
         }
     }
     if !sheet.comments.is_empty() {
-        match cx.pkg.craft_mut().note_shapes(sp) {
+        match cx.pkg.craft_mut()?.note_shapes(sp) {
             Ok(shapes) => parts::apply_craft_note_shapes(&shapes, sheet),
             Err(e) => cx.warn(format!("sheet \"{}\": note drawing could not be read ({e})", sheet.name)),
         }

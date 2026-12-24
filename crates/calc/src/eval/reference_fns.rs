@@ -279,7 +279,15 @@ impl<'h> Evaluator<'h> {
             let horizontal = l.range.height() == 1 && l.range.width() > 1;
             let same_len = if vertical { r.range.height() == l.range.height() } else { r.range.width() == l.range.width() };
             if !matches!(key, Value::Array(_)) && (vertical || horizontal) && same_len {
-                let mut xargs = vec![Arg::val(key), Arg::reference(self.area_value(&l))];
+                let materialized = self.read_range(&l);
+                let cells = u64::from(materialized.height()) * u64::from(materialized.width());
+                let values = self.area_value(&l);
+                let look_arg = if cells <= crate::eval::MAX_CELLS {
+                    Arg::reference(values).at(gridcraft_functions::LookupOrigin { sheet: l.sheet, range: materialized })
+                } else {
+                    Arg::reference(values)
+                };
+                let mut xargs = vec![Arg::val(key), look_arg];
                 // An empty match_mode before a given search_mode is the default (0), not the end.
                 let given = |i: usize| args.get(i).is_some_and(|e| !matches!(e, Expr::Missing));
                 let last = if given(5) {
@@ -295,7 +303,7 @@ impl<'h> Evaluator<'h> {
                         Some(e) => {
                             let value = self.value(e);
                             let blank_value = value == Value::Empty;
-                            xargs.push(Arg { value, from_ref: false, blank_value });
+                            xargs.push(Arg { value, from_ref: false, blank_value, origin: None });
                         }
                     }
                 }

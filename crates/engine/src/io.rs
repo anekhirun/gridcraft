@@ -444,11 +444,13 @@ fn normalize_json_calculation_settings(name: &str, calc: &mut CalcSettings, warn
 /// per-part limit: the sizes, why the limit is there, and what gets the data in. The limit is
 /// per part, so smaller sheets fit; the shared strings are one part for every sheet, so only a
 /// CSV, which has no parts, helps there.
-/// Shared strings stream to 2 GB. Worksheets go through craft-xlsx and stop at the kept-part cap,
-/// as does every other part. A UTF-16 shared-string part is buffered and still stops at that
-/// smaller cap; the part name does not say which encoding was used.
+/// Shared strings and worksheets stream to 2 GB: rows past the 512 MiB buffered cap are decoded
+/// from the inflate without retaining the part. Every other part stops at the kept-part cap. A
+/// UTF-16 part is buffered and still stops at that smaller cap; the part name does not say which
+/// encoding was used.
 fn part_byte_cap(part: &str) -> u64 {
-    if part.to_ascii_lowercase().contains("sharedstrings") { gridcraft_xlsx::MAX_STREAM_PART } else { gridcraft_xlsx::MAX_PART }
+    let lower = part.to_ascii_lowercase();
+    if lower.contains("sharedstrings") || lower.contains("worksheets/") { gridcraft_xlsx::MAX_STREAM_PART } else { gridcraft_xlsx::MAX_PART }
 }
 
 fn part_too_large_message(name: &str, part: &str, size: u64) -> String {

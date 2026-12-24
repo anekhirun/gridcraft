@@ -13,6 +13,7 @@ use gridcraft_model::Workbook;
 
 mod array;
 mod call;
+mod criteria;
 mod format;
 mod lambda;
 mod reference_fns;
@@ -316,6 +317,23 @@ pub trait Host {
     fn visit_range(&mut self, _sheet: usize, _range: RangeRef, _f: &mut dyn FnMut(&Value) -> bool) -> bool {
         false
     }
+    /// A scalar constant, only when reading it cannot calculate a formula or observe a spill.
+    fn constant_value(&self, _area: Area) -> Option<Value> {
+        None
+    }
+    /// Optional pass-local text criteria index; hosts decline formula/spill/iterative ranges.
+    fn text_criteria_index(&mut self, _range: Area, _target: Area) -> Option<Arc<gridcraft_functions::TextCriteriaIndex>> {
+        None
+    }
+    /// Optional pass-local exact-match lookup index for the lookup vector `part` of `origin`.
+    fn lookup_index(
+        &mut self,
+        _origin: gridcraft_functions::LookupOrigin,
+        _part: gridcraft_functions::LookupPart,
+        _values: &[Value],
+    ) -> Option<Arc<gridcraft_functions::LookupIndex>> {
+        None
+    }
     /// `(sum, count)` of the numbers in a block that holds nothing but constants (no formula,
     /// error or spilled value), added row-major from `0.0` exactly as `visit_range` would hand
     /// them over. `None`: the block isn't like that, or this host can't tell.
@@ -447,6 +465,14 @@ impl Ctx for FnCtx<'_, '_> {
             Value::Array(a) if a.data.len() != 1 => Value::Error(CellError::Calc),
             v => v.scalar(),
         })
+    }
+    fn lookup_index(
+        &mut self,
+        origin: gridcraft_functions::LookupOrigin,
+        part: gridcraft_functions::LookupPart,
+        values: &[Value],
+    ) -> Option<Arc<gridcraft_functions::LookupIndex>> {
+        self.ev.host.lookup_index(origin, part, values)
     }
 }
 
@@ -598,16 +624,27 @@ impl<'h> Evaluator<'h> {
         }
         // A reference keeps its size, so the array has its shape and its blanks count
         // (`=A1:A10`, `SUMPRODUCT(--(A1:A10=""))`).
-        let range = self.read_range(a);
+        let range = match self.materialized_area(a) {
+            Ok(area) => area.range,
+            Err(e) => return Value::Error(e),
+        };
         let (h, w) = (range.height() as usize, range.width() as usize);
-        if (h as u64) * (w as u64) > MAX_CELLS {
-            return Value::Error(CellError::Num);
-        }
         if !self.spend((h as u64) * (w as u64)) {
             return Value::Error(CellError::Calc);
         }
         let data = self.host.range_values(a.sheet, range);
         Array::new(h, w, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))
+    }
+
+    /// The exact area the normal array path reads, including its used-range trimming and cap.
+    fn materialized_area(&mut self, a: &Area) -> Result<Area, CellError> {
+        // A reference keeps its size, so the array has its shape and its blanks count
+        // (`=A1:A10`, `SUMPRODUCT(--(A1:A10=""))`).
+        let range = self.read_range(a);
+        if u64::from(range.height()) * u64::from(range.width()) > MAX_CELLS {
+            return Err(CellError::Num);
+        }
+        Ok(Area { sheet: a.sheet, range })
     }
 
     /// The block that reading `a` gives: `a` itself, or when it is large (or runs to the sheet's

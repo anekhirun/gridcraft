@@ -79,7 +79,9 @@ pub(crate) mod stat;
 pub(crate) mod text;
 pub(crate) mod util;
 
+pub use criteria::TextCriteriaIndex;
 pub use ets::Timeline;
+pub use lookup::{LookupIndex, LookupOrigin, LookupPart};
 pub use stat::{aggregate_values, aggregate_values_k};
 
 /// The numbers `SUM` adds from `args`, in order, with its coercion and error rules: numbers in a
@@ -97,16 +99,24 @@ pub struct Arg {
     /// A written argument whose value came out blank (a lookup of an empty cell): given, not
     /// omitted, although its value is `Value::Empty`.
     pub blank_value: bool,
+    /// The workbook range this reference argument was read from, when the host can identify it.
+    /// Used to cache exact-match lookup indexes per range for the pass.
+    pub origin: Option<LookupOrigin>,
 }
 
 impl Arg {
     /// A literal (non-reference) argument.
     pub fn val(value: impl Into<Value>) -> Arg {
-        Arg { value: value.into(), from_ref: false, blank_value: false }
+        Arg { value: value.into(), from_ref: false, blank_value: false, origin: None }
     }
     /// An argument that came from a cell or range reference.
     pub fn reference(value: impl Into<Value>) -> Arg {
-        Arg { value: value.into(), from_ref: true, blank_value: false }
+        Arg { value: value.into(), from_ref: true, blank_value: false, origin: None }
+    }
+    /// The same argument tagged with the range it was read from.
+    pub fn at(mut self, origin: LookupOrigin) -> Arg {
+        self.origin = Some(origin);
+        self
     }
 }
 
@@ -141,6 +151,12 @@ pub trait Ctx {
     /// Calls that LAMBDA with `arg` (one group's values) and returns its single result; `None` when
     /// there is no lambda.
     fn call_lambda(&mut self, _arg: Value) -> Option<Value> {
+        None
+    }
+    /// A pass-local exact-match index for the lookup vector `part` of the reference `origin`, built
+    /// from `values` on first use and reused while the workbook stays unchanged. `None` lets the
+    /// function build one for this call only (or scan).
+    fn lookup_index(&mut self, _origin: LookupOrigin, _part: LookupPart, _values: &[Value]) -> Option<std::sync::Arc<LookupIndex>> {
         None
     }
 }

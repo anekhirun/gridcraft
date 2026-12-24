@@ -1227,19 +1227,15 @@ fn a_part_over_the_size_limit_says_how_to_get_the_data_in() {
     let mut wb = Workbook::new();
     wb.sheet_mut(0).unwrap().set_value(CellRef::new(0, 0), gridcraft_core::Value::text("big"));
     let package = save_bytes(&wb, "big.xlsx").unwrap();
-    // 515 MB is over the kept-part cap. Worksheet rows stop there (#175, about 612 MB inflated).
-    // Shared strings stream, so the same declared size still opens.
-    let msg = open_bytes("big.xlsx", &declaring(package.clone(), "xl/worksheets/sheet1.xml", 540_278_731)).unwrap_err().to_string();
-    assert!(msg.starts_with("We can't open 'big.xlsx': "), "{msg}");
-    assert!(msg.contains("xl/worksheets/sheet1.xml") && msg.contains("limit of 512 MB"), "{msg}");
-    assert!(msg.contains("several sheets") && msg.contains("CSV"), "{msg}");
-    assert!(!msg.contains("bytes"), "{msg}");
+    // 515 MB is over the kept-part cap, but shared strings and worksheets stream past it, so
+    // the same declared size still opens (RFC-0138).
+    open_bytes("big.xlsx", &declaring(package.clone(), "xl/worksheets/sheet1.xml", 540_278_731)).unwrap();
     open_bytes("big.xlsx", &declaring(package.clone(), "xl/sharedStrings.xml", 540_278_731)).unwrap();
-    // Past the streamed cap the message names the part, the cap, and a way in. A worksheet
-    // still stops at 512 MB. A size just over a cap is never reported as equal to that cap.
+    // Past the streamed cap the message names the part, the cap, and a way in. A size just over
+    // a cap is never reported as equal to that cap.
     let over = u32::try_from(gridcraft_xlsx::MAX_STREAM_PART + 1).unwrap();
     let msg = open_bytes("big.xlsx", &declaring(package.clone(), "xl/worksheets/sheet1.xml", over)).unwrap_err().to_string();
-    assert!(msg.contains("xl/worksheets/sheet1.xml") && msg.contains("limit of 512 MB"), "{msg}");
+    assert!(msg.contains("xl/worksheets/sheet1.xml") && msg.contains("limit of 2048 MB"), "{msg}");
     assert!(msg.contains("several sheets") && msg.contains("CSV"), "{msg}");
     assert!(!msg.contains("bytes"), "{msg}");
     let msg = open_bytes("big.xlsx", &declaring(package.clone(), "xl/sharedStrings.xml", over)).unwrap_err().to_string();

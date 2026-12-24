@@ -1,9 +1,10 @@
 use super::graph::{Graph, HashMap, HashSet, Key};
 use super::{Evaluator, Host, SavedFormula, SavedFormulaReason, Workbook, stack_position};
-use crate::eval::NameLookup;
+use crate::eval::{Area, NameLookup};
 use crate::spill_index::{Cover, SpillIndex};
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
+use std::collections::VecDeque;
 
 /// Formulas a formula may calculate on demand one inside the other (each needing one another's
 /// value before it is done). Each level takes stack, so a chain deeper than this is suspended and
@@ -16,6 +17,39 @@ const MAX_NESTED: usize = 64;
 const MAX_ITERATION_WORK: usize = 10_000_000;
 /// A block's results by last row: its sum and count, or `None` when it can't be summed from constants.
 type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
+
+/// Values a pass keeps of the column blocks it has read (see [`PassHost::column_block`]).
+const COLUMN_CACHE_BUDGET: usize = 1 << 22;
+
+/// Values of some columns, row-major from row `top`, as read during a pass.
+struct ColumnBlock {
+    top: u32,
+    values: Vec<Value>,
+}
+
+/// Why a column block is read the long way.
+enum Uncached {
+    /// The columns hold a spilled value there, or a formula while iterating: they are never kept.
+    Never,
+    /// A formula read for the block has no final value yet: it is not kept this time.
+    NotYet,
+}
+
+/// Criteria ranges remembered as asked for once in a pass; an index is built only on a second
+/// request, and the oldest is forgotten past this.
+const MAX_CRITERIA_RECENT: usize = 1_024;
+
+/// Text criteria indexes (including ranges found ineligible) kept in one pass.
+const MAX_CRITERIA_INDEXES: usize = 1_024;
+
+/// Cells one pass may inspect to build text criteria indexes.
+const MAX_CRITERIA_CELLS: u64 = 1_000_000;
+
+/// Folded text bytes all of a pass's text criteria indexes may retain.
+const MAX_CRITERIA_BYTES: usize = 8_000_000;
+
+/// Distinct groups all of a pass's text criteria indexes may retain.
+const MAX_CRITERIA_GROUPS: usize = 100_000;
 
 pub(super) struct PassHost<'a> {
     wb: &'a Workbook,
@@ -33,6 +67,29 @@ pub(super) struct PassHost<'a> {
     /// Used range per sheet: the workbook doesn't change during a pass, and working it out walks
     /// every row, so once per sheet rather than once per range read.
     used: HashMap<usize, Option<RangeRef>>,
+    /// Column blocks read so far, by sheet and first and last column; `None` once the columns
+    /// held a spilled value where they were read (or a formula, when iterating). Running ranges
+    /// (`$B$2:B2`, `$B$2:B3`…) and lookup tables read the same cells again and again, and copying
+    /// them from here is much cheaper than walking the cell store and the results each time.
+    columns: HashMap<(usize, u32, u32), Option<ColumnBlock>>,
+    /// Values held in `columns`, capped at `column_budget`.
+    pub(super) column_values: usize,
+    /// [`COLUMN_CACHE_BUDGET`], lowered by tests.
+    pub(super) column_budget: usize,
+    /// Optional constant-range indexes live only for this pass. None remembers an ineligible
+    /// range too, so thousands of calls do not repeatedly check the same formula cells.
+    text_criteria: HashMap<(Area, Area), Option<std::sync::Arc<gridcraft_functions::TextCriteriaIndex>>>,
+    /// First requests do not build indexes: running COUNTIF ranges are often used only once.
+    criteria_seen: HashSet<(Area, Area)>,
+    criteria_recent: VecDeque<(Area, Area)>,
+    criteria_cells: u64,
+    criteria_bytes: usize,
+    criteria_groups: usize,
+    /// Exact-match lookup indexes built during this pass, keyed by source range and lookup part.
+    lookup_indexes: HashMap<(gridcraft_functions::LookupOrigin, gridcraft_functions::LookupPart), std::sync::Arc<gridcraft_functions::LookupIndex>>,
+    /// Index builds during this pass (tests check caching across formulas and rebuilding after edits).
+    #[cfg(test)]
+    pub(super) lookup_index_builds: usize,
     rng: &'a mut u64,
     /// Who held a spill before the calculation; unset: every formula did (reading order decides).
     pub(super) standing: Option<&'a super::Standing>,
@@ -115,6 +172,18 @@ impl<'a> PassHost<'a> {
             spills: HashMap::default(),
             spill_index: SpillIndex::default(),
             used: HashMap::default(),
+            columns: HashMap::default(),
+            column_values: 0,
+            column_budget: COLUMN_CACHE_BUDGET,
+            text_criteria: HashMap::default(),
+            criteria_seen: HashSet::default(),
+            criteria_recent: VecDeque::new(),
+            criteria_cells: 0,
+            criteria_bytes: 0,
+            criteria_groups: 0,
+            lookup_indexes: HashMap::default(),
+            #[cfg(test)]
+            lookup_index_builds: 0,
             rng,
             standing: None,
             now,
@@ -187,6 +256,7 @@ impl<'a> PassHost<'a> {
     pub(super) fn index_spills(&mut self, spills: &HashMap<Key, std::sync::Arc<Array>>) {
         for (k, a) in spills {
             self.spill_index.insert(*k, a.rows, a.cols);
+            self.spill_added(*k, a);
         }
     }
 
@@ -202,11 +272,145 @@ impl<'a> PassHost<'a> {
     pub(super) fn spill_meeting(&self, sheet: usize, range: RangeRef, out: &mut Vec<CellRef>) {
         self.spill_index.meeting(sheet, range, out);
     }
+
+    /// The values of a block of rows of some columns, from the block of the same columns kept
+    /// during this pass (read on first use, then grown up or down as later reads need, or read
+    /// again where a read doesn't touch it). `None` when the block can't be kept, a formula read
+    /// for it has no final value yet or changed the block kept of these columns, or the budget is
+    /// spent: the caller reads it normally. The workbook doesn't change during a pass and a
+    /// formula's result doesn't once calculated, so what is kept stays valid; spills found during
+    /// the pass are the caller's to check.
+    fn column_block(&mut self, sheet: usize, range: RangeRef) -> Option<Vec<Value>> {
+        #[cfg(test)]
+        if crate::tests::COLUMN_BLOCKS_OFF.with(std::cell::Cell::get) {
+            return None;
+        }
+        let key = (sheet, range.start.col, range.end.col);
+        let w = range.width() as usize;
+        let cells = |rows: u32| (rows as usize).saturating_mul(w);
+        let (r0, r1) = (range.start.row, range.end.row.saturating_add(1));
+        let kept = match self.columns.get(&key) {
+            Some(None) => return None,
+            Some(Some(b)) => Some((b.top, b.top.saturating_add(u32::try_from(b.values.len() / w).ok()?))),
+            None => None,
+        };
+        // Only rows of the block asked for are read: reading others would calculate formulas the
+        // caller doesn't read, ahead of the order it reads them in.
+        let (top, end) = match kept {
+            Some((top, end)) if r0 <= end && top <= r1 => (top, end),
+            _ => (r0, r0),
+        };
+        let (lo, hi) = (top.min(r0), end.max(r1));
+        let from = cells(r0 - lo);
+        let to = from.saturating_add(cells(r1 - r0));
+        if kept == Some((lo, hi)) {
+            let Some(Some(block)) = self.columns.get(&key) else { return None };
+            return block.values.get(from..to).map(<[Value]>::to_vec);
+        }
+        let held = kept.map_or(0, |(t, e)| cells(e - t));
+        if self.column_values.saturating_sub(held).saturating_add(cells(hi - lo)) > self.column_budget {
+            return None;
+        }
+        let read = self.read_rows(sheet, range, lo, top).and_then(|above| Ok((above, self.read_rows(sheet, range, end, hi)?)));
+        // A formula read here may have read these columns as well, and kept a block of them.
+        let now = self.columns.get(&key).map(|b| b.as_ref().map(|b| (b.top, b.values.len())));
+        if now != kept.map(|(t, e)| Some((t, cells(e - t)))) {
+            return None;
+        }
+        let (above, below) = match read {
+            Ok(parts) => parts,
+            Err(Uncached::NotYet) => return None,
+            Err(Uncached::Never) => {
+                self.column_values = self.column_values.saturating_sub(held);
+                self.columns.insert(key, None);
+                return None;
+            }
+        };
+        let mut values = match self.columns.remove(&key) {
+            Some(Some(old)) if top < end && above.is_empty() => old.values,
+            Some(Some(old)) if top < end => {
+                let mut v = above;
+                v.extend(old.values);
+                v
+            }
+            _ => above,
+        };
+        values.extend(below);
+        let out = values.get(from..to).map(<[Value]>::to_vec);
+        self.column_values = self.column_values.saturating_sub(held);
+        // Formulas read here may have kept blocks of other columns, so the budget is checked again.
+        if self.column_values.saturating_add(values.len()) <= self.column_budget {
+            self.column_values = self.column_values.saturating_add(values.len());
+            self.columns.insert(key, Some(ColumnBlock { top: lo, values }));
+        }
+        out
+    }
+
+    /// Values of rows `from..to` of the columns of `range`, row-major: constants from the store,
+    /// formulas through `cell_value`, which calculates them in the order `range_values` would.
+    fn read_rows(&mut self, sheet: usize, range: RangeRef, from: u32, to: u32) -> Result<Vec<Value>, Uncached> {
+        let w = range.width() as usize;
+        let mut out = vec![Value::Empty; (to.saturating_sub(from) as usize).saturating_mul(w)];
+        if from >= to {
+            return Ok(out);
+        }
+        let wb = self.wb;
+        let Some(sh) = wb.sheet(sheet) else { return Ok(out) };
+        let part = RangeRef::new(CellRef::new(from, range.start.col), CellRef::new(to - 1, range.end.col));
+        if sh.spill.range(part.start..=part.end).any(|(c, _)| part.contains(*c)) {
+            return Err(Uncached::Never);
+        }
+        let spills = self.spills.len();
+        for (c, cell) in sh.cells.iter_range(part) {
+            let v = if cell.formula.is_none() && cell.py.is_none() {
+                cell.value.clone()
+            } else if self.iterate {
+                return Err(Uncached::Never);
+            } else {
+                let v = self.cell_value(sheet, c);
+                // Still pending (in progress, or abandoned for a suspension): not the value it ends
+                // with. Spilled: its array may lie over this block.
+                if self.pending.contains(&(sheet, c)) || self.spills.len() != spills {
+                    return Err(Uncached::NotYet);
+                }
+                v
+            };
+            if let Some(slot) = out.get_mut((c.row - from) as usize * w + (c.col - range.start.col) as usize) {
+                *slot = v;
+            }
+        }
+        Ok(out)
+    }
+
+    /// A spill newly computed in this pass can fill cells that were empty when an optional index
+    /// was built. Drop only intersecting text indexes, and all lookup indexes (they read spilled
+    /// values too), so unrelated arrays do not disable criteria acceleration.
+    fn spill_added(&mut self, k: Key, a: &Array) {
+        let area = spill_area(k, a);
+        self.text_criteria.retain(|(source, target), _| !overlaps(*source, area) && !overlaps(*target, area));
+        self.lookup_indexes.clear();
+    }
+
+    /// A spill removed in this pass restores cells to their stored values: drop caches built on it.
+    fn spill_removed(&mut self) {
+        self.text_criteria.clear();
+        self.lookup_indexes.clear();
+    }
 }
 
 /// Most spill areas a range read meets before they are checked for overlapping one another by
 /// walking all of the pass's spills instead of comparing pairs.
 const MAX_UNORDERED_HITS: usize = 16;
+
+fn spill_area((sheet, anchor): Key, a: &Array) -> Area {
+    let end =
+        CellRef::new(anchor.row.saturating_add((a.rows as u32).saturating_sub(1)), anchor.col.saturating_add((a.cols as u32).saturating_sub(1)));
+    Area { sheet, range: RangeRef::new(anchor, end) }
+}
+
+fn overlaps(a: Area, b: Area) -> bool {
+    a.sheet == b.sheet && a.range.intersects(&b.range)
+}
 
 /// Whether an array at `anchor` covers `c`.
 fn spill_covers(anchor: CellRef, arr: &Array, c: CellRef) -> bool {
@@ -652,6 +856,7 @@ impl PassHost<'_> {
                     Value::Array(a) => {
                         self.spill_index.insert(k, a.rows, a.cols);
                         self.spills.insert(k, a.clone());
+                        self.spill_added(k, &a);
                         kept_spill = true;
                         a.data.first().cloned().unwrap_or_default()
                     }
@@ -667,6 +872,7 @@ impl PassHost<'_> {
             Some(a) if spill_blocked(self, k, a) => {
                 self.spills.remove(&k);
                 self.spill_index.remove(k);
+                self.spill_removed();
                 kept_spill = false;
                 Value::Error(CellError::Spill)
             }
@@ -677,6 +883,7 @@ impl PassHost<'_> {
         // pass has not spilled, so the lookup is skipped.
         if !kept_spill && !self.spills.is_empty() && self.spills.remove(&k).is_some() {
             self.spill_index.remove(k);
+            self.spill_removed();
         }
         self.results.insert(k, v.clone());
         self.thread_log.push((k, std::thread::current().id()));
@@ -697,6 +904,7 @@ impl PassHost<'_> {
                 if sane {
                     self.spill_index.insert(k, a.rows, a.cols);
                     self.spills.insert(k, a.clone());
+                    self.spill_added(k, &a);
                     kept_spill = true;
                     a.data.first().cloned().unwrap_or_default()
                 } else {
@@ -709,6 +917,7 @@ impl PassHost<'_> {
             Some(a) if spill_blocked(self, k, a) => {
                 self.spills.remove(&k);
                 self.spill_index.remove(k);
+                self.spill_removed();
                 kept_spill = false;
                 Value::Error(CellError::Spill)
             }
@@ -716,6 +925,7 @@ impl PassHost<'_> {
         };
         if !kept_spill && self.spills.remove(&k).is_some() {
             self.spill_index.remove(k);
+            self.spill_removed();
         }
         self.results.insert(k, v.clone());
         self.thread_log.push((k, std::thread::current().id()));
@@ -764,6 +974,7 @@ impl PassHost<'_> {
             for a in gone {
                 self.spills.remove(&a);
                 self.spill_index.remove(a);
+                self.spill_removed();
             }
             for k in &again {
                 self.calculate(*k);
@@ -814,6 +1025,101 @@ pub(super) fn fit_to_range(v: Value, range: RangeRef) -> Value {
 }
 
 impl Host for PassHost<'_> {
+    fn constant_value(&self, area: Area) -> Option<Value> {
+        let sh = self.wb.sheet(area.sheet)?;
+        if self.iterate || !area.range.is_single() {
+            return None;
+        }
+        // A spill cannot overwrite a nonempty stored constant (spill_blocked). Empty cells
+        // may be covered by a new spill, so decline them without reading/evaluating anything.
+        match sh.cell(area.range.start) {
+            Some(cell) if cell.formula.is_some() || cell.py.is_some() || matches!(cell.value, Value::Array(_) | Value::Empty) => None,
+            Some(cell) => Some(cell.value.clone()),
+            None => None,
+        }
+    }
+    fn text_criteria_index(&mut self, range: Area, target: Area) -> Option<std::sync::Arc<gridcraft_functions::TextCriteriaIndex>> {
+        if self.iterate {
+            return None;
+        }
+        let source = self.wb.sheet(range.sheet)?;
+        let dest = self.wb.sheet(target.sheet)?;
+        let key = (range, target);
+        if let Some(index) = self.text_criteria.get(&key) {
+            return index.clone();
+        }
+        if !self.criteria_seen.contains(&key) {
+            if self.criteria_recent.len() >= MAX_CRITERIA_RECENT
+                && let Some(old) = self.criteria_recent.pop_front()
+            {
+                self.criteria_seen.remove(&old);
+            }
+            self.criteria_seen.insert(key);
+            self.criteria_recent.push_back(key);
+            return None;
+        }
+        // Bound the cells inspected for optional builds, including ineligible ranges. Text
+        // and group allowances also bound retained keys and per-group/map overhead. Reaching
+        // any allowance changes no results: the ordinary evaluator remains the fallback.
+        let cells = u64::from(range.range.height()) * u64::from(range.range.width());
+        if self.text_criteria.len() >= MAX_CRITERIA_INDEXES || self.criteria_cells.saturating_add(cells) > MAX_CRITERIA_CELLS {
+            return None;
+        }
+        self.criteria_cells += cells;
+        let constant = |area: Area| {
+            self.wb.sheet(area.sheet).is_some_and(|sh| {
+                sh.cells.iter_range(area.range).all(|(_, cell)| cell.formula.is_none() && cell.py.is_none() && !matches!(cell.value, Value::Array(_)))
+            })
+        };
+        let spill_overlaps = |area: Area| {
+            self.wb.sheet(area.sheet).is_some_and(|sh| {
+                sh.spill_ranges.values().any(|r| r.intersects(&area.range))
+                    || sh.spill.range(area.range.start..=area.range.end).any(|(c, _)| area.range.contains(*c))
+            }) || self.spills.iter().any(|(k, a)| overlaps(area, spill_area(*k, a)))
+        };
+        let index = if constant(range) && constant(target) && !spill_overlaps(range) && !spill_overlaps(target) {
+            let cells = source.cells.iter_range(range.range).map(|(at, cell)| {
+                let target_cell =
+                    CellRef::new(target.range.start.row + at.row - range.range.start.row, target.range.start.col + at.col - range.range.start.col);
+                (&cell.value, dest.value_ref(target_cell).unwrap_or(&Value::Empty))
+            });
+            gridcraft_functions::TextCriteriaIndex::new(
+                cells,
+                MAX_CRITERIA_BYTES.saturating_sub(self.criteria_bytes),
+                MAX_CRITERIA_GROUPS.saturating_sub(self.criteria_groups),
+            )
+            .map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        if let Some(index) = &index {
+            self.criteria_bytes += index.text_bytes();
+            self.criteria_groups += index.groups();
+        }
+        self.text_criteria.insert(key, index.clone());
+        index
+    }
+    fn lookup_index(
+        &mut self,
+        origin: gridcraft_functions::LookupOrigin,
+        part: gridcraft_functions::LookupPart,
+        values: &[Value],
+    ) -> Option<std::sync::Arc<gridcraft_functions::LookupIndex>> {
+        if self.iterate {
+            return None;
+        }
+        let key = (origin, part);
+        if let Some(index) = self.lookup_indexes.get(&key) {
+            return Some(index.clone());
+        }
+        let index = std::sync::Arc::new(gridcraft_functions::LookupIndex::new(values));
+        self.lookup_indexes.insert(key, index.clone());
+        #[cfg(test)]
+        {
+            self.lookup_index_builds += 1;
+        }
+        Some(index)
+    }
     fn workbook(&self) -> &Workbook {
         self.wb
     }
@@ -894,6 +1200,12 @@ impl Host for PassHost<'_> {
         self.wb.sheet(sheet).map(|s| s.value(c)).unwrap_or_default()
     }
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
+        if range.start.row < range.end.row
+            && !self.spills.keys().any(|a| a.0 == sheet)
+            && let Some(values) = self.column_block(sheet, range)
+        {
+            return values;
+        }
         let (h, w) = (range.height() as usize, range.width() as usize);
         #[cfg(test)]
         {

@@ -12,6 +12,11 @@ fn c(s: &str) -> CellRef {
     CellRef::parse(s).unwrap()
 }
 
+thread_local! {
+    /// Tests can turn the pass-local column block cache off to compare with the plain read.
+    pub(crate) static COLUMN_BLOCKS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct T {
     wb: Workbook,
     calc: Calc,
@@ -4163,4 +4168,228 @@ fn opt_in_keeps_only_the_unavailable_error_that_reaches_the_result() {
     assert_eq!(t.num("C1"), 8.0);
     t.set("A1", "FALSE");
     assert_eq!(t.num("C1"), 22.0);
+}
+
+#[test]
+fn indexed_text_criteria_match_the_scan_after_edits() {
+    let mut t = T::new();
+    let keys = ["Apple", "APPLE", "apple", "i", "i\u{307}", "*", "~", "12", "", "TRUE", "#N/A", "é", "E"];
+    let targets = [1e16, 1.0, -1e16, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0];
+    for (r, (key, n)) in keys.iter().zip(targets).enumerate() {
+        let row = r as u32;
+        let sh = t.wb.sheet_mut(0).unwrap();
+        sh.cells.set(CellRef::new(row, 0), Cell::value(Value::from(*key)));
+        sh.cells.set(CellRef::new(row, 1), Cell::value(Value::Number(n)));
+    }
+    t.wb.sheet_mut(0).unwrap().cells.set(c("B11"), Cell::value(Value::Error(CellError::NA)));
+    let long_criterion = "x".repeat(256);
+    let criteria = ["apple", "=APPLE", "i", "i\u{307}", "missing", "a*", "~*", "<>apple", "12", "", "TRUE", "#N/A", "é", &long_criterion];
+    let names = ["COUNTIF", "COUNTIFS", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "MINIFS", "MAXIFS"];
+    let mut pairs = Vec::new();
+    for (r, key) in criteria.iter().enumerate() {
+        t.wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r as u32, 3), Cell::value(Value::from(*key)));
+        for (col, name) in names.iter().enumerate() {
+            let criterion = format!("D{}", r + 1);
+            let args = |criterion: &str| match *name {
+                "COUNTIF" | "COUNTIFS" => format!("A$1:A$13,{criterion}"),
+                "SUMIF" | "AVERAGEIF" => format!("A$1:A$13,{criterion},B$1:B$13"),
+                _ => format!("B$1:B$13,A$1:A$13,{criterion}"),
+            };
+            let indexed = CellRef::new(r as u32, 5 + col as u32 * 2);
+            let scanned = CellRef::new(r as u32, indexed.col + 1);
+            let sh = t.wb.sheet_mut(0).unwrap();
+            sh.cells.set(indexed, Cell::formula(Formula::new(&format!("={name}({})", args(&criterion)))));
+            sh.cells.set(scanned, Cell::formula(Formula::new(&format!("={name}({})", args(&format!("\"\"&{criterion}"))))));
+            pairs.push((indexed, scanned));
+        }
+    }
+    t.calc.recalc_all(&mut t.wb);
+    let compare = |t: &T| {
+        for &(indexed, scanned) in &pairs {
+            let sh = t.wb.sheet(0).unwrap();
+            assert_eq!(sh.value(indexed), sh.value(scanned), "{indexed:?}");
+        }
+    };
+    compare(&t);
+    for (at, value) in [("A1", "Pear"), ("B2", "100"), ("D1", "pear"), ("A3", "=\"pear\""), ("A3", "apple")] {
+        t.set(at, value);
+        compare(&t);
+    }
+    t.wb.calc.iterative = true;
+    t.calc.recalc_all(&mut t.wb);
+    compare(&t);
+}
+
+#[test]
+fn indexed_text_criteria_match_the_scan_over_random_ranges_criteria_and_edits() {
+    // A seeded differential check: random keys, sums and criteria (text in any case, Unicode,
+    // wildcards, tildes, operators, numbers and numeric text, booleans, blanks and errors), and
+    // random edits between calculations. `""&` forces the ordinary scan for the comparison.
+    let keys = ["apple", "Apple", "APPLE", "apple ", "pear", "Pear", "é", "e", "i", "İ", "SS", "a*c", "abc", "a?c", "~", "*", "12", "012", ""];
+    let criteria =
+        ["apple", "=Apple", "<>apple", "a*", "a?c", "~*", "~?", "~~", "*", "pear", "PEAR", "é", "ss", "12", ">10", "<=12", "", "=", "<>", "TRUE"];
+    let names = ["COUNTIF", "COUNTIFS", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "MINIFS", "MAXIFS"];
+    const ROWS: u32 = 40;
+    const CRITERIA: u32 = 6;
+    for seed in 1..=12u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let key = |next: &mut dyn FnMut(usize) -> usize| match next(10) {
+            0 => Value::Number(next(20) as f64),
+            1 => Value::Bool(next(2) == 0),
+            2 => Value::Error(CellError::NA),
+            _ => Value::from(keys[next(keys.len())]),
+        };
+        let mut t = T::new();
+        for r in 0..ROWS {
+            let k = key(&mut next);
+            let n = if next(12) == 0 { Value::Error(CellError::Div0) } else { Value::Number(next(1_000) as f64 - 500.0) };
+            let sh = t.wb.sheet_mut(0).unwrap();
+            sh.cells.set(CellRef::new(r, 0), Cell::value(k));
+            sh.cells.set(CellRef::new(r, 1), Cell::value(n));
+        }
+        let mut pairs = Vec::new();
+        for r in 0..CRITERIA {
+            t.wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r, 3), Cell::value(Value::from(criteria[next(criteria.len())])));
+            for (col, name) in names.iter().enumerate() {
+                let criterion = format!("D{}", r + 1);
+                let args = |criterion: &str| match *name {
+                    "COUNTIF" | "COUNTIFS" => format!("A$1:A${ROWS},{criterion}"),
+                    "SUMIF" | "AVERAGEIF" => format!("A$1:A${ROWS},{criterion},B$1:B${ROWS}"),
+                    _ => format!("B$1:B${ROWS},A$1:A${ROWS},{criterion}"),
+                };
+                let indexed = CellRef::new(r, 5 + col as u32 * 2);
+                let scanned = CellRef::new(r, indexed.col + 1);
+                let sh = t.wb.sheet_mut(0).unwrap();
+                sh.cells.set(indexed, Cell::formula(Formula::new(&format!("={name}({})", args(&criterion)))));
+                sh.cells.set(scanned, Cell::formula(Formula::new(&format!("={name}({})", args(&format!("\"\"&{criterion}"))))));
+                pairs.push((indexed, scanned));
+            }
+        }
+        t.calc.recalc_all(&mut t.wb);
+        let compare = |t: &T, step: &str| {
+            for &(indexed, scanned) in &pairs {
+                let sh = t.wb.sheet(0).unwrap();
+                assert_eq!(sh.value(indexed), sh.value(scanned), "seed {seed}, {step}, {indexed:?}");
+            }
+        };
+        compare(&t, "first calculation");
+        for edit in 0..8 {
+            let (at, value) = match next(3) {
+                0 => (CellRef::new(next(ROWS as usize) as u32, 0), key(&mut next)),
+                1 => (CellRef::new(next(ROWS as usize) as u32, 1), Value::Number(next(100) as f64)),
+                _ => (CellRef::new(next(CRITERIA as usize) as u32, 3), Value::from(criteria[next(criteria.len())])),
+            };
+            t.wb.sheet_mut(0).unwrap().cells.set(at, Cell::value(value));
+            t.calc.cells_changed(&mut t.wb, &[(0, at)]);
+            compare(&t, &format!("edit {edit} at {at:?}"));
+        }
+    }
+}
+
+#[test]
+fn criteria_parity_covers_wildcards_blank_number_and_date() {
+    let mut t = T::new();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    let keys = ["North", "north", "South", "North*", "N?rth", "", "n/a", "*"];
+    let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+    for (i, (k, v)) in keys.iter().zip(values).enumerate() {
+        let r = i as u32;
+        sh.cells.set(CellRef::new(r, 0), Cell::value(Value::from(*k)));
+        sh.cells.set(CellRef::new(r, 1), Cell::value(Value::Number(v)));
+        // A date criterion compares serials: 44000 is 2020-06-16 in the 1900 system.
+        sh.cells.set(CellRef::new(r, 2), Cell::value(Value::Number(43000.0 + v * 20.0)));
+    }
+    let criteria = ["north", "North", "north*", "n?rth", "~*", "<>north", "", ">25", ">=30", "#N/A", "10"];
+    let names = ["COUNTIF", "COUNTIFS", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "MINIFS", "MAXIFS"];
+    let mut pairs = Vec::new();
+    for (r, crit) in criteria.iter().enumerate() {
+        t.wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r as u32, 4), Cell::value(Value::from(*crit)));
+        for (col, name) in names.iter().enumerate() {
+            let crit_ref = format!("E{}", r + 1);
+            let args = |c: &str| match *name {
+                "COUNTIF" | "COUNTIFS" => format!("A$1:A$8,{c}"),
+                "SUMIF" | "AVERAGEIF" => format!("A$1:A$8,{c},B$1:B$8"),
+                _ => format!("B$1:B$8,A$1:A$8,{c}"),
+            };
+            let indexed = CellRef::new(r as u32, 7 + col as u32 * 2);
+            let scanned = CellRef::new(r as u32, indexed.col + 1);
+            let sh = t.wb.sheet_mut(0).unwrap();
+            sh.cells.set(indexed, Cell::formula(Formula::new(&format!("={name}({})", args(&crit_ref)))));
+            sh.cells.set(scanned, Cell::formula(Formula::new(&format!("={name}({})", args(&format!("\"\"&{crit_ref}"))))));
+            pairs.push((indexed, scanned));
+        }
+    }
+    // Date range counts.
+    t.set("H15", "=COUNTIFS(C$1:C$8,\">=43000\",C$1:C$8,\"<45000\")");
+    t.set("I15", "=COUNTIFS(C$1:C$8,\">=43000\",C$1:C$8,\"<45000\")+0");
+    t.calc.recalc_all(&mut t.wb);
+    for &(indexed, scanned) in &pairs {
+        let sh = t.wb.sheet(0).unwrap();
+        assert_eq!(sh.value(indexed), sh.value(scanned), "{indexed:?}");
+    }
+    assert_eq!(t.num("H15"), t.num("I15"));
+    // SUMIFS with two criteria pairs: text equality plus number comparison, checked against scan.
+    t.set("H16", "=SUMIFS(B$1:B$8,A$1:A$8,\"north\",B$1:B$8,\">15\")");
+    t.set("I16", "=SUMIFS(B$1:B$8,A$1:A$8,\"\"&\"north\",B$1:B$8,\">15\")");
+    assert_eq!(t.num("H16"), t.num("I16"));
+}
+
+#[test]
+fn exact_lookup_index_matches_linear_and_invalidates_after_edits() {
+    let mut t = T::new();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    for r in 0..200u32 {
+        let key = if r == 0 || r == 100 {
+            Value::from("dup")
+        } else if r == 50 {
+            Value::from("Target")
+        } else {
+            Value::from(format!("K{r:03}"))
+        };
+        sh.cells.set(CellRef::new(r, 0), Cell::value(key));
+        sh.cells.set(CellRef::new(r, 1), Cell::value(Value::Number(f64::from(r))));
+        sh.cells.set(CellRef::new(r, 2), Cell::value(Value::Number(f64::from(r + 1))));
+        sh.cells.set(CellRef::new(r, 3), Cell::value(Value::from(format!("T{r:03}"))));
+    }
+    // Duplicate first (0), reverse last (100), and typed lookup columns.
+    t.set("F1", "=VLOOKUP(\"dup\",$A$1:$B$200,2,FALSE)");
+    t.set("F2", "=MATCH(\"dup\",$A$1:$A$200,0)");
+    t.set("F3", "=XLOOKUP(\"dup\",$A$1:$A$200,$B$1:$B$200)");
+    t.set("F4", "=XLOOKUP(\"dup\",$A$1:$A$200,$B$1:$B$200,\"\",0,-1)");
+    t.set("F5", "=XLOOKUP(\"target\",$A$1:$A$200,$B$1:$B$200)");
+    t.set("F6", "=MATCH(51,$C$1:$C$200,0)");
+    t.set("F7", "=MATCH(\"51\",$C$1:$C$200,0)");
+    t.set("F8", "=VLOOKUP(\"missing\",$A$1:$B$200,2,FALSE)");
+    t.set("F9", "=XLOOKUP(\"k*\",$A$1:$A$200,$B$1:$B$200,\"none\",2)");
+    assert_eq!(t.num("F1"), 0.0);
+    assert_eq!(t.num("F2"), 1.0);
+    assert_eq!(t.num("F3"), 0.0);
+    assert_eq!(t.num("F4"), 100.0);
+    assert_eq!(t.num("F5"), 50.0);
+    assert_eq!(t.num("F6"), 51.0);
+    assert_eq!(t.get("F7"), Value::Error(CellError::NA));
+    assert_eq!(t.get("F8"), Value::Error(CellError::NA));
+    assert_eq!(t.num("F9"), 1.0);
+    // Edit the first duplicate away: the first match moves to row 101, and reverse still finds it.
+    t.set("A1", "changed");
+    assert_eq!(t.num("F1"), 100.0);
+    assert_eq!(t.num("F2"), 101.0);
+    assert_eq!(t.num("F3"), 100.0);
+    // Edit the last duplicate's value: formulas see the new value, not the cached index result.
+    t.set("B101", "999");
+    assert_eq!(t.num("F1"), 999.0);
+    assert_eq!(t.num("F4"), 999.0);
+    // Edit a numeric key to text: numeric search no longer matches it, text search matches the text.
+    t.wb.sheet_mut(0).unwrap().cells.set(c("C51"), Cell::value(Value::from("not-a-number")));
+    t.calc.cells_changed(&mut t.wb, &[(0, c("C51"))]);
+    assert_eq!(t.get("F6"), Value::Error(CellError::NA));
+    t.wb.sheet_mut(0).unwrap().cells.set(c("C51"), Cell::value(Value::from("51")));
+    t.calc.cells_changed(&mut t.wb, &[(0, c("C51"))]);
+    assert_eq!(t.num("F7"), 51.0);
 }

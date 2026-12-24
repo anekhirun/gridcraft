@@ -4,12 +4,123 @@
 //! Reference-only behaviour (INDEX returning a reference, OFFSET, ROW…) belongs to the host.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
-use gridcraft_core::{Array, CellError, Value, col_to_letters, compare};
+use gridcraft_core::{Array, CellError, RangeRef, Value, col_to_letters, compare};
 
 use crate::criteria::{has_wildcards, lookup_equal};
 use crate::util::{R, arg, array_val, as_array, has, int, num, opt_bool, opt_int, opt_num, text, text_val};
 use crate::{Arg, Ctx, FnSpec};
+
+// ---------------------------------------------------------------------------------------------
+// Exact-match hash index
+
+/// The range a reference argument was read from, so hosts can cache a lookup index per range and
+/// drop it when the pass ends (after an edit or a new spill).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LookupOrigin {
+    pub sheet: usize,
+    pub range: RangeRef,
+}
+
+/// Which part of the origin range's array is the exact-match lookup vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LookupPart {
+    /// A one-row or one-column lookup array (MATCH, XLOOKUP, XMATCH).
+    Vector = 0,
+    /// The first column of a table (VLOOKUP).
+    FirstColumn = 1,
+    /// The first row of a table (HLOOKUP).
+    FirstRow = 2,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum LookupKey {
+    Empty,
+    /// Exact f64 bits, with -0.0 folded into 0.0 (NaN never matches and is not indexed).
+    Number(u64),
+    /// Unicode lowercased one character to one character, which is exactly the equality class of
+    /// `compare_text`.
+    Text(Box<str>),
+    Bool(bool),
+    Error(CellError),
+}
+
+/// Hash index of a one-dimensional lookup vector for exact searches (no wildcards), giving the
+/// first (and last, for reverse searches) position of each typed key. Results agree with the
+/// linear `lookup_equal` scan for every scalar value type.
+#[derive(Default)]
+pub struct LookupIndex {
+    entries: HashMap<LookupKey, (usize, usize)>,
+}
+
+impl LookupIndex {
+    /// Builds the index from a lookup vector. Array entries and NaN are left out because
+    /// `lookup_equal` never matches them.
+    pub fn new(values: &[Value]) -> LookupIndex {
+        let mut entries: HashMap<LookupKey, (usize, usize)> = HashMap::with_capacity(values.len().min(4096));
+        for (i, v) in values.iter().enumerate() {
+            if let Some(key) = LookupIndex::key(v) {
+                match entries.get_mut(&key) {
+                    Some(entry) => entry.1 = i,
+                    None => {
+                        entries.insert(key, (i, i));
+                    }
+                }
+            }
+        }
+        LookupIndex { entries }
+    }
+
+    fn key(v: &Value) -> Option<LookupKey> {
+        match v {
+            Value::Empty => Some(LookupKey::Empty),
+            Value::Number(n) if !n.is_nan() => Some(LookupKey::Number(if *n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() })),
+            Value::Text(t) => Some(LookupKey::Text(t.chars().flat_map(char::to_lowercase).collect::<String>().into_boxed_str())),
+            Value::Bool(b) => Some(LookupKey::Bool(*b)),
+            Value::Error(e) => Some(LookupKey::Error(*e)),
+            _ => None,
+        }
+    }
+
+    /// Position of `x` in the vector: its first occurrence, or its last when `reverse`. `None` when
+    /// no entry matches.
+    pub fn find(&self, x: &Value, reverse: bool) -> Option<usize> {
+        let (first, last) = *self.entries.get(&LookupIndex::key(x)?)?;
+        Some(if reverse { last } else { first })
+    }
+
+    /// Number of indexed entries (for tests and diagnostics).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Shortest lookup vector worth building a hash index for on a one-off call.
+const LOOKUP_INDEX_MIN: usize = 16;
+
+/// Exact search using a cached (or call-local) hash index when `x` is not a wildcard pattern;
+/// wildcard patterns and short vectors take the existing linear scan.
+fn exact_search(x: &Value, hay: &[Value], wild: bool, reverse: bool, source: Option<(LookupOrigin, LookupPart)>, ctx: &mut dyn Ctx) -> Option<usize> {
+    let wild = wild && matches!(x, Value::Text(t) if has_wildcards(t));
+    if !wild && hay.len() >= LOOKUP_INDEX_MIN {
+        if let Some((origin, part)) = source
+            && let Some(index) = ctx.lookup_index(origin, part, hay)
+        {
+            return index.find(x, reverse);
+        }
+        return LookupIndex::new(hay).find(x, reverse);
+    }
+    find_exact(x, hay, wild, reverse)
+}
+
+fn lookup_source(arg: &Arg, part: LookupPart) -> Option<(LookupOrigin, LookupPart)> {
+    arg.origin.map(|origin| (origin, part))
+}
 
 // ---------------------------------------------------------------------------------------------
 // Search helpers
@@ -148,7 +259,7 @@ fn row(a: &Array, r: usize) -> Vec<Value> {
 // ---------------------------------------------------------------------------------------------
 // VLOOKUP / HLOOKUP / LOOKUP / MATCH
 
-fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
+fn vh_lookup(args: &[Arg], vertical: bool, c: &mut dyn Ctx) -> R<Value> {
     let x = needle(args, 0)?;
     let table = as_array(&arg(args, 1)?.value);
     if let Value::Error(e) = &arg(args, 1)?.value {
@@ -165,7 +276,8 @@ fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
     if idx >= len {
         return Err(CellError::Ref);
     }
-    let pos = if approx { bsearch_last(&x, &keys, false) } else { find_exact(&x, &keys, true, false) };
+    let source = arg(args, 1).ok().and_then(|a| lookup_source(a, if vertical { LookupPart::FirstColumn } else { LookupPart::FirstRow }));
+    let pos = if approx { bsearch_last(&x, &keys, false) } else { exact_search(&x, &keys, true, false, source, c) };
     let pos = pos.ok_or(CellError::NA)?;
     let v = if vertical { table.get(pos, idx) } else { table.get(idx, pos) };
     // An empty target stays blank, as in Excel: ISBLANK sees it as blank and `&` /
@@ -173,12 +285,12 @@ fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
     Ok(v.cloned().unwrap_or(Value::Empty))
 }
 
-fn vlookup(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    vh_lookup(a, true)
+fn vlookup(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    vh_lookup(a, true, c)
 }
 
-fn hlookup(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    vh_lookup(a, false)
+fn hlookup(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    vh_lookup(a, false, c)
 }
 
 fn lookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -218,7 +330,7 @@ fn lookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     }
 }
 
-fn match_fn(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+fn match_fn(args: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let x = needle(args, 0)?;
     let av = &arg(args, 1)?.value;
     if let Value::Error(e) = av {
@@ -227,7 +339,8 @@ fn match_fn(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let hay = vector(&as_array(av)).ok_or(CellError::NA)?;
     let mt = opt_num(args, 2, 1.0)?;
     let pos = if mt == 0.0 {
-        find_exact(&x, &hay, true, false)
+        let source = arg(args, 1).ok().and_then(|a| lookup_source(a, LookupPart::Vector));
+        exact_search(&x, &hay, true, false, source, c)
     } else if mt > 0.0 {
         bsearch_last(&x, &hay, false)
     } else {
@@ -240,7 +353,14 @@ fn match_fn(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // XLOOKUP / XMATCH
 
 /// Core XMATCH search: 0-based position in `hay`.
-fn xsearch(x: &Value, hay: &[Value], match_mode: i64, search_mode: i64) -> R<Option<usize>> {
+fn xsearch(
+    x: &Value,
+    hay: &[Value],
+    match_mode: i64,
+    search_mode: i64,
+    source: Option<(LookupOrigin, LookupPart)>,
+    c: &mut dyn Ctx,
+) -> R<Option<usize>> {
     if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2 | -1 | 1 | 2) {
         return Err(CellError::Value);
     }
@@ -277,7 +397,7 @@ fn xsearch(x: &Value, hay: &[Value], match_mode: i64, search_mode: i64) -> R<Opt
         });
     }
     let reverse = search_mode == -1;
-    if let Some(p) = find_exact(x, hay, match_mode == 2, reverse) {
+    if let Some(p) = exact_search(x, hay, match_mode == 2, reverse, source, c) {
         return Ok(Some(p));
     }
     if match_mode == 0 || match_mode == 2 {
@@ -323,7 +443,7 @@ fn bsearch_exact(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
     if binary_order(v, x, desc) == Ordering::Equal { Some(p) } else { None }
 }
 
-fn xlookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+fn xlookup(args: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let x = xneedle(args, 0)?;
     let lv = &arg(args, 1)?.value;
     if let Value::Error(e) = lv {
@@ -343,7 +463,8 @@ fn xlookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     }
     let mm = if has(args, 4) { opt_int(args, 4, 0)? } else { 0 };
     let sm = if has(args, 5) { opt_int(args, 5, 1)? } else { 1 };
-    match xsearch(&x, &hay, mm, sm)? {
+    let source = arg(args, 1).ok().and_then(|a| lookup_source(a, LookupPart::Vector));
+    match xsearch(&x, &hay, mm, sm, source, c)? {
         Some(p) => {
             if vertical {
                 let r = row(&ra, p);
@@ -369,7 +490,7 @@ fn xlookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     }
 }
 
-fn xmatch(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+fn xmatch(args: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let x = xneedle(args, 0)?;
     let lv = &arg(args, 1)?.value;
     if let Value::Error(e) = lv {
@@ -378,7 +499,8 @@ fn xmatch(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let hay = vector(&as_array(lv)).ok_or(CellError::Value)?;
     let mm = if has(args, 2) { int(args, 2)? } else { 0 };
     let sm = if has(args, 3) { int(args, 3)? } else { 1 };
-    xsearch(&x, &hay, mm, sm)?.map(|p| Value::Number((p + 1) as f64)).ok_or(CellError::NA)
+    let source = arg(args, 1).ok().and_then(|a| lookup_source(a, LookupPart::Vector));
+    xsearch(&x, &hay, mm, sm, source, c)?.map(|p| Value::Number((p + 1) as f64)).ok_or(CellError::NA)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -591,8 +713,9 @@ pub(crate) fn specs() -> Vec<FnSpec> {
 
 #[cfg(test)]
 mod tests {
-    use gridcraft_core::{CellError, Value};
+    use gridcraft_core::{Array, CellError, Value};
 
+    use super::{LookupIndex, lookup_equal};
     use crate::Arg;
     use crate::util::testutil::*;
 
@@ -922,5 +1045,99 @@ mod tests {
         is_err(ev("ADDRESS", vec![n(0.0), n(1.0)]), CellError::Value);
         is_err(ev("ADDRESS", vec![n(1.0), n(16385.0)]), CellError::Value);
         is_err(ev("ADDRESS", vec![n(1.0), n(1.0), n(5.0)]), CellError::Value);
+    }
+
+    /// The hash index must agree with the linear `lookup_equal` scan on synthetic vectors with
+    /// duplicates, mixed types, Unicode text, blanks, errors and NaN.
+    #[test]
+    fn exact_lookup_index_matches_linear_scan() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let texts = ["apple", "Apple", "APPLE", "pear", "PEAR", "i", "I", "\u{130}", "e", "é", "1", "", "a*", "x"];
+        for _ in 0..40 {
+            let len = 30 + next(400);
+            let mut hay = Vec::with_capacity(len);
+            for _ in 0..len {
+                hay.push(match next(12) {
+                    0 => Value::Empty,
+                    1 => Value::Number(-0.0),
+                    2 => Value::Number(1.0),
+                    3 => Value::Number(2.5),
+                    4 => Value::Bool(true),
+                    5 => Value::Bool(false),
+                    6 => Value::Error(CellError::NA),
+                    7 => Value::Error(CellError::Div0),
+                    8 => Value::Number(f64::NAN),
+                    _ => Value::from(texts[next(texts.len())]),
+                });
+            }
+            let index = LookupIndex::new(&hay);
+            for needle in [
+                Value::Empty,
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(2.5),
+                Value::Bool(true),
+                Value::Error(CellError::NA),
+                Value::Number(f64::NAN),
+                Value::from("apple"),
+                Value::from("APPLE"),
+                Value::from("i"),
+                Value::from("\u{130}"),
+                Value::from("é"),
+                Value::from("e"),
+                Value::from("1"),
+                Value::from(""),
+                Value::from("missing"),
+            ] {
+                for reverse in [false, true] {
+                    let linear = if reverse {
+                        hay.iter().rposition(|v| lookup_equal(&needle, v, false))
+                    } else {
+                        hay.iter().position(|v| lookup_equal(&needle, v, false))
+                    };
+                    assert_eq!(index.find(&needle, reverse), linear, "needle {needle:?}, reverse {reverse}");
+                }
+            }
+        }
+        index_len_checks();
+    }
+
+    fn index_len_checks() {
+        let index = LookupIndex::new(&[Value::Number(1.0), Value::from("x"), Value::Number(1.0), Value::Empty]);
+        assert_eq!(index.len(), 3);
+        assert!(!index.is_empty());
+        assert!(LookupIndex::new(&[]).is_empty());
+    }
+
+    /// VLOOKUP / MATCH / XLOOKUP exact modes take the indexed path for vectors of 16+ entries
+    /// and still give the linear result for duplicates (first, or last in reverse), wildcards,
+    /// not-found, and typed comparisons.
+    #[test]
+    fn exact_lookups_with_index_match_existing_semantics() {
+        let keys: Vec<f64> = (0..40).map(|i| (i % 5) as f64).collect();
+        let vals: Vec<f64> = (0..40).map(f64::from).collect();
+        let table = arr(keys.iter().zip(&vals).map(|(k, v)| vec![nv(*k), nv(*v)]).collect());
+        close(ev("VLOOKUP", vec![n(3.0), rf(table.clone()), n(2.0), b(false)]), 3.0);
+        close(ev("MATCH", vec![n(3.0), rf(col(&keys)), n(0.0)]), 4.0);
+        close(ev("XLOOKUP", vec![n(3.0), rf(col(&keys)), rf(col(&vals))]), 3.0);
+        close(ev("XLOOKUP", vec![n(3.0), rf(col(&keys)), rf(col(&vals)), empty(), n(0.0), n(-1.0)]), 38.0);
+        close(ev("XMATCH", vec![n(3.0), rf(col(&keys))]), 4.0);
+        close(ev("XMATCH", vec![n(3.0), rf(col(&keys)), n(0.0), n(-1.0)]), 39.0);
+        is_err(ev("VLOOKUP", vec![n(9.0), rf(table), n(2.0), b(false)]), CellError::NA);
+        // Typed compare: text "3" does not match number 3.
+        is_err(ev("MATCH", vec![t("3"), rf(col(&keys)), n(0.0)]), CellError::NA);
+        is_err(ev("XLOOKUP", vec![t("3"), rf(col(&keys)), rf(col(&vals))]), CellError::NA);
+
+        let names: Vec<Value> = (0..24).map(|i| Value::from(format!("Item{}", i % 8))).collect();
+        let nums = Value::from(Array::column((0..24).map(|i| Value::Number(f64::from(i))).collect()));
+        close(ev("XLOOKUP", vec![t("item3"), rf(Value::from(Array::column(names.clone()))), rf(nums.clone())]), 3.0);
+        close(ev("XLOOKUP", vec![t("item*"), rf(Value::from(Array::column(names.clone()))), rf(nums.clone()), empty(), n(2.0)]), 0.0);
+        close(ev("XLOOKUP", vec![t("item1"), rf(Value::from(Array::column(names))), rf(nums), empty(), n(2.0)]), 1.0);
     }
 }

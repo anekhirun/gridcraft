@@ -1,6 +1,7 @@
 //! Excel criteria (COUNTIF, SUMIFS, DCOUNT…) and wildcard matching.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use gridcraft_core::parse::parse_number_text;
 use gridcraft_core::{CellError, Value, compare_numbers, compare_text};
@@ -8,6 +9,103 @@ use gridcraft_core::{CellError, Value, compare_numbers, compare_text};
 /// Longest text criterion COUNTIF and its relatives accept, in UTF-16 code units as Excel
 /// counts them (😀 is two units); a longer one is `#VALUE!`.
 const MAX_CRITERION_UTF16_UNITS: usize = 255;
+
+/// A pass-local index for literal text equality in the criteria aggregates. Each bucket folds
+/// numbers in their original row-major order, just as SUMIF does after selecting its cells.
+/// Numeric, wildcard, blank and comparison criteria still use the ordinary matcher.
+#[derive(Default)]
+pub struct TextCriteriaIndex {
+    groups: HashMap<String, TextGroup>,
+    text_bytes: usize,
+}
+
+#[derive(Default)]
+struct TextGroup {
+    cells: usize,
+    numbers: usize,
+    sum: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    error: Option<CellError>,
+}
+
+impl TextCriteriaIndex {
+    /// The index key only when the existing parser accepts a literal text equality criterion.
+    /// Fold one character to one character, exactly like the criteria wildcard matcher (not
+    /// `compare_text`, whose Unicode folding can expand characters).
+    pub fn key(criterion: &Value) -> Option<String> {
+        let c = Criterion::parse_arg(criterion).ok()?;
+        match c.operand {
+            Operand::Text(t, _) if c.op == Op::Eq && !t.contains(['*', '?', '~']) => Some(t.chars().map(lower_char).collect()),
+            _ => None,
+        }
+    }
+
+    /// Builds from scalar cells and their aligned targets. `None` means the optional index
+    /// exceeded its text or group storage allowance; callers use the ordinary calculation.
+    pub fn new<'a>(cells: impl Iterator<Item = (&'a Value, &'a Value)>, max_text_bytes: usize, max_groups: usize) -> Option<Self> {
+        let mut index = Self::default();
+        for (source, target) in cells {
+            let Value::Text(text) = source else { continue };
+            if text.len() > max_text_bytes {
+                return None;
+            }
+            let key: String = text.chars().map(lower_char).collect();
+            if !index.groups.contains_key(&key) {
+                if index.groups.len() >= max_groups {
+                    return None;
+                }
+                index.text_bytes = index.text_bytes.checked_add(key.len())?;
+                if index.text_bytes > max_text_bytes {
+                    return None;
+                }
+            }
+            let group = index.groups.entry(key).or_default();
+            group.cells += 1;
+            match target {
+                Value::Number(n) => {
+                    group.numbers += 1;
+                    group.sum += n;
+                    group.min = Some(group.min.map_or(*n, |v| v.min(*n)));
+                    group.max = Some(group.max.map_or(*n, |v| v.max(*n)));
+                }
+                Value::Error(e) if group.error.is_none() => group.error = Some(*e),
+                _ => {}
+            }
+        }
+        Some(index)
+    }
+
+    /// Bytes of folded text retained, for the host's pass-wide index allowance.
+    pub fn text_bytes(&self) -> usize {
+        self.text_bytes
+    }
+
+    /// Number of distinct groups retained, for the host's per-group memory allowance.
+    pub fn groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Answers one of the criteria aggregates for an already-parsed literal text key.
+    pub fn aggregate(&self, name: &str, key: &str) -> Value {
+        let empty = TextGroup::default();
+        let group = self.groups.get(key).unwrap_or(&empty);
+        if matches!(name, "COUNTIF" | "COUNTIFS") {
+            return Value::Number(group.cells as f64);
+        }
+        if let Some(e) = group.error {
+            return Value::Error(e);
+        }
+        match name {
+            "SUMIF" | "SUMIFS" => Value::number(group.sum),
+            "AVERAGEIF" | "AVERAGEIFS" if group.numbers == 0 => Value::Error(CellError::Div0),
+            "AVERAGEIF" | "AVERAGEIFS" => Value::number(group.sum / group.numbers as f64),
+            "MINIFS" => Value::number(group.min.unwrap_or(0.0)),
+            "MAXIFS" => Value::number(group.max.unwrap_or(0.0)),
+            _ => Value::Error(CellError::Name),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -24,8 +122,8 @@ enum Operand {
     Number(f64),
     Bool(bool),
     Error(CellError),
-    /// Text (lower-cased chars kept for wildcard matching).
-    Text(String),
+    /// Text, with its wildcard tokens (lower-cased) parsed once for matching every cell.
+    Text(String, Vec<Tok>),
     /// A criterion cut to its first 255 UTF-16 units in the middle of a surrogate pair: the
     /// complete characters before the cut, followed (in Excel) by a lone high surrogate.
     ///
@@ -118,7 +216,7 @@ impl Criterion {
         } else if let Some(e) = CellError::parse(rest) {
             Operand::Error(e)
         } else {
-            Operand::Text(rest.to_string())
+            Operand::Text(rest.to_string(), tokenize(rest))
         };
         Criterion { op, operand, bare_empty: false }
     }
@@ -150,15 +248,11 @@ impl Criterion {
         }
     }
 
-    fn matches_text(&self, v: &Value, pat: &str) -> bool {
+    fn matches_text(&self, v: &Value, pat: &str, tokens: &[Tok]) -> bool {
         match self.op {
             Op::Eq | Op::Ne => {
                 // Blank cells hold no text: `"*"` skips them and `"<>*"` counts them.
-                let cell_text = match v {
-                    Value::Text(t) => Some(t.to_string()),
-                    _ => None,
-                };
-                let m = cell_text.is_some_and(|t| wildcard_match(pat, &t));
+                let m = matches!(v, Value::Text(t) if match_tokens(tokens, t));
                 if self.op == Op::Eq { m } else { !m }
             }
             _ => match v {
@@ -180,25 +274,25 @@ impl Criterion {
     /// Whether a cell value satisfies the criterion.
     pub(crate) fn matches(&self, v: &Value) -> bool {
         let v = match v {
-            Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
-            other => other.clone(),
+            Value::Array(a) => a.data.first().unwrap_or(&Value::Empty),
+            other => other,
         };
         if self.bare_empty {
-            return matches!(&v, Value::Empty) || matches!(&v, Value::Text(t) if t.is_empty());
+            return matches!(v, Value::Empty) || matches!(v, Value::Text(t) if t.is_empty());
         }
         match &self.operand {
-            Operand::Blank => self.matches_blank(&v),
-            Operand::Number(n) => self.matches_number(&v, *n),
-            Operand::Bool(b) => match &v {
+            Operand::Blank => self.matches_blank(v),
+            Operand::Number(n) => self.matches_number(v, *n),
+            Operand::Bool(b) => match v {
                 Value::Bool(x) => cmp_op(self.op, x.cmp(b)),
                 _ => self.op == Op::Ne,
             },
-            Operand::Error(e) => match &v {
+            Operand::Error(e) => match v {
                 Value::Error(x) => cmp_op(self.op, x.code().cmp(&e.code())),
                 _ => self.op == Op::Ne,
             },
-            Operand::Text(pat) => self.matches_text(&v, pat),
-            Operand::CutText(kept) => self.matches_cut_text(&v, kept),
+            Operand::Text(pat, tokens) => self.matches_text(v, pat, tokens),
+            Operand::CutText(kept) => self.matches_cut_text(v, kept),
         }
     }
 }
@@ -274,10 +368,17 @@ pub(crate) fn has_wildcards(pattern: &str) -> bool {
 
 /// Case-insensitive whole-text match with `*`, `?` and `~` escapes.
 pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p = tokenize(pattern);
-    let t = lower_chars(text);
+    match_tokens(&tokenize(pattern), text)
+}
+
+/// `wildcard_match` with the pattern already tokenized. ASCII text (one char per byte) is
+/// lowered byte by byte while matching, so criteria scanning many cells allocate nothing.
+fn match_tokens(p: &[Tok], text: &str) -> bool {
     let mut budget = MAX_STEPS;
-    match_from(&p, &t, true, &mut budget).is_some()
+    if text.is_ascii() {
+        return match_from(p, text.as_bytes(), |b| char::from(b.to_ascii_lowercase()), true, &mut budget).is_some();
+    }
+    match_from(p, &lower_chars(text), |c| c, true, &mut budget).is_some()
 }
 
 /// Steps one `match_from` call may take. An honest match against Excel's 32,767-character
@@ -292,7 +393,8 @@ const MAX_STEPS: u64 = 1 << 26;
 /// would spend more than it has gives up and reports no match — quiet degradation, as with the
 /// other work caps on far-past-realistic input (an honest match against Excel's 32,767-char
 /// cell ceiling costs a few hundred thousand steps).
-fn match_from(p: &[Tok], t: &[char], whole: bool, budget: &mut u64) -> Option<usize> {
+/// `low` turns an element of `t` into its lower-cased char.
+fn match_from<E: Copy>(p: &[Tok], t: &[E], low: impl Fn(E) -> char, whole: bool, budget: &mut u64) -> Option<usize> {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     loop {
@@ -307,7 +409,7 @@ fn match_from(p: &[Tok], t: &[char], whole: bool, budget: &mut u64) -> Option<us
                 continue;
             }
             (Some(Tok::Any), Some(_)) => true,
-            (Some(Tok::Char(c)), Some(x)) => c == x,
+            (Some(Tok::Char(c)), Some(x)) => *c == low(*x),
             _ => false,
         };
         if step {
@@ -347,9 +449,9 @@ pub(crate) fn wildcard_find(pattern: &str, text: &str, start: usize) -> Option<u
     let mut i = start;
     while i < t.len() {
         let hit = match (anchor, t.get(i + anys)) {
-            (Some(Tok::Char(c)), Some(rest)) => *rest == *c && match_from(p, &t[i..], false, &mut budget).is_some(),
+            (Some(Tok::Char(c)), Some(rest)) => *rest == *c && match_from(p, &t[i..], |c| c, false, &mut budget).is_some(),
             (Some(Tok::Char(_)), None) => break, // the anchor char no longer exists ahead
-            _ => match_from(p, &t[i..], false, &mut budget).is_some(),
+            _ => match_from(p, &t[i..], |c| c, false, &mut budget).is_some(),
         };
         if hit {
             return Some(i);
@@ -383,6 +485,50 @@ pub(crate) fn lookup_equal(needle: &Value, hay: &Value, wild: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_index_matches_the_ordinary_aggregates() {
+        use crate::util::testutil::{ev, rf, t};
+        use gridcraft_core::Array;
+
+        let keys: Vec<Value> =
+            ["apple", "APPLE", "Apple", "İ", "i", "i\u{307}", "é", "e", "12", "", "bad", "bad"].into_iter().map(Value::from).collect();
+        let values = vec![
+            Value::Number(1e16),
+            Value::Number(1.0),
+            Value::Number(-1e16),
+            Value::Number(4.0),
+            Value::Number(5.0),
+            Value::Number(6.0),
+            Value::Number(7.0),
+            Value::Bool(true),
+            Value::Number(9.0),
+            Value::Empty,
+            Value::Error(CellError::NA),
+            Value::Error(CellError::Div0),
+        ];
+        let index = TextCriteriaIndex::new(keys.iter().zip(&values), 1024, 100).unwrap();
+        for criterion in ["apple", "=APPLE", "i", "i\u{307}", "é", "missing", "bad"] {
+            let key = TextCriteriaIndex::key(&Value::from(criterion)).unwrap();
+            for name in ["COUNTIF", "COUNTIFS", "SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "MINIFS", "MAXIFS"] {
+                let source = rf(Value::from(Array::column(keys.clone())));
+                let target = rf(Value::from(Array::column(values.clone())));
+                let args = match name {
+                    "COUNTIF" | "COUNTIFS" => vec![source, t(criterion)],
+                    "SUMIF" | "AVERAGEIF" => vec![source, t(criterion), target],
+                    _ => vec![target, source, t(criterion)],
+                };
+                assert_eq!(index.aggregate(name, &key), ev(name, args), "{name}: {criterion}");
+            }
+        }
+        for criterion in ["12", "TRUE", "#N/A", "", "=", "<>apple", "a*", "?", "~*", &"x".repeat(256)] {
+            assert!(TextCriteriaIndex::key(&Value::from(criterion)).is_none(), "{criterion}");
+        }
+        assert!(TextCriteriaIndex::new(keys.iter().zip(&values), 2, 100).is_none());
+        // An exhausted optional cache must not return a partial set of groups.
+        assert!(TextCriteriaIndex::new(keys.iter().zip(&values), 0, 100).is_none());
+        assert!(TextCriteriaIndex::new(keys.iter().zip(&values), 1024, 1).is_none());
+    }
 
     fn m(c: &str, v: Value) -> bool {
         Criterion::parse(&Value::from(c)).matches(&v)

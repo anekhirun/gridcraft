@@ -2,8 +2,9 @@
 //! relationships with GridCraft's `Rel`, part-name resolution, and a deterministic zip writer.
 //! Parts are parsed with this crate's XML reader.
 //! Shared-string XML, and any part read through [`Package::parse_xml_streaming`], is inflated
-//! from a second zip index and not retained. Worksheet rows go through `craft-xlsx`, which still
-//! refuses a part over [`MAX_PART`].
+//! from a second zip index and not retained. Worksheets up to [`MAX_PART`] go through
+//! `craft-xlsx`; larger worksheets stream through the same inflate path as shared strings so a
+//! worksheet past 512 MiB is not refused or buffered whole.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Cursor, Read};
@@ -17,26 +18,66 @@ pub use craft_opc::{normalize, resolve, split_dir};
 pub const MAX_PART: u64 = 512 * 1024 * 1024;
 /// Largest total decompressed size of parts that are kept.
 pub const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
-/// Largest decompressed part accepted by [`Package::parse_xml_streaming`] (shared strings).
-/// The inflate is not retained. Worksheet rows use `craft-xlsx` and stay at [`MAX_PART`].
+/// Largest decompressed part accepted by [`Package::parse_xml_streaming`] (shared strings and
+/// worksheets over the buffered cap). The inflate is not retained.
 pub const MAX_STREAM_PART: u64 = 2 * 1024 * 1024 * 1024;
 /// Largest total decompressed size of streamed parts in one package.
 pub const MAX_STREAM_TOTAL: u64 = 4 * 1024 * 1024 * 1024;
+/// Worksheets whose declared unpacked size exceeds this are streamed row by row from the
+/// inflate instead of being buffered for `craft-xlsx` (RFC-0138: no 512 MiB worksheet cutoff).
+pub const WORKSHEET_BUFFER_LIMIT: u64 = MAX_PART;
 /// Most entries accepted in the zip directory.
 pub const MAX_ENTRIES: usize = 200_000;
 
 const LIMITS: craft_opc::Limits = craft_opc::Limits::new(MAX_ENTRIES, MAX_PART, MAX_TOTAL);
 
-pub struct Package<'a> {
-    opc: craft_opc::LazyPackage<'a>,
-    craft: craft_xlsx::Package<'a>,
-    /// Shared-string XML, and any part read through [`Package::parse_xml_streaming`].
-    /// Inflated here and not retained. Worksheet rows are read by `craft`.
-    stream: zip::ZipArchive<Cursor<&'a [u8]>>,
-    /// Lower-case normalized part name → index in `stream`.
-    stream_names: HashMap<String, usize>,
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the worksheet streaming threshold to exercise the streamed path on small
+    /// synthetic ZIPs without allocating a 512 MiB worksheet.
+    static WORKSHEET_LIMIT_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Declared worksheet size above which [`crate::sheet_read::read_sheet`] uses the streaming row
+/// path. Defaults to [`WORKSHEET_BUFFER_LIMIT`] (512 MiB); tests can override it per thread.
+pub(crate) fn worksheet_buffer_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = WORKSHEET_LIMIT_OVERRIDE.with(std::cell::Cell::get) {
+        return limit;
+    }
+    WORKSHEET_BUFFER_LIMIT
+}
+
+#[cfg(test)]
+pub(crate) fn with_worksheet_buffer_limit<T>(limit: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKSHEET_LIMIT_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = WORKSHEET_LIMIT_OVERRIDE.with(|cell| cell.replace(Some(limit)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The zip index and inflate stream used for parts read without retaining their bytes.
+pub(crate) struct StreamZip<'a> {
+    archive: zip::ZipArchive<Cursor<&'a [u8]>>,
+    /// Lower-case normalized part name → index in `archive`.
+    names: HashMap<String, usize>,
     /// Decompressed bytes of parts that were streamed and discarded.
     streamed: u64,
+}
+
+pub struct Package<'a> {
+    opc: craft_opc::LazyPackage<'a>,
+    /// `None` only while [`Package::take_craft`] has it out (a sheet read converts rows into the
+    /// rest of the context as they arrive).
+    craft: Option<craft_xlsx::Package<'a>>,
+    /// Shared-string XML, streamed worksheets, and any part read through
+    /// [`Package::parse_xml_streaming`]. Inflated here and not retained.
+    stream: Option<StreamZip<'a>>,
     /// The archive bytes, for questions only the zip directory can answer (a part's size).
     bytes: &'a [u8],
 }
@@ -91,11 +132,31 @@ impl<'a> Package<'a> {
                 stream_names.entry(normalize(n.as_ref())).or_insert(i);
             }
         }
-        Ok(Package { opc, craft, stream, stream_names, streamed: 0, bytes })
+        Ok(Package { opc, craft: Some(craft), stream: Some(StreamZip { archive: stream, names: stream_names, streamed: 0 }), bytes })
     }
 
-    pub(crate) fn craft_mut(&mut self) -> &mut craft_xlsx::Package<'a> {
-        &mut self.craft
+    pub(crate) fn craft_mut(&mut self) -> Result<&mut craft_xlsx::Package<'a>, IoError> {
+        self.craft.as_mut().ok_or_else(|| IoError::Format("the sheet package is in use".into()))
+    }
+
+    /// Takes the craft package out, so a caller can use it while it also borrows the rest of the
+    /// context; give it back with [`Package::put_craft`].
+    pub(crate) fn take_craft(&mut self) -> Option<craft_xlsx::Package<'a>> {
+        self.craft.take()
+    }
+
+    pub(crate) fn put_craft(&mut self, craft: craft_xlsx::Package<'a>) {
+        self.craft = Some(craft);
+    }
+
+    /// Takes the zip streaming state out for a sheet read whose callback borrows the whole read
+    /// context; give it back with [`Package::put_stream`].
+    pub(crate) fn take_stream(&mut self) -> Result<StreamZip<'a>, IoError> {
+        self.stream.take().ok_or_else(|| IoError::Format("the package stream is in use".into()))
+    }
+
+    pub(crate) fn put_stream(&mut self, stream: StreamZip<'a>) {
+        self.stream = Some(stream);
     }
 
     /// Every part's (normalized) name, sorted.
@@ -159,13 +220,46 @@ impl<'a> Package<'a> {
         how: xml::Streaming<'_>,
         cb: &mut dyn FnMut(El) -> Result<(), IoError>,
     ) -> Result<Option<Result<xml::Streamed, xml::StreamFailure>>, IoError> {
-        let Some(&idx) = self.stream_names.get(&normalize(part)) else {
+        let mut stream = self.stream.take().ok_or_else(|| IoError::Format("the package stream is in use".into()))?;
+        let result = stream.parse_xml_streaming(part, how, cb);
+        self.stream = Some(stream);
+        result
+    }
+
+    /// Relationships of a part (`xl/workbook.xml` → `xl/_rels/workbook.xml.rels`). Missing or
+    /// broken rels parts give an empty list.
+    pub fn rels(&mut self, part: &str) -> Result<Vec<Rel>, IoError> {
+        let rels = self.opc.rels(part).map_err(error)?;
+        Ok(rels
+            .list
+            .into_iter()
+            .map(|r| {
+                let kind = r.kind().to_string();
+                Rel { id: r.id, kind, target: r.target, external: r.external }
+            })
+            .collect())
+    }
+}
+
+impl<'a> StreamZip<'a> {
+    /// Parses a part from the inflate stream. Elements named by `how` are handed to `cb` and not
+    /// kept. The decompressed bytes are not retained. `Ok(None)` when the part is missing.
+    /// `Ok(Some(Err(_)))` is a damaged part whose callback already ran, so the caller can keep
+    /// what it stored and warn with the dropped and unlisted counts. A size-limit error, including
+    /// one the callback returns, is `Err`. UTF-16 parts are buffered, and still refused past [`MAX_PART`].
+    pub(crate) fn parse_xml_streaming(
+        &mut self,
+        part: &str,
+        how: xml::Streaming<'_>,
+        cb: &mut dyn FnMut(El) -> Result<(), IoError>,
+    ) -> Result<Option<Result<xml::Streamed, xml::StreamFailure>>, IoError> {
+        let Some(&idx) = self.names.get(&normalize(part)) else {
             return Ok(None);
         };
         let budget = MAX_STREAM_TOTAL.saturating_sub(self.streamed);
         let limit = MAX_STREAM_PART.min(budget);
         let (n, result) = {
-            let mut file = self.stream.by_index(idx).map_err(|e| IoError::Zip(format!("{part}: {e}")))?;
+            let mut file = self.archive.by_index(idx).map_err(|e| IoError::Zip(format!("{part}: {e}")))?;
             let declared = file.size();
             if declared > limit {
                 return Err(IoError::TooLarge(if budget < MAX_STREAM_PART {
@@ -204,20 +298,6 @@ impl<'a> Package<'a> {
         };
         self.streamed = self.streamed.saturating_add(n);
         result.map(Some).map_err(|e| prefix(part, e))
-    }
-
-    /// Relationships of a part (`xl/workbook.xml` → `xl/_rels/workbook.xml.rels`). Missing or
-    /// broken rels parts give an empty list.
-    pub fn rels(&mut self, part: &str) -> Result<Vec<Rel>, IoError> {
-        let rels = self.opc.rels(part).map_err(error)?;
-        Ok(rels
-            .list
-            .into_iter()
-            .map(|r| {
-                let kind = r.kind().to_string();
-                Rel { id: r.id, kind, target: r.target, external: r.external }
-            })
-            .collect())
     }
 }
 

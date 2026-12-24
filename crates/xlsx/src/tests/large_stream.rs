@@ -318,3 +318,95 @@ fn declared_styles_over_the_cap_is_an_error() {
     let err = read_xlsx(&bytes).unwrap_err();
     assert!(matches!(err, IoError::TooLarge(_)), "{err}");
 }
+
+/// Builds a small in-memory workbook with one sheet, shared strings, and a part for every cell type.
+fn streaming_parity_package(rows: u32) -> Vec<u8> {
+    let mut sheet = String::from(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="2" width="20" customWidth="1"/></cols><sheetData><row r="1" ht="24" customHeight="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>21</v></c><c r="C1" t="inlineStr"><is><t>inline</t></is></c><c r="D1" t="b"><v>1</v></c></row><row r="2"><c r="A2" t="e"><v>#N/A</v></c><c r="B2" t="str"><f>A1&amp;"!"</f><v>Hello!</v></c><c r="C2" t="d"><v>2024-01-02</v></c><c r="D2"><f>B1*2</f><v>42</v></c></row>"#,
+    );
+    for r in 3..=rows {
+        sheet.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>{}</v></c><c r="B{r}"><v>{r}</v></c><c r="C{r}"><f>B{r}+1</f><v>{}</v></c><c r="D{r}" t="inlineStr"><is><t>row-{r}</t></is></c><c r="E{r}"><v>{}.5</v></c></row>"#,
+            (r as usize) % 2,
+            u64::from(r) + 1,
+            r
+        ));
+    }
+    sheet.push_str(r#"</sheetData><mergeCells count="1"><mergeCell ref="A3:B3"/></mergeCells></worksheet>"#);
+    make_zip(&[
+        ("[Content_Types].xml", content_types().as_bytes()),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        (
+            "xl/sharedStrings.xml",
+            br#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><t>Hello</t></si><si><t>World</t></si></sst>"#,
+        ),
+    ])
+}
+
+#[test]
+fn worksheet_declared_over_512_mib_streams_every_cell() {
+    // 400 rows * 5 cells + the 8 cells of the first two rows, with the worksheet's central
+    // directory entry declaring 512 MiB + 1 unpacked bytes (no large allocation is needed).
+    let mut bytes = streaming_parity_package(400);
+    let over = u32::try_from(MAX_PART.saturating_add(1)).unwrap_or(u32::MAX);
+    declare_uncompressed(&mut bytes, "xl/worksheets/sheet1.xml", over);
+    let (wb, rep) = read_xlsx(&bytes).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("damaged") || w.contains("too large") || w.contains("dropped")), "{:?}", rep.warnings);
+    let sh = wb.sheet(0).unwrap();
+    let at = |s: &str| gridcraft_core::CellRef::parse(s).unwrap();
+    assert_eq!(sh.value(at("A1")), gridcraft_core::Value::from("Hello"));
+    assert_eq!(sh.value(at("B1")), gridcraft_core::Value::Number(21.0));
+    assert_eq!(sh.value(at("C1")), gridcraft_core::Value::from("inline"));
+    assert_eq!(sh.value(at("D1")), gridcraft_core::Value::Bool(true));
+    assert_eq!(sh.value(at("A2")), gridcraft_core::Value::Error(gridcraft_core::CellError::NA));
+    assert_eq!(sh.value(at("B2")), gridcraft_core::Value::from("Hello!"));
+    assert_eq!(sh.value(at("E400")), gridcraft_core::Value::Number(400.5));
+    assert_eq!(sh.value(at("D400")), gridcraft_core::Value::from("row-400"));
+    assert_eq!(sh.value(at("A400")), gridcraft_core::Value::from("Hello"));
+    let c400 = sh.cell(at("C400")).unwrap();
+    assert_eq!(c400.formula.as_ref().map(|f| f.text.as_str()), Some("B400+1"));
+    assert_eq!(sh.value(at("C400")), gridcraft_core::Value::Number(401.0));
+    assert_eq!(sh.merges, [gridcraft_core::RangeRef::parse("A3:B3").unwrap()]);
+}
+
+#[test]
+fn streamed_worksheet_matches_the_buffered_reader() {
+    let bytes = streaming_parity_package(120);
+    let (normal, _) = read_xlsx(&bytes).unwrap();
+    let (streamed, rep) = crate::package::with_worksheet_buffer_limit(64, || read_xlsx(&bytes)).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("damaged") || w.contains("too large") || w.contains("dropped")), "{:?}", rep.warnings);
+    let a = normal.sheet(0).unwrap();
+    let b = streamed.sheet(0).unwrap();
+    let cells_a: Vec<_> = a.cells.iter().map(|(c, cell)| (c, cell.value.clone(), cell.formula.as_ref().map(|f| f.text.clone()))).collect();
+    let cells_b: Vec<_> = b.cells.iter().map(|(c, cell)| (c, cell.value.clone(), cell.formula.as_ref().map(|f| f.text.clone()))).collect();
+    assert_eq!(cells_b, cells_a);
+    assert_eq!(b.merges, a.merges);
+    assert_eq!(b.default_col_width, a.default_col_width);
+    // Row height and custom height of row 1 come through the streamed row conversion too.
+    let r1 = gridcraft_core::CellRef::parse("A1").unwrap().row;
+    let r2 = gridcraft_core::CellRef::parse("A2").unwrap().row;
+    assert_eq!(b.rows.get(&r1).map(|i| (i.size, i.custom)), a.rows.get(&r1).map(|i| (i.size, i.custom)));
+    assert!(b.rows.get(&r1).and_then(|i| i.size).is_some());
+    assert_eq!(b.rows.get(&r2).map(|i| i.size), a.rows.get(&r2).map(|i| i.size));
+}
+
+#[test]
+fn streamed_worksheet_past_the_declared_cap_still_refuses_the_stream_limit() {
+    let mut bytes = streaming_parity_package(20);
+    let over = u32::try_from(MAX_STREAM_PART.saturating_add(1)).unwrap_or(u32::MAX);
+    declare_uncompressed(&mut bytes, "xl/worksheets/sheet1.xml", over);
+    let err = read_xlsx(&bytes).unwrap_err();
+    assert!(matches!(err, IoError::TooLarge(_)), "{err}");
+}

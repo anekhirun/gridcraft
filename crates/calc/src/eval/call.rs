@@ -367,6 +367,9 @@ impl<'h> Evaluator<'h> {
         if let Some(kind) = Agg::of(spec.name) {
             return self.aggregate(kind, args);
         }
+        if let Some(value) = self.indexed_criteria(spec.name, args) {
+            return Ev::V(value);
+        }
         let mut evaluated = Vec::with_capacity(args.len());
         // SUMIF/AVERAGEIF: the size of the criteria range (argument 1), which the sum range takes.
         let mut criteria_shape = None;
@@ -405,6 +408,15 @@ impl<'h> Evaluator<'h> {
                 }
             }
             let from_ref = matches!(ev, Ev::R(_));
+            // The materialized range this argument came from, for pass-local lookup index reuse.
+            let origin = match &ev {
+                Ev::R(areas) if areas.len() == 1 && !areas[0].range.is_single() => {
+                    let range = self.read_range(&areas[0]);
+                    (u64::from(range.height()) * u64::from(range.width()) <= crate::eval::MAX_CELLS)
+                        .then_some(gridcraft_functions::LookupOrigin { sheet: areas[0].sheet, range })
+                }
+                _ => None,
+            };
             let value = match ev {
                 Ev::R(areas) if areas.len() > 1 => {
                     // Multi-area references (unions): flatten into one row for aggregates.
@@ -421,7 +433,7 @@ impl<'h> Evaluator<'h> {
             };
             // Only an argument left out (`f(a,,b)`) is omitted; one that computes a blank is given.
             let blank_value = !from_ref && value == Value::Empty && lambda_at != Some(i) && !matches!(a, Expr::Missing);
-            evaluated.push(Arg { value, from_ref, blank_value });
+            evaluated.push(Arg { value, from_ref, blank_value, origin });
         }
         // The function may go through every value it is given (a SUM inside each call of a
         // LAMBDA over a large array): the values count against the cell's work.
@@ -532,7 +544,7 @@ impl<'h> Evaluator<'h> {
         let Some(count) = gridcraft_functions::lookup("COUNT") else {
             return Err(err(CellError::Name));
         };
-        let args = [Arg { value, from_ref, blank_value: false }];
+        let args = [Arg { value, from_ref, blank_value: false, origin: None }];
         if kind != Agg::Count {
             match gridcraft_functions::numbers(&args) {
                 Ok(ns) => ns.into_iter().for_each(|n| acc.add(n)),
