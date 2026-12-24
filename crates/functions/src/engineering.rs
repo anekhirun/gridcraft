@@ -280,7 +280,16 @@ im1!(imsqrt, |z: Cx| {
         x => (im / x).atan() + if im < 0.0 { -std::f64::consts::PI } else { std::f64::consts::PI },
     };
     let (half, root) = (theta / 2.0, z.abs().sqrt());
-    Ok(Cx::new(root * (half.cos() + HALF_PI_EXCESS * half.abs().sin()), root * half.sin()))
+    // Use tan(θ/2) for small angles: it recovers the correctly rounded sin/cos where the
+    // platform libm's own sin/cos can be a ulp high (Windows UCRT near π/4), matching Excel.
+    let (sin_half, cos_half) = if half.abs() <= std::f64::consts::FRAC_PI_4 {
+        let t = half.tan();
+        let inv = 1.0 / (1.0 + t * t).sqrt();
+        (t * inv, inv)
+    } else {
+        (half.sin(), half.cos())
+    };
+    Ok(Cx::new(root * (cos_half + HALF_PI_EXCESS * sin_half.abs()), root * sin_half))
 });
 im1!(imsin, |z: Cx| Ok(z.sin()));
 im1!(imcos, |z: Cx| Ok(z.cos()));
