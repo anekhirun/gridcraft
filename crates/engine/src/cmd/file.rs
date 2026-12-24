@@ -1,8 +1,11 @@
 //! File menu: new, open, save, close, export, properties, options.
 
 use serde_json::{Value as Json, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{CommandSpec, Result, Session, always, bad, bool_param, cmd, edit, has_doc, ok, str_param, target_sheet, u32_param};
+use crate::calc::Calc;
+use crate::model::Workbook;
 use crate::{DocState, EngineError};
 
 mod losses;
@@ -24,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Options",
             ["File"],
             None,
-            "{} → {calculation: {mode, iterative, maxIterations, maxChange, precisionAsDisplayed}} for the active workbook (the interface opens File › Options; change settings with their own commands, e.g. formulas.calculationOptions, view.theme, app.language.set)",
+            "{} → {calculation: {mode, iterative, maxIterations, maxChange, precisionAsDisplayed, multiThreaded, threads}} for the active workbook (the interface opens File › Options; change settings with their own commands, e.g. formulas.calculationOptions, view.theme, app.language.set)",
             always,
             options
         ),
@@ -50,27 +53,109 @@ fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
 
 /// Open a file or supplied bytes, then attach its document under the current session region.
 fn open(s: &mut Session, p: &Json) -> Result<Json> {
-    let (name, bytes, empty_placeholder) = if let Some(b) = str_param(p, "base64") {
-        (
-            str_param(p, "name").unwrap_or("Book.xlsx").to_string(),
-            crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?,
-            false,
-        )
+    let (name, bytes) = if let Some(b) = str_param(p, "base64") {
+        (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?)
     } else if let Some(path) = str_param(p, "path") {
+        let prepared = s.prepared_open.take().filter(|(for_path, _)| for_path == path);
         // Already open? Switch to it.
         if let Some(i) = s.documents().iter().position(|d| d.path.as_deref() == Some(path)) {
             s.set_active(i);
             return Ok(json!({"index": i, "alreadyOpen": true}));
         }
-        let bytes = crate::io::read_file(path)?;
-        // Only an existing empty .xlsx on disk is a placeholder for a new workbook.
-        let empty_placeholder = bytes.is_empty()
-            && std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
-        (path.to_string(), bytes, empty_placeholder)
+        // Read and calculated on another thread already: see `Session::offer_prepared_open`.
+        if let Some((_, prepared)) = prepared {
+            return finish_open(s, prepared);
+        }
+        (path.to_string(), crate::io::read_file(path)?)
     } else {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
     };
+    finish_open(s, prepare(name, bytes, p, s.region(), &OpenProgress::default())?)
+}
+
+/// How far a workbook being opened on another thread has got.
+#[derive(Debug, Default)]
+pub struct OpenProgress {
+    calculating: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl OpenProgress {
+    /// Past reading the file: its formulas are being calculated.
+    pub fn is_calculating(&self) -> bool {
+        self.calculating.load(Ordering::Relaxed)
+    }
+    /// The result isn't wanted any more: stop at the next step.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A workbook read and prepared, not yet part of the session.
+#[derive(Debug)]
+pub struct PreparedOpen {
+    wb: Workbook,
+    calc: Calc,
+    warnings: Vec<String>,
+    path: Option<String>,
+    title: String,
+    content_is_xlsx: bool,
+    /// Opened read-only, without its password to modify: the file it was read from.
+    read_only_source: Option<String>,
+}
+
+/// `file.open`'s reading and preparing, for `{path}` or `{name, base64}`: it needs no session,
+/// so it can run on another thread while the window stays alive. Hand the result to
+/// `Session::offer_prepared_open`, and `file.open` on that path adds it. `region` is the session's
+/// ([`Session::region`]): the first calculation's DATEVALUE and TIMEVALUE read dates in it.
+pub fn prepare_open(p: &Json, region: &'static gridcraft_core::Region, progress: &OpenProgress) -> Result<PreparedOpen> {
+    let (name, bytes) = if let Some(b) = str_param(p, "base64") {
+        (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?)
+    } else if let Some(path) = str_param(p, "path") {
+        (path.to_string(), crate::io::read_file(path)?)
+    } else {
+        return Err(bad("file.open", "`path` or `base64` is required"));
+    };
+    prepare(name, bytes, p, region, progress)
+}
+
+/// Whether a formula reads date or time text in the workbook region: its cached result belongs to
+/// the region that opened it, so a load in another session region evaluates it again.
+fn uses_regional_date_text(f: &gridcraft_model::Formula) -> bool {
+    let mut found = false;
+    f.with_expr(|e| {
+        e.walk(&mut |x| {
+            if let crate::formula::Expr::Call(n, _) = x
+                && matches!(n.as_str(), "DATEVALUE" | "TIMEVALUE")
+            {
+                found = true;
+            }
+        });
+    });
+    found
+}
+
+/// A formula cell with no cached result needs the calculation engine; a file saved with its
+/// results opens as it is, like a spreadsheet app opening a workbook. Dynamic arrays, legacy
+/// arrays, Python cells, volatile/dynamic formulas and regional date-text formulas need layout
+/// or fresh evaluation on open, so they are calculated again.
+fn needs_recalc(wb: &Workbook) -> bool {
+    wb.sheets.iter().any(|sh| {
+        !sh.spill_ranges.is_empty()
+            || !sh.spill.is_empty()
+            || sh.cells.iter().any(|(_, cell)| {
+                cell.py.is_some()
+                    || cell.formula.as_ref().is_some_and(|f| cell.value.is_empty() || f.array.is_some() || f.dynamic || uses_regional_date_text(f))
+            })
+    })
+}
+
+fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_core::Region, progress: &OpenProgress) -> Result<PreparedOpen> {
+    // Only an existing empty .xlsx on disk is a placeholder for a new workbook.
+    let empty_placeholder = str_param(p, "path").is_some()
+        && bytes.is_empty()
+        && std::path::Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
     let encrypted = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Encrypted;
     let (mut wb, warnings) = if empty_placeholder {
         (gridcraft_model::Workbook::new(), Vec::new())
@@ -90,8 +175,9 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
             Some(_) => {}
         }
     }
+    let mut needs_eval = needs_recalc(&wb);
     // DATEVALUE and TIMEVALUE must use the session region on the first opening-time recalc.
-    wb.region = s.region();
+    wb.region = region;
     wb.source_dir = str_param(p, "path").and_then(crate::io::source_dir);
     // What `CELL("filename")` reports (#1489). A workbook opened from bytes knows its name but
     // never a folder, so it reports `[name]Sheet` with none; an import reports the file it came
@@ -112,6 +198,31 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     // workbook decrypted with its password, so Save never replaces the encrypted original with
     // an unprotected copy.
     let path = str_param(p, "path").filter(|_| !imported && !encrypted && !read_only).map(str::to_string);
+    let content_is_xlsx = crate::io::FileKind::from_path(&name).is_none() && gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Xlsx;
+    // GETPIVOTDATA reads a pivot without cached cells through the indexer, which `DocState::new`
+    // installs: this calculation runs before any document may have been made.
+    let _ = gridcraft_model::PIVOT_INDEXER.set(crate::pivot::index_cells);
+    let mut calc = Calc::new();
+    // Build the graph once either way; a file whose formulas can show their saved results skips
+    // evaluation entirely.
+    calc.rebuild(&wb);
+    needs_eval |= calc.has_dynamic_formulas();
+    if needs_eval {
+        progress.calculating.store(true, Ordering::Relaxed);
+        if !progress.cancelled.load(Ordering::Relaxed) {
+            calc.recalc_all(&mut wb);
+        }
+    }
+    // Otherwise cached results from the file stay as saved; the dependency graph is ready for
+    // the first edit or manual recalculation.
+    // A read-only open keeps where it came from, which Save must not replace.
+    let read_only_source = str_param(p, "path").filter(|_| read_only).map(str::to_string);
+    Ok(PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source })
+}
+
+/// Adds a prepared workbook to the session: the rest of `file.open`, and its result.
+fn finish_open(s: &mut Session, prepared: PreparedOpen) -> Result<Json> {
+    let PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source } = prepared;
     // Replace an untouched blank Book1 like Excel does.
     if s.documents().len() == 1
         && s.active().is_some_and(|d| d.path.is_none() && !d.is_dirty() && d.undo.is_empty() && d.wb.sheets.iter().all(|sh| sh.cells.is_empty()))
@@ -119,11 +230,9 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
         s.close_document(0);
     }
     // Someone else may have made the file: its active content asks before it runs.
-    let mut doc = DocState::new(wb, path, title, crate::Trust::FromFile);
-    if read_only {
-        doc.read_only_source = str_param(p, "path").map(str::to_string);
-    }
-    if crate::io::FileKind::from_path(&name).is_none() && gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Xlsx {
+    let mut doc = DocState::with_calc(wb, calc, path, title, crate::Trust::FromFile);
+    doc.read_only_source = read_only_source;
+    if content_is_xlsx {
         doc.content_kind = Some(crate::io::FileKind::Xlsx);
     }
     let i = s.add_document(doc);
@@ -316,7 +425,7 @@ fn options(s: &mut Session, _: &Json) -> Result<Json> {
             gridcraft_model::CalcMode::AutomaticExceptTables => "automaticExceptTables",
             gridcraft_model::CalcMode::Manual => "manual",
         };
-        json!({"mode": mode, "iterative": c.iterative, "maxIterations": c.max_iterations, "maxChange": c.max_change, "precisionAsDisplayed": c.precision_as_displayed})
+        json!({"mode": mode, "iterative": c.iterative, "maxIterations": c.max_iterations, "maxChange": c.max_change, "precisionAsDisplayed": c.precision_as_displayed, "multiThreaded": c.multi_threaded, "threads": c.threads})
     });
     Ok(json!({"calculation": calculation}))
 }

@@ -2,6 +2,7 @@ use super::array::{Acc, Agg, zip2, zip3};
 use super::format::same_kind;
 use super::special::{ev_shape, resized_sum_range, resizes_sum_range};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, Pipe, Value, compare, err};
+use gridcraft_formula::SheetSel;
 use std::sync::Arc;
 
 /// What a call of a function can evaluate to, by [`Evaluator::call`]'s dispatch (see
@@ -34,7 +35,7 @@ pub fn call_gives(name: &str) -> CallGives {
         }
         "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS" | "CELL" | "GETPIVOTDATA"
         | "SUBTOTAL" | "AGGREGATE" | "TEXT" | "ISOMITTED" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "GROUPBY" | "PIVOTBY"
-        | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" => CallGives::Value,
+        | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "SUM" | "COUNT" | "AVERAGE" => CallGives::Value,
         _ if super::special::is_special(name) => CallGives::MayBeReference,
         _ if gridcraft_functions::lookup(name).is_some() => CallGives::Value,
         _ => CallGives::ByName,
@@ -181,6 +182,19 @@ impl<'h> Evaluator<'h> {
             "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" => {
                 self.host.note_volatile();
                 self.builtin(name, args)
+            }
+            // Built-ins that fold ranges. Matched here so a column of `SUM` does not allocate a
+            // name lookup. Arity matches the registry (at least one argument, no maximum).
+            "SUM" | "COUNT" | "AVERAGE" => {
+                if args.is_empty() {
+                    return err(CellError::Value);
+                }
+                let kind = match name {
+                    "COUNT" => Agg::Count,
+                    "AVERAGE" => Agg::Average,
+                    _ => Agg::Sum,
+                };
+                self.aggregate(kind, args)
             }
             _ => self.builtin(name, args),
         }
@@ -429,21 +443,46 @@ impl<'h> Evaluator<'h> {
     /// Performs aggregation operations without copying its ranges: blocks are folded over the stored
     /// cells, so no array is built and there is no `MAX_CELLS` limit. Arguments are evaluated and read one
     /// after another, as the array path does, so volatile formulas (like `RAND`) see the same order.
-    /// Only `SUM`, `COUNT` and `AVG` are supported currently.
+    /// Only `SUM`, `COUNT` and `AVERAGE` are supported currently.
     fn aggregate(&mut self, kind: Agg, args: &[Expr]) -> Ev {
+        // `SUM(E1:J1)` is a current-sheet reference. Fold it without building a reference vector.
+        if args.iter().all(|a| matches!(a, Expr::Ref(r) if matches!(r.sheet, SheetSel::Current))) {
+            let mut acc = Acc::default();
+            let mut first_error = None;
+            for a in args {
+                let Expr::Ref(r) = a else { return err(CellError::Value) };
+                let area = Area { sheet: self.sheet, range: r.range() };
+                if let Err(e) = self.aggregate_area(kind, &area, &mut acc)
+                    && first_error.is_none()
+                {
+                    first_error = Some(e);
+                }
+            }
+            return first_error.unwrap_or_else(|| Ev::V(acc.finish(kind)));
+        }
         let mut acc = Acc::default();
         let mut first_error = None;
         for a in args {
             let ev = self.eval(a);
-            let steps = match ev {
-                Ev::R(areas) => areas.iter().map(|area| self.aggregate_area(kind, area, &mut acc)).collect(),
+            let step = match ev {
+                Ev::R(areas) => {
+                    let mut bad = None;
+                    for area in &areas {
+                        if let Err(e) = self.aggregate_area(kind, area, &mut acc)
+                            && bad.is_none()
+                        {
+                            bad = Some(e);
+                        }
+                    }
+                    bad
+                }
                 ev => {
                     let value = self.deref(ev);
-                    vec![self.aggregate_value(kind, value, false, &mut acc)]
+                    self.aggregate_value(kind, value, false, &mut acc).err()
                 }
             };
             if first_error.is_none() {
-                first_error = steps.into_iter().find_map(Result::err);
+                first_error = step;
             }
         }
         first_error.unwrap_or_else(|| Ev::V(acc.finish(kind)))
@@ -549,8 +588,8 @@ mod tests {
         // not be what a new arm gives. So every name `Evaluator::call` matches is in one of
         // `call_gives`'s explicit lists, read from the source of both, and every special function
         // is a function to `call_gives`.
-        let source = include_str!("call.rs");
-        let dispatch = between(source, "pub(super) fn call(&mut self, name: &str, args: &[Expr]) -> Ev {", "\n        }\n");
+        let source = include_str!("call.rs").replace("\r\n", "\n");
+        let dispatch = between(&source, "pub(super) fn call(&mut self, name: &str, args: &[Expr]) -> Ev {", "\n        }\n");
         let arms: Vec<&str> = dispatch
             .lines()
             .filter(|line| line.starts_with("            \"") || line.starts_with("            | \""))
@@ -559,12 +598,12 @@ mod tests {
         for expected in ["IF", "INDIRECT", "XLOOKUP", "GROUPBY", "RANDARRAY"] {
             assert!(arms.contains(&expected), "the scan of the dispatch finds {expected}: {arms:?}");
         }
-        let listed = quoted_names(between(source, "pub fn call_gives(name: &str) -> CallGives {", "_ if super::special::is_special"));
+        let listed = quoted_names(between(&source, "pub fn call_gives(name: &str) -> CallGives {", "_ if super::special::is_special"));
         for name in &arms {
             assert!(listed.contains(name), "{name} is dispatched by `Evaluator::call` but not listed in `call_gives`");
         }
-        let special = include_str!("special.rs");
-        let is_special = quoted_names(between(special, "pub(super) fn is_special(n: &str) -> bool {", "\n}\n"));
+        let special = include_str!("special.rs").replace("\r\n", "\n");
+        let is_special = quoted_names(between(&special, "pub(super) fn is_special(n: &str) -> bool {", "\n}\n"));
         assert!(is_special.contains(&"LAMBDA"), "the scan of `is_special` finds LAMBDA: {is_special:?}");
         for name in is_special.iter().chain(crate::SPECIAL_FUNCTIONS) {
             assert_ne!(call_gives(name), CallGives::ByName, "{name}");

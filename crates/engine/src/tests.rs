@@ -5525,7 +5525,10 @@ fn calculation_options_enable_iterative_calculation() {
     assert!(!s.doc().unwrap().calc.circular.is_empty());
     // Switching it on recalculates the loop.
     let r = s.execute("formulas.calculationOptions", json!({"iterative": true})).unwrap();
-    assert_eq!(r, json!({"mode": "Automatic", "iterative": true, "maxIterations": 100, "maxChange": 0.001, "precisionAsDisplayed": false}));
+    assert_eq!(
+        r,
+        json!({"mode": "Automatic", "iterative": true, "maxIterations": 100, "maxChange": 0.001, "precisionAsDisplayed": false, "multiThreaded": true, "threads": 0})
+    );
     near(&s, "A1", 10.0);
     near(&s, "A2", 10.0);
     assert!(s.doc().unwrap().calc.circular.is_empty());
@@ -10005,6 +10008,92 @@ fn pivot_new_sheet_destination_respects_workbook_structure_protection() {
 
 /// A password set in GridCraft is kept in every form a file stores; XLSX writes its Excel form,
 /// so a sheet or workbook password survives saving and reopening and still unprotects.
+/// `file.open` refused after a workbook was offered leaves nothing behind: the next one reads the file.
+#[test]
+fn a_discarded_prepared_workbook_is_not_used_by_a_later_open() {
+    let dir = std::env::temp_dir().join(format!("gridcraft-prepared-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("book.csv");
+    let text = path.to_string_lossy().into_owned();
+    std::fs::write(
+        &path, "1
+",
+    )
+    .unwrap();
+    let prepared = crate::cmd::file::prepare_open(&json!({"path": text}), Session::new().region(), &Default::default()).unwrap();
+    std::fs::write(
+        &path, "2
+",
+    )
+    .unwrap();
+    let mut s = Session::new();
+    s.new_workbook();
+    s.offer_prepared_open(text.clone(), prepared);
+    s.discard_prepared_open();
+    s.execute("file.open", json!({"path": text})).unwrap();
+    let value = s.doc().unwrap().wb.active().unwrap().value(gridcraft_core::CellRef::new(0, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(value, gridcraft_core::Value::Number(2.0));
+}
+
+/// A saved workbook with cached results opens with those results (no full recalculation); a
+/// manual recalculation and a workbook whose formula has no cached value still calculate.
+#[test]
+fn opening_a_file_uses_cached_formula_values_without_recalculating() {
+    let mut wb = gridcraft_model::Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.cells.set(
+        CellRef::new(0, 0),
+        gridcraft_model::Cell {
+            value: Value::Number(7.0),
+            formula: Some(std::sync::Arc::new(gridcraft_model::Formula::new("=1+2"))),
+            ..Default::default()
+        },
+    );
+    let bytes = crate::io::save_bytes(&wb, "cached.xlsx").unwrap();
+    let b64 = crate::io::base64_encode(&bytes);
+    let mut s = Session::new();
+    s.execute("file.open", json!({"name": "cached.xlsx", "base64": b64})).unwrap();
+    assert_eq!(v(&s, "A1"), Value::Number(7.0), "the file's cached result, not 3");
+    assert_eq!(s.doc().unwrap().revision, 1, "no recalculation ran while opening");
+    assert_eq!(s.doc().unwrap().trust, crate::Trust::FromFile);
+    s.execute("formulas.calculateNow", json!({})).unwrap();
+    assert_eq!(v(&s, "A1"), Value::Number(3.0));
+
+    // A formula cell with no cached value is calculated when the file opens.
+    let mut wb = gridcraft_model::Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.cells.set(CellRef::new(0, 0), gridcraft_model::Cell::formula(gridcraft_model::Formula::new("=1+2")));
+    let bytes = crate::io::save_bytes(&wb, "uncached.xlsx").unwrap();
+    let b64 = crate::io::base64_encode(&bytes);
+    let mut s = Session::new();
+    s.execute("file.open", json!({"name": "uncached.xlsx", "base64": b64})).unwrap();
+    assert_eq!(v(&s, "A1"), Value::Number(3.0));
+}
+
+#[test]
+fn calculation_options_sets_thread_settings() {
+    let mut s = s();
+    let r = s.execute("formulas.calculationOptions", json!({"multiThreaded": false})).unwrap();
+    assert_eq!(r["multiThreaded"], false);
+    assert!(!s.doc().unwrap().wb.calc.multi_threaded);
+    assert!(s.take_ui_requests().is_empty(), "the command does not open a dialog");
+    let r = s.execute("formulas.calculationOptions", json!({"multiThreaded": true, "threads": 3})).unwrap();
+    assert_eq!(r["threads"], 3);
+    assert_eq!(s.doc().unwrap().wb.calc.threads, 3);
+    let r = s.execute("formulas.calculationOptions", json!({"threads": 1000})).unwrap();
+    assert_eq!(r["threads"], 1000);
+    assert_eq!(s.doc().unwrap().wb.calc.threads, 1000);
+    let r = s.execute("formulas.calculationOptions", json!({"threads": 5000})).unwrap();
+    assert_eq!(r["threads"], 1024);
+    assert_eq!(s.doc().unwrap().wb.calc.threads, 1024);
+    let r = s.execute("formulas.calculationOptions", json!({"threads": 0})).unwrap();
+    assert_eq!(r["threads"], 0);
+    let r = s.execute("formulas.calculationOptions", json!({})).unwrap();
+    assert_eq!(r["multiThreaded"], true);
+    assert!(s.take_ui_requests().is_empty());
+}
+
 #[test]
 fn passwords_set_in_gridcraft_survive_xlsx_saving() {
     let mut s = s();

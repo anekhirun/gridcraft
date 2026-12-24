@@ -670,6 +670,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     let mut app = SheetApp::new(Session::new(), services());
+    app.background_open = true;
     app.watch_desktop_theme();
     // Load the saved region and then the explicit override before a sample, blank workbook
     // or command-line file can perform its first recalculation.
