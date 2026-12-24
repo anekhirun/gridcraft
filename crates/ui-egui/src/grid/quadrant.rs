@@ -465,7 +465,7 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     // Rotated text wraps along its own direction (below), not across the column width.
     if !rotated && can_wrap && (st.align.wrap || st.align.h == HAlign::Justify) {
         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
-        let mut job = cell_job(text.clone(), font.clone(), color, wrap_w, slant);
+        let mut job = cell_job(p.ctx(), text.clone(), font.clone(), color, wrap_w, slant);
         job.direction = direction;
         job.halign_min_is_start = false;
         job.halign = match painted_halign(halign, geo.rtl) {
@@ -499,7 +499,7 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     let shrunk = small.is_some();
     let font = small.unwrap_or(font);
     let layout = |text: String| {
-        let mut job = cell_job(text, font.clone(), color, f32::INFINITY, slant);
+        let mut job = cell_job(p.ctx(), text, font.clone(), color, f32::INFINITY, slant);
         job.direction = direction;
         job.halign_min_is_start = false;
         p.layout_job(job)
@@ -595,7 +595,7 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
         let angle = -(st.align.rotation as f32).to_radians();
         // Upright (±90°) wrapped text wraps to the row height: lines then stack across the column.
         let galley = if can_wrap && st.align.wrap && st.align.rotation.abs() == 90 {
-            let mut job = cell_job(text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant);
+            let mut job = cell_job(p.ctx(), text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant);
             job.direction = direction;
             p.layout_job(job)
         } else {

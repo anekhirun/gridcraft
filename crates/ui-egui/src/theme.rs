@@ -368,6 +368,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     }
     ctx.options_mut(|o| o.fallback_theme = egui::Theme::Light);
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    crate::text_thai::install_line_breaker(ctx);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(6.0, 3.0);

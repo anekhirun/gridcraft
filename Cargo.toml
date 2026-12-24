@@ -62,6 +62,8 @@ craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "d52
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436", version = "0.1.0" }
 craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436", version = "0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436", version = "0.1.0" }
+# Line breaks and dictionary word breaks (Thai) under the grid's wrapped cells; same craft-libs revision as above.
+craft-text = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436", version = "0.1.0", features = ["thai"] }
 
 # foundation
 thiserror = "2"

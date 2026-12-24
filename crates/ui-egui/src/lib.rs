@@ -65,6 +65,7 @@ mod sparkcache;
 pub mod tabs;
 pub mod text_box;
 mod text_direction;
+pub mod text_thai;
 pub mod theme;
 #[cfg(not(target_arch = "wasm32"))]
 mod updates_ui;

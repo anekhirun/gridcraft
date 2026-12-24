@@ -232,12 +232,8 @@ pub(super) fn merged_edges(wb: &Workbook, si: usize, sh: &Sheet, geo: &Geo, area
 
 /// One cell's text as a layout job, wrapped at `wrap` (`f32::INFINITY`: one line). `slant` draws it
 /// oblique, for an italic cell whose font has no italic face (see [`crate::fonts::is_slanted`]).
-pub(super) fn cell_job(text: String, font: FontId, color: Color32, wrap: f32, slant: bool) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::simple(text, font, color, wrap);
-    for section in &mut job.sections {
-        section.format.italics = slant;
-    }
-    job
+pub(super) fn cell_job(ctx: &egui::Context, text: String, font: FontId, color: Color32, wrap: f32, slant: bool) -> egui::text::LayoutJob {
+    crate::text_thai::cell_job(ctx, text, font, color, wrap, slant)
 }
 
 /// Paints one cell's text; `bold_dx` > 0 paints it again that far right, to thicken a bold cell

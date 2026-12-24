@@ -128,6 +128,7 @@ mod tab_split;
 mod table_headings;
 mod text_box_editing;
 mod text_overflow_scroll;
+mod thai_wrapping;
 mod touch_pan;
 mod trace_navigation;
 mod translated_form_fields;

@@ -16,14 +16,11 @@ pub struct CraftFont {
 }
 
 impl CraftFont {
-    /// CJK fallback faces share the primary baseline; symbols keep their centered metrics.
+    /// Script faces share the primary baseline so digits and Latin beside Thai, Hebrew or CJK
+    /// keep one baseline; symbol faces keep their centered metrics.
     fn font_data(&self) -> FontData {
         let mut data = FontData::from_static(self.bytes);
-        data.tweak.set_baseline_fallback(
-            self.scripts
-                .iter()
-                .any(|script| matches!(*script, "Hani" | "Hans" | "Hant" | "Jpan" | "Hira" | "Kana" | "Hrkt" | "Hang" | "Kore" | "Bopo")),
-        );
+        data.tweak.set_baseline_fallback(!self.scripts.contains(&"Zsym"));
         data
     }
 }
@@ -641,17 +638,29 @@ mod font_binding_tests {
 
     /// Synthetic bytes make this metadata check independent of the host's installed fonts.
     #[test]
-    fn craft_cjk_scripts_opt_into_the_shared_baseline() {
+    fn craft_script_faces_opt_into_the_shared_baseline() {
         use egui::epaint::text::FallbackAlign;
-        const CJK: &[&[&str]] = &[&["Hani", "Hans"], &["Hant", "Bopo"], &["Jpan", "Latn"], &["Hira", "Kana"], &["Hrkt", "Latn"], &["Hang", "Kore"]];
-        for scripts in CJK {
+        const SCRIPT: &[&[&str]] = &[
+            &["Hani", "Hans"],
+            &["Hant", "Bopo"],
+            &["Jpan", "Latn"],
+            &["Hira", "Kana"],
+            &["Hrkt", "Latn"],
+            &["Hang", "Kore"],
+            &["Thai"],
+            &["Thai", "Latn"],
+            &["Hebr"],
+            &["Arab"],
+            &["Deva"],
+        ];
+        for scripts in SCRIPT {
             let font = CraftFont { family: "Synthetic", style: "Regular", scripts, bytes: epaint_default_fonts::UBUNTU_LIGHT };
-            assert_eq!(font.font_data().tweak.fallback_align, FallbackAlign::Baseline);
+            assert_eq!(font.font_data().tweak.fallback_align, FallbackAlign::Baseline, "{scripts:?}");
         }
-        const OTHER: &[&[&str]] = &[&["Zsym", "Zsye"], &["Latn", "Arab"]];
-        for scripts in OTHER {
+        const SYMBOLS: &[&[&str]] = &[&["Zsym"], &["Zsym", "Zsye"]];
+        for scripts in SYMBOLS {
             let font = CraftFont { family: "Synthetic", style: "Regular", scripts, bytes: epaint_default_fonts::UBUNTU_LIGHT };
-            assert_eq!(font.font_data().tweak.fallback_align, FallbackAlign::Center, "symbols and non-CJK keep their alignment");
+            assert_eq!(font.font_data().tweak.fallback_align, FallbackAlign::Center, "symbols keep their centered alignment");
         }
     }
 

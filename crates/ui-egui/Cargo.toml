@@ -18,6 +18,7 @@ craft-keymap = { workspace = true }
 craft-print = { workspace = true }
 craft-theme = { workspace = true }
 craft-window = { workspace = true }
+craft-text = { workspace = true }
 gridcraft-engine = { workspace = true }
 gridcraft-chart = { workspace = true }
 # `monochrome_emoji_fonts` restores the Noto Emoji and emoji-icon faces that 0.37 moved behind

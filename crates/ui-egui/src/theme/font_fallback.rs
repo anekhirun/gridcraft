@@ -36,8 +36,9 @@ pub(super) fn load_faces(fonts: &mut FontDefinitions, faces: Vec<(&'static str, 
                 break; // a face loaded for an earlier script already covers this one
             }
             if let Some(mut fd) = try_load(&[(path.as_str(), *index)]) {
-                // CJK text shares the Latin baseline; symbols and emoji keep box centering.
-                fd.tweak.set_baseline_fallback(key.starts_with("sys-cjk-"));
+                // Script faces share the baseline of the face they interrupt, so digits and Latin
+                // beside Thai, Hebrew or CJK do not float; symbol faces stay centered.
+                fd.tweak.set_baseline_fallback(!key.starts_with("sys-symbols"));
                 fonts.font_data.insert(key.to_string(), Arc::new(fd));
                 keys.push(key.to_string());
                 loaded.push(path.clone());
@@ -58,7 +59,8 @@ pub(super) fn load_fallback(_fonts: &mut FontDefinitions, _han: HanOrder) -> Vec
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn load_preferred_arabic(fonts: &mut FontDefinitions) -> Vec<String> {
     let Some((path, index)) = fontconfig_arabic() else { return Vec::new() };
-    let Some(fd) = try_load(&[(path.as_str(), index)]) else { return Vec::new() };
+    let Some(mut fd) = try_load(&[(path.as_str(), index)]) else { return Vec::new() };
+    fd.tweak.set_baseline_fallback(true);
     fonts.font_data.insert(PREFERRED_ARABIC.into(), Arc::new(fd));
     vec![PREFERRED_ARABIC.into()]
 }

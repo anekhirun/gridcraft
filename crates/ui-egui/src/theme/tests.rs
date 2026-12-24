@@ -2,6 +2,28 @@ use super::*;
 use crate::i18n::Language;
 
 #[test]
+/// Script fallback faces share the primary baseline; symbol faces stay centered (#3633).
+fn script_fallback_faces_share_the_baseline_and_symbols_stay_centered() {
+    use egui::epaint::text::FallbackAlign;
+    let fonts = font_definitions_for_language(Language::En);
+    let mut saw_script_face = false;
+    for (key, fd) in &fonts.font_data {
+        if !key.starts_with("sys-") || key == &format!("sys-{CELL}") || key == &format!("sys-{UI}") {
+            continue;
+        }
+        if key.starts_with("sys-symbols") {
+            assert_eq!(fd.tweak.fallback_align, FallbackAlign::Center, "{key}");
+        } else if key == "sys-thai" || key.starts_with("sys-cjk-") || key == "sys-hebrew" {
+            assert_eq!(fd.tweak.fallback_align, FallbackAlign::Baseline, "{key}");
+            saw_script_face = true;
+        }
+    }
+    if !saw_script_face {
+        eprintln!("skipped script fallback baseline: no Thai, CJK or Hebrew face installed");
+    }
+}
+
+#[test]
 /// Loaded script-fallback faces end each role chain just before the craft fonts, in the language's order.
 fn fallback_faces_are_appended_to_every_family() {
     // Structural: whatever loaded, the non-Latin fallback keys must sit at the end of each chain

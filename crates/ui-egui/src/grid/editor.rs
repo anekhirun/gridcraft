@@ -1,4 +1,4 @@
-use super::cell_paint::ink_on;
+use super::cell_paint::{cell_job, ink_on};
 use super::geo::Geo;
 use super::{
     Align2, Arc, CellRef, Color32, FontId, PatternType, Rect, Sheet, SheetApp, Stroke, StrokeKind, Tokens, Workbook, json, pos2, theme, vec2,
@@ -41,10 +41,12 @@ pub(super) fn in_cell_editor(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, s
     let (w, h) = if wrap {
         // The field wraps at the width it is given (the editor's less its 2 px inset a side): its
         // frame is `Frame::NONE`, so no text margin is taken off.
-        let wrapped = ui.painter().layout(ed.text.clone(), font.clone(), Color32::BLACK, (rect.width() - 4.0).max(1.0));
+        let job = cell_job(ui.ctx(), ed.text.clone(), font.clone(), Color32::BLACK, (rect.width() - 4.0).max(1.0), false);
+        let wrapped = ui.painter().layout_job(job);
         (rect.width(), (wrapped.size().y.max(size * 1.3 * shown) + 4.0).max(rect.height()))
     } else {
-        let text_w = ui.painter().layout_no_wrap(ed.text.clone(), font.clone(), Color32::BLACK).size().x;
+        let job = cell_job(ui.ctx(), ed.text.clone(), font.clone(), Color32::BLACK, f32::INFINITY, false);
+        let text_w = ui.painter().layout_job(job).size().x;
         // Excel keeps the cell's height for one line and only grows for extra lines.
         let h = if lines > 1.0 { (size * 1.3 * lines + 4.0).max(rect.height()) } else { rect.height() };
         (editor_width(text_w, rect.width(), size).min(geo.cells.right() - rect.left()), h)
