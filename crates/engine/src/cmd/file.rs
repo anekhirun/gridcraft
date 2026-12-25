@@ -13,7 +13,16 @@ pub use losses::{SaveLosses, save_losses, xlsx_save_losses};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "file.new", "New Workbook", ["File"], Some("Cmd+N"), "{sample?: \"budget\"|\"sales\"|\"grades\"}", always, new_workbook),
+        cmd!(noundo "file.new", "New Workbook", ["File"], Some("Cmd+N"), "{sample?: \"budget\"|\"sales\"|\"grades\", template?: path | {path} | {name, base64} (a .xltx/.xltm template opened as a new unsaved workbook)}", always, new_workbook),
+        cmd!(
+            noundo "file.newFromTemplate",
+            "New from Template…",
+            ["File"],
+            None,
+            "{path} | {name, base64}: opens a .xltx/.xltm template (by extension or workbook content type) as a new untitled workbook so saving asks for a new .xlsx/.xlsm and never overwrites the template",
+            always,
+            new_from_template
+        ),
         cmd!(noundo "file.open", "Open…", ["File"], Some("Cmd+O"), "{path} | {name, base64}, plus {password} for a password-protected workbook, {modifyPassword} for one with a password to modify (or {readOnly: true} to open it without; Save then asks for a new file), {csvAsText?: bool} to keep every csv/tsv/txt field as text, with no number or date conversion, and {tolerant?: bool} (or {repair: true}) to open a damaged .xlsx tolerantly, keeping readable cells and listing repaired or skipped parts in warnings (xlsx, xlsm, xls import, xlsb and ods data import, csv, tsv, txt, json)", always, open),
         cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?} (xlsx by default; .csv/.tsv/.json/.html/.pdf by extension) → {path, bytes, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported(s, "file.save", p, save)),
         cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path} (.xlsx, .csv, .tsv, .json, .html, or .pdf: a PDF of the active sheet) → {path, bytes, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported(s, "file.saveAs", p, save_as)),
@@ -40,6 +49,17 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Create a blank or sample workbook using the session region before its first calculation.
 fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
+    // `file.new {template: "…"}` is the same as `file.newFromTemplate`: templates never become
+    // the new workbook's save target.
+    if let Some(template) = p.get("template").filter(|v| !v.is_null()) {
+        if let Some(path) = template.as_str() {
+            return new_from_template(s, &json!({"path": path}));
+        }
+        if template.is_object() {
+            return new_from_template(s, template);
+        }
+        return Err(bad("file.new", "`template` must be a file path or an object with path or name, base64"));
+    }
     let i = match str_param(p, "sample") {
         Some(name) => {
             let mut wb = crate::sample::build(name).ok_or_else(|| bad("file.new", format!("unknown sample `{name}`")))?;
@@ -50,6 +70,31 @@ fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
         None => s.new_workbook(),
     };
     Ok(json!({"index": i, "title": s.doc()?.display_title()}))
+}
+
+/// Opens a `.xltx`/`.xltm` template as a new unsaved workbook. The template's own file is never
+/// the document's path; Save/Save As writes a new `.xlsx`/`.xlsm` workbook (`.xltm` keeps its VBA
+/// project when saved as `.xlsm`). Accepts the same `{path}` or `{name, base64}` inputs as
+/// [`open`], and refuses a file whose extension and workbook content type are not a template.
+fn new_from_template(s: &mut Session, p: &Json) -> Result<Json> {
+    if str_param(p, "path").is_none() && str_param(p, "base64").is_none() {
+        s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({"template": true})));
+        return ok();
+    }
+    let is_template = if let Some(path) = str_param(p, "path") {
+        crate::io::is_template_name(path) || {
+            let bytes = crate::io::read_file(path)?;
+            matches!(gridcraft_xlsx::package_kind(&bytes), Some(gridcraft_xlsx::XlsxKind::Template | gridcraft_xlsx::XlsxKind::MacroTemplate))
+        }
+    } else {
+        let name = str_param(p, "name").unwrap_or("Book.xltx");
+        let bytes = crate::io::base64_decode(str_param(p, "base64").unwrap_or("")).ok_or_else(|| bad("file.newFromTemplate", "invalid base64"))?;
+        crate::io::is_template(name, &bytes)
+    };
+    if !is_template {
+        return Err(bad("file.newFromTemplate", "the file is not a .xltx or .xltm template"));
+    }
+    open(s, p)
 }
 
 /// Open a file or supplied bytes, then attach its document under the current session region.
@@ -110,6 +155,9 @@ pub struct PreparedOpen {
     repaired: bool,
     /// The damaged file's path and bytes, kept in the recovery folder before any save can replace it.
     repair_original: Option<(String, Vec<u8>)>,
+    /// Opened from a `.xltx`/`.xltm` template (by extension or workbook content type): a new
+    /// untitled workbook with no save path, so saving never overwrites the template.
+    from_template: bool,
 }
 
 /// `file.open`'s reading and preparing, for `{path}` or `{name, base64}`: it needs no session,
@@ -164,6 +212,7 @@ fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_co
         && bytes.is_empty()
         && std::path::Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
     let encrypted = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Encrypted;
+    let template = !empty_placeholder && crate::io::is_template(&name, &bytes);
     let tolerant = bool_param(p, "tolerant").or_else(|| bool_param(p, "repair")).unwrap_or(false);
     let (mut wb, warnings, repaired) = if empty_placeholder {
         (gridcraft_model::Workbook::new(), Vec::new(), false)
@@ -204,15 +253,20 @@ fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_co
     let imported =
         matches!(crate::io::FileKind::from_path(&name), Some(crate::io::FileKind::Ods | crate::io::FileKind::Xlsb | crate::io::FileKind::Xls))
             || matches!(gridcraft_xlsx::sniff(&bytes), gridcraft_xlsx::Format::Ods | gridcraft_xlsx::Format::Xlsb | gridcraft_xlsx::Format::Xls);
-    let title = if imported {
+    let title = if template {
+        // A template opens as a new untitled workbook, as Excel does: Budget.xltx → Budget1.
+        let stem = std::path::Path::new(&name).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book");
+        format!("{stem}1")
+    } else if imported {
         format!("{} (imported).xlsx", std::path::Path::new(&name).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book"))
     } else {
         std::path::Path::new(&name).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Book").to_string()
     };
     // An import has no save target: ordinary Save must ask for a new destination. Neither does a
     // workbook decrypted with its password, so Save never replaces the encrypted original with
-    // an unprotected copy.
-    let path = str_param(p, "path").filter(|_| !imported && !encrypted && !read_only).map(str::to_string);
+    // an unprotected copy. A template is likewise a new workbook, so Save As writes a new
+    // .xlsx/.xlsm and the template file stays untouched.
+    let path = str_param(p, "path").filter(|_| !imported && !encrypted && !read_only && !template).map(str::to_string);
     let content_is_xlsx = crate::io::FileKind::from_path(&name).is_none() && gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Xlsx;
     // GETPIVOTDATA reads a pivot without cached cells through the indexer, which `DocState::new`
     // installs: this calculation runs before any document may have been made.
@@ -233,12 +287,25 @@ fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_co
     // A read-only open keeps where it came from, which Save must not replace.
     let read_only_source = str_param(p, "path").filter(|_| read_only).map(str::to_string);
     let repair_original = if repaired { path.clone().map(|original| (original, bytes)) } else { None };
-    Ok(PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source, from_encrypted: encrypted, repaired, repair_original })
+    Ok(PreparedOpen {
+        wb,
+        calc,
+        warnings,
+        path,
+        title,
+        content_is_xlsx,
+        read_only_source,
+        from_encrypted: encrypted,
+        repaired,
+        repair_original,
+        from_template: template,
+    })
 }
 
 /// Adds a prepared workbook to the session: the rest of `file.open`, and its result.
 fn finish_open(s: &mut Session, prepared: PreparedOpen) -> Result<Json> {
-    let PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source, from_encrypted, repaired, repair_original } = prepared;
+    let PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source, from_encrypted, repaired, repair_original, from_template } =
+        prepared;
     let mut warnings = warnings;
     // Keep a damaged workbook's original bytes before any later save can replace the user's file.
     let backup_id = if let Some((original_path, bytes)) = repair_original {
@@ -277,14 +344,19 @@ fn finish_open(s: &mut Session, prepared: PreparedOpen) -> Result<Json> {
         s.ui_requests.push(crate::UiRequest::Message(message));
     }
     let d = s.doc()?;
-    Ok(json!({
+    let mut out = json!({
         "index": i,
         "title": d.display_title(),
         "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
         "warnings": warnings,
         "repaired": repaired,
         "repairBackup": backup_id
-    }))
+    });
+    if from_template {
+        out["template"] = json!(true);
+        out["path"] = Json::Null;
+    }
+    Ok(out)
 }
 
 /// Whether two paths name one file, whatever their spelling (`./book.xlsx`, a symlink).

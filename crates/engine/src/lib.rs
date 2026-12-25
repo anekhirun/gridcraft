@@ -464,25 +464,62 @@ impl DocState {
     /// active sheet's active cell. View state never makes the workbook dirty.
     pub fn store_view(&mut self, tops: &[(usize, CellRef)]) {
         let active = self.selection.active;
+        let ranges = self.selection.ranges.clone();
         let si = self.wb.active_sheet();
-        let changed = tops.iter().any(|(i, c)| self.wb.sheets.get(*i).is_some_and(|sh| sh.view_top_left != *c))
-            || self.wb.sheets.get(si).is_some_and(|sh| sh.view_active != active);
+        let split_view_changed = |sh: &gridcraft_model::Sheet, c: CellRef| -> bool {
+            let Some(split) = sh.split_pane.as_ref().filter(|s| s.is_active()) else { return false };
+            split.top_left != Some(c) || split.panes.get(split.primary_pane()).is_some_and(|view| view.top_left != c)
+        };
+        let active_split_changed = self.wb.sheets.get(si).and_then(|sh| sh.split_pane.as_ref()).is_some_and(|split| {
+            let active_pane = split.active_pane.as_deref().unwrap_or(split.primary_pane());
+            split.panes.get(active_pane).is_some_and(|view| view.active != active || (!view.ranges.is_empty() && view.ranges != ranges))
+        });
+        let changed = tops.iter().any(|(i, c)| self.wb.sheets.get(*i).is_some_and(|sh| sh.view_top_left != *c || split_view_changed(sh, *c)))
+            || self.wb.sheets.get(si).is_some_and(|sh| sh.view_active != active)
+            || active_split_changed;
         if !changed {
             return;
         }
         let dirty = self.is_dirty();
         let wb = Arc::make_mut(&mut self.wb);
         for (i, c) in tops {
-            if let Some(sh) = wb.sheets.get_mut(*i)
-                && sh.view_top_left != *c
-            {
+            let Some(sh) = wb.sheets.get_mut(*i) else { continue };
+            if sh.view_top_left != *c {
                 Arc::make_mut(sh).view_top_left = *c;
             }
+            let split_here = sh.split_pane.as_ref().filter(|s| s.is_active()).is_some();
+            if split_here {
+                let split = Arc::make_mut(sh).split_pane.as_mut();
+                if let Some(split) =
+                    split.filter(|split| split.top_left != Some(*c) || split.panes.get(split.primary_pane()).is_some_and(|v| v.top_left != *c))
+                {
+                    split.top_left = Some(*c);
+                    let primary = split.primary_pane();
+                    if let Some(view) = split.panes.get_mut(primary) {
+                        view.top_left = *c;
+                    }
+                }
+            }
         }
-        if let Some(sh) = wb.sheets.get_mut(si)
-            && sh.view_active != active
-        {
-            Arc::make_mut(sh).view_active = active;
+        if let Some(sh) = wb.sheets.get_mut(si) {
+            if sh.view_active != active {
+                Arc::make_mut(sh).view_active = active;
+            }
+            let split_here = sh.split_pane.as_ref().is_some_and(|s| s.is_active());
+            if split_here {
+                let split = Arc::make_mut(sh).split_pane.as_mut();
+                if let Some(split) = split {
+                    let active_pane = split.active_pane.as_deref().unwrap_or(split.primary_pane()).to_string();
+                    if let Some(view) = split.panes.get_mut(&active_pane)
+                        && (view.active != active || (!view.ranges.is_empty() && view.ranges != ranges))
+                    {
+                        view.active = active;
+                        if !view.ranges.is_empty() {
+                            view.ranges = ranges;
+                        }
+                    }
+                }
+            }
         }
         if !dirty {
             self.saved = self.wb.clone();

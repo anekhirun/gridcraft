@@ -371,6 +371,43 @@ fn build_craft_view(sheet: &Sheet, selected: bool) -> CraftSheetView {
         sqref: vec![to_craft_range(RangeRef::cell(sheet.view_active))],
         ..Default::default()
     };
+    // A split keeps each stored pane's own selection, plus the active pane's selection when the
+    // stored views don't cover it yet; without stored pane views the sheet's active selection is
+    // written as before.
+    let selections = match sheet.split_pane.as_ref().filter(|split| split.is_active() && !split.panes.is_empty()) {
+        Some(split) => {
+            let names = split.pane_names();
+            let active_name = split.active_pane.as_deref().filter(|name| names.contains(name)).unwrap_or("topLeft");
+            let list: Vec<CraftSelection> = names
+                .into_iter()
+                .filter_map(|name| {
+                    if let Some(view) = split.panes.get(name) {
+                        let active = view.active;
+                        let ranges = if view.ranges.is_empty() { vec![RangeRef::cell(active)] } else { view.ranges.clone() };
+                        Some(CraftSelection {
+                            pane: Some(name.to_string()),
+                            active_cell: Some(active.a1()),
+                            active_cell_id: None,
+                            sqref: ranges.into_iter().map(to_craft_range).collect(),
+                            ..Default::default()
+                        })
+                    } else if name == active_name {
+                        Some(CraftSelection {
+                            pane: if split.active_pane.is_some() { Some(name.to_string()) } else { None },
+                            active_cell: Some(sheet.view_active.a1()),
+                            active_cell_id: None,
+                            sqref: vec![to_craft_range(RangeRef::cell(sheet.view_active))],
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if list.is_empty() { vec![selection] } else { list }
+        }
+        None => vec![selection],
+    };
     use gridcraft_model::SheetViewMode::{Normal, PageBreakPreview, PageLayout};
     let saved_zoom = |mode| {
         let remembered = sheet.view_zooms.get(mode);
@@ -393,7 +430,7 @@ fn build_craft_view(sheet: &Sheet, selected: bool) -> CraftSheetView {
         top_left_cell: (sheet.view_top_left != CellRef::default() && sheet.freeze.is_none()).then(|| sheet.view_top_left.a1()),
         workbook_view_id: Some(0),
         pane,
-        selections: vec![selection],
+        selections,
         ..Default::default()
     }
 }

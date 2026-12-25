@@ -421,6 +421,20 @@ fn new_tiles(app: &mut SheetApp, ui: &mut Ui, out: &mut Outcome) {
             app.run_or_alert("file.new", json!({}));
             out.close = true;
         }
+        if tile(ui, lang.tr("New from Template…"), None).clicked() {
+            if let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick()) {
+                match app.run("file.newFromTemplate", json!({"path": path})) {
+                    Ok(r) => {
+                        app.backstage = None;
+                        app.show_open_warnings(&r);
+                        out.close = true;
+                    }
+                    Err(e) => app.alert(e),
+                }
+            } else {
+                app.open_dialog("open", json!({"template": true}));
+            }
+        }
         for (i, (name, title)) in gridcraft_engine::sample::SAMPLES.iter().enumerate() {
             if tile(ui, title, Some(i)).clicked() {
                 app.run_or_alert("file.new", json!({"sample": name}));

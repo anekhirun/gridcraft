@@ -375,6 +375,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Exit" => "ออก",
         "Options" => "ตัวเลือก",
         "Blank workbook" => "สมุดงานเปล่า",
+        "New from Template…" => "สร้างจากเทมเพลต…",
         "Recent" => "ล่าสุด",
         "No recent workbooks yet." => "ยังไม่มีสมุดงานล่าสุด",
         "More workbooks" => "สมุดงานเพิ่มเติม",

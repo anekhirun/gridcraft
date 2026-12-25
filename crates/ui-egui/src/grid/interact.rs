@@ -751,6 +751,10 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
     if matches!(app.grid.drag, Drag::ChartData { .. }) && spend_escape(&input.context) {
         app.grid.drag = Drag::None;
     }
+    // Esc during a fill-handle drag drops the dashed preview without filling anything.
+    if matches!(app.grid.drag, Drag::Fill { .. }) && spend_escape(&input.context) {
+        app.grid.drag = Drag::None;
+    }
     if matches!(app.grid.drag, Drag::ResizeCol { .. } | Drag::ResizeRow { .. }) && spend_escape(&input.context) {
         // Undo back to where the drag began, but never past it into an earlier edit.
         let steps = resize_steps(app);

@@ -83,6 +83,68 @@ fn shared_formulas_and_value_types() {
 }
 
 #[test]
+fn template_packages_report_template_content_types_and_keep_macros() {
+    let xltx = include_bytes!("../../tests/fixtures/template.xltx");
+    let xltm = include_bytes!("../../tests/fixtures/template.xltm");
+    assert_eq!(crate::package_kind(xltx), Some(crate::XlsxKind::Template));
+    assert_eq!(crate::package_kind(xltm), Some(crate::XlsxKind::MacroTemplate));
+    let (wb, _) = read_xlsx(xltx).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().name, "Data");
+    assert_eq!(wb.sheet(0).unwrap().value(at("A1")), Value::text("Budget Template"));
+    assert!(wb.vba_project.is_none());
+    let saved = crate::write_xlsx_as(&wb, crate::XlsxKind::Template).unwrap();
+    assert_eq!(crate::package_kind(&saved), Some(crate::XlsxKind::Template));
+    let mut pkg = crate::package::Package::open(&saved).unwrap();
+    let types = String::from_utf8(pkg.read("[Content_Types].xml").unwrap().unwrap()).unwrap();
+    assert!(types.contains("application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"), "{types}");
+    assert!(types.contains("/xl/worksheets/sheet1.xml"), "{types}");
+    assert!(!types.contains("vbaProject"), "a macro-free template never carries a VBA project: {types}");
+
+    let (wb, report) = read_xlsx(xltm).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("macros")), "{:?}", report.warnings);
+    assert_eq!(wb.vba_project.as_deref().map(|v| v.as_slice()), Some(&b"fake-vba-project"[..]));
+    // Saving a macro template as a macro-enabled workbook keeps vbaProject.bin and its content type.
+    let saved = crate::write_xlsx_as(&wb, crate::XlsxKind::MacroWorkbook).unwrap();
+    assert_eq!(crate::package_kind(&saved), Some(crate::XlsxKind::MacroWorkbook));
+    let mut pkg = crate::package::Package::open(&saved).unwrap();
+    let types = String::from_utf8(pkg.read("[Content_Types].xml").unwrap().unwrap()).unwrap();
+    assert!(types.contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml"), "{types}");
+    assert_eq!(pkg.read("xl/vbaProject.bin").unwrap().as_deref(), Some(&b"fake-vba-project"[..]));
+    // A macro template saved as its own kind uses the template content type and still keeps VBA.
+    let saved = crate::write_xlsx_as(&wb, crate::XlsxKind::MacroTemplate).unwrap();
+    assert_eq!(crate::package_kind(&saved), Some(crate::XlsxKind::MacroTemplate));
+    let mut pkg = crate::package::Package::open(&saved).unwrap();
+    let types = String::from_utf8(pkg.read("[Content_Types].xml").unwrap().unwrap()).unwrap();
+    assert!(types.contains("application/vnd.ms-excel.template.macroEnabled.main+xml"), "{types}");
+    assert_eq!(pkg.read("xl/vbaProject.bin").unwrap().as_deref(), Some(&b"fake-vba-project"[..]));
+}
+
+#[test]
+fn split_panes_fixture_reads_four_panes_and_round_trips() {
+    let bytes = include_bytes!("../../tests/fixtures/split_panes.xlsx");
+    let (wb, report) = read_xlsx(bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let sh = wb.sheet(0).unwrap();
+    let split = sh.split_pane.as_ref().expect("split fixture keeps split panes");
+    assert_eq!(split.x, Some(1920.0));
+    assert_eq!(split.y, Some(900.0));
+    assert_eq!(split.top_left, Some(at("C5")));
+    assert_eq!(split.active_pane.as_deref(), Some("bottomRight"));
+    assert_eq!(split.pane_names(), ["topLeft", "topRight", "bottomLeft", "bottomRight"]);
+    assert_eq!(split.pane("topLeft").active, at("B2"));
+    assert_eq!(split.pane("topRight").active, at("F4"));
+    assert_eq!(split.pane("bottomLeft").active, at("A9"));
+    assert_eq!(split.pane("bottomRight").active, at("D6"));
+    assert_eq!(sh.freeze, None);
+    let saved = crate::write_xlsx(&wb).unwrap();
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(back.sheet(0).unwrap().split_pane, sh.split_pane);
+    assert_eq!(back.sheet(0).unwrap().view_active, at("D6"));
+    assert_eq!(back.sheet(0).unwrap().value(at("D6")), Value::Number(7.0));
+}
+
+#[test]
 fn workbook_settings_names_and_states() {
     let wb_extra = r#"<workbookPr date1904="1"/><workbookProtection workbookPassword="83AF" lockStructure="1"/><bookViews><workbookView activeTab="0"/></bookViews>"#;
     // Defined names must come after <sheets>; build the workbook by hand.

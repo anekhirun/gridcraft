@@ -182,7 +182,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| set_view(s, p, SheetViewMode::PageBreakPreview)
         ),
         cmd!(noundo "view.customViews", "Custom Views…", ["View", "Workbook Views"], None, "{save?: name, show?: name, delete?: name} → list", has_doc, custom_views),
-        cmd!(noundo "view.split", "Split", ["View", "Window"], None, "{} (toggles a split at the active cell; shown as frozen panes in this version)", has_doc, split),
+        cmd!(
+            noundo "view.split",
+            "Split",
+            ["View", "Window"],
+            None,
+            "{off?: bool, cell? (split at its top-left corner), xSplit?, ySplit? (twips, 1/20 pt), cols?, rows? (columns/rows before the split), direction?: horizontal|vertical|both, topLeftCell?, activePane?: topLeft|topRight|bottomLeft|bottomRight, pane? + scroll?/activeCell?/selection? (one pane's independent view)} (no cursor param toggles a split at the active cell; 2–4 independently scrolling panes, saved as XLSX `state=\"split\"`; frozen panes stay separate)",
+            has_doc,
+            split
+        ),
         cmd!(noundo "view.newWindow", "New Window", ["View", "Window"], None, "{} → {window, doc, title}: opens another window on the active workbook (the same workbook: saving from either window saves it)", has_doc, new_window),
         cmd!(
             noundo "view.arrangeAll",

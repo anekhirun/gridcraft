@@ -1847,6 +1847,58 @@ fn split_pane_uses_the_top_left_selection_when_pane_names_are_omitted() {
     }
 }
 
+#[test]
+fn split_pane_round_trip_keeps_four_independent_pane_views() {
+    let input = super::minimal(
+        r#"<sheetViews><sheetView workbookViewId="0"><pane xSplit="1920" ySplit="900" topLeftCell="C5" activePane="bottomRight" state="split"/><selection pane="topLeft" activeCell="B2" sqref="B2:B3"/><selection pane="topRight" activeCell="F4" sqref="F4"/><selection pane="bottomLeft" activeCell="A9" sqref="A9:A10"/><selection pane="bottomRight" activeCell="D6" sqref="D6:E7"/></sheetView></sheetViews><sheetData/>"#,
+        &[],
+        "",
+        "",
+    );
+    let (mut wb, _) = read_xlsx(&input).unwrap();
+    let sheet = wb.sheet(0).unwrap();
+    let split = sheet.split_pane.as_ref().expect("split panes read");
+    assert_eq!(split.x, Some(1920.0));
+    assert_eq!(split.y, Some(900.0));
+    assert_eq!(split.top_left, Some(at("C5")));
+    assert_eq!(split.active_pane.as_deref(), Some("bottomRight"));
+    assert_eq!(split.pane_count(), 4);
+    assert_eq!(split.pane("topLeft").active, at("B2"));
+    assert_eq!(split.pane("topLeft").ranges, [rr("B2:B3")]);
+    assert_eq!(split.pane("topRight").active, at("F4"));
+    assert_eq!(split.pane("bottomLeft").active, at("A9"));
+    assert_eq!(split.pane("bottomRight").active, at("D6"));
+    assert_eq!(split.pane("bottomRight").ranges, [rr("D6:E7")]);
+    assert_eq!(sheet.freeze, None);
+
+    // Editing a cell and saving preserves the whole split view and every pane's selection.
+    wb.sheet_mut(0).unwrap().set_value(at("A1"), Value::Number(7.0));
+    let saved = write_xlsx(&wb).unwrap();
+    let mut package = Package::open(&saved).unwrap();
+    let root = package.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let view = root.child("sheetViews").unwrap().child("sheetView").unwrap();
+    let pane = view.child("pane").unwrap();
+    assert_eq!(pane.attr("state"), Some("split"));
+    assert_eq!(pane.attr_f64("xSplit"), Some(1920.0));
+    assert_eq!(pane.attr_f64("ySplit"), Some(900.0));
+    assert_eq!(pane.attr("topLeftCell"), Some("C5"));
+    assert_eq!(pane.attr("activePane"), Some("bottomRight"));
+    let selections: Vec<_> = view.children.iter().filter(|e| e.name == "selection").collect();
+    assert_eq!(selections.len(), 4);
+    let named = |pane: &str| selections.iter().copied().find(|s| s.attr("pane") == Some(pane)).expect(pane);
+    assert_eq!(named("topLeft").attr("activeCell"), Some("B2"));
+    assert_eq!(named("topLeft").attr("sqref"), Some("B2:B3"));
+    assert_eq!(named("topRight").attr("activeCell"), Some("F4"));
+    assert_eq!(named("bottomLeft").attr("activeCell"), Some("A9"));
+    assert_eq!(named("bottomRight").attr("activeCell"), Some("D6"));
+    assert_eq!(named("bottomRight").attr("sqref"), Some("D6:E7"));
+
+    let (reopened, _) = read_xlsx(&saved).unwrap();
+    let back = reopened.sheet(0).unwrap();
+    assert_eq!(back.split_pane, wb.sheet(0).unwrap().split_pane, "split panes round-trip exactly");
+    assert_eq!(back.value(at("A1")), Value::Number(7.0));
+}
+
 /// Excel stores LET/LAMBDA parameters as `_xlpm.name`; the model shows bare names.
 #[test]
 fn let_lambda_parameters_drop_xlpm_on_read() {

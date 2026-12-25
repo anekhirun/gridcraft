@@ -23,14 +23,110 @@ pub enum Visibility {
     VeryHidden,
 }
 
+/// One pane's saved view state inside a split sheet: where it is scrolled to and its active
+/// selection. Panes in a split worksheet scroll and select independently.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PaneView {
+    /// The first visible cell of this pane (its scroll position).
+    #[serde(default)]
+    pub top_left: CellRef,
+    /// The active cell of this pane's selection.
+    #[serde(default)]
+    pub active: CellRef,
+    /// All selected areas in this pane; empty means just the active cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<RangeRef>,
+}
+
+impl PaneView {
+    pub fn new(top_left: CellRef, active: CellRef) -> PaneView {
+        PaneView { top_left, active, ranges: vec![RangeRef::cell(active)] }
+    }
+}
+
 /// The position and active corner of an unfrozen split read from XLSX.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SplitPane {
     /// Horizontal and vertical positions in twentieths of a point.
+    #[serde(default)]
     pub x: Option<f64>,
+    #[serde(default)]
     pub y: Option<f64>,
+    #[serde(default)]
     pub top_left: Option<CellRef>,
+    #[serde(default)]
     pub active_pane: Option<String>,
+    /// Per-pane scroll offsets and selections, keyed by pane name (`topLeft`, `topRight`,
+    /// `bottomLeft`, `bottomRight`). Missing entries use the pane's default view.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub panes: BTreeMap<String, PaneView>,
+}
+
+impl SplitPane {
+    /// The SpreadsheetML pane names of a split: left/right when `xSplit` is set, top/bottom when
+    /// `ySplit` is set, giving two, three or four independent panes.
+    pub const NAMES: [&'static str; 4] = ["topLeft", "topRight", "bottomLeft", "bottomRight"];
+
+    pub fn has_x(&self) -> bool {
+        self.x.is_some_and(|x| x.is_finite() && x > 0.0)
+    }
+    pub fn has_y(&self) -> bool {
+        self.y.is_some_and(|y| y.is_finite() && y > 0.0)
+    }
+    /// Whether this split actually divides the sheet.
+    pub fn is_active(&self) -> bool {
+        self.has_x() || self.has_y()
+    }
+    /// The panes the split creates, in reading order: 2, 3 or 4 panes.
+    pub fn pane_names(&self) -> Vec<&'static str> {
+        match (self.has_x(), self.has_y()) {
+            (true, true) => vec!["topLeft", "topRight", "bottomLeft", "bottomRight"],
+            (true, false) => vec!["topLeft", "topRight"],
+            (false, true) => vec!["topLeft", "bottomLeft"],
+            (false, false) => vec![],
+        }
+    }
+    pub fn pane_count(&self) -> usize {
+        self.pane_names().len()
+    }
+    /// The pane whose scroll the XLSX `topLeftCell` records: bottom-right for a four-pane split,
+    /// bottom-left or top-right for a one-direction split.
+    pub fn primary_pane(&self) -> &'static str {
+        match (self.has_x(), self.has_y()) {
+            (true, true) => "bottomRight",
+            (false, true) => "bottomLeft",
+            (true, false) => "topRight",
+            (false, false) => "topLeft",
+        }
+    }
+    pub fn is_valid_pane(&self, name: &str) -> bool {
+        self.pane_names().contains(&name)
+    }
+    /// The default scroll/selection of a pane when the file didn't store one. The bottom-right
+    /// pane starts at `top_left` (the SpreadsheetML `topLeftCell`), and each pane sharing its row
+    /// or column starts at that pane's top-left corner.
+    pub fn default_pane(&self, name: &str) -> PaneView {
+        let top = self.top_left.unwrap_or_default();
+        let (row, col) = match name {
+            "topLeft" => (0, 0),
+            "topRight" => (0, top.col),
+            "bottomLeft" => (top.row, 0),
+            "bottomRight" => (top.row, top.col),
+            _ => (0, 0),
+        };
+        let anchor = CellRef::new(row, col);
+        PaneView::new(anchor, anchor)
+    }
+    /// The pane's stored view, or its default when none was saved.
+    pub fn pane(&self, name: &str) -> PaneView {
+        self.panes.get(name).cloned().unwrap_or_else(|| self.default_pane(name))
+    }
+    /// Stores a pane's view. Unknown pane names are ignored so malformed input can't create panes.
+    pub fn set_pane(&mut self, name: &str, view: PaneView) {
+        if self.is_valid_pane(name) {
+            self.panes.insert(name.to_string(), view);
+        }
+    }
 }
 
 /// How a sheet is displayed (View › Workbook Views; `<sheetView view="…">` in XLSX).
@@ -165,8 +261,9 @@ pub struct Sheet {
     pub merges: Vec<RangeRef>,
     /// Frozen rows and columns (top/left).
     pub freeze: Option<(u32, u32)>,
-    /// XLSX split panes are kept for save. The grid only displays frozen panes.
-    #[serde(skip)]
+    /// Unfrozen split panes: independent views divided horizontally and/or vertically. Kept
+    /// across save (XLSX `state="split"`) and JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_pane: Option<SplitPane>,
     pub tab_color: Option<Color>,
     pub visibility: Visibility,
@@ -314,6 +411,13 @@ impl Sheet {
     pub fn set_frozen_panes(&mut self, freeze: Option<(u32, u32)>) {
         self.freeze = freeze;
         self.split_pane = None;
+    }
+    /// Replaces the unfrozen split layout, clearing frozen panes (a sheet shows one or the other).
+    pub fn set_split_pane(&mut self, split: Option<SplitPane>) {
+        self.split_pane = split.filter(SplitPane::is_active);
+        if self.split_pane.is_some() {
+            self.freeze = None;
+        }
     }
     /// The source of a non-anchor dynamic-array spill cell, from the current calc state.
     /// Anchors, ordinary cells and cells outside successfully generated spills return `None`.
@@ -1091,6 +1195,61 @@ mod tests {
             let position = documented.iter().position(|&x| x == id).map(|p| p as f32);
             assert_eq!(s.object_anchor(ObjRef::new(kind, id)).map(|a| a.dx), position, "{kind:?} {id}");
         }
+    }
+
+    /// Split panes expose 2–4 independently addressable panes, default per-pane views, and
+    /// exclusive layout with frozen panes; JSON keeps the saved view state.
+    #[test]
+    fn split_panes_support_two_to_four_independent_views_and_round_trip_json() {
+        let mut s = Sheet::new("S");
+        assert_eq!(s.split_pane.as_ref().map_or(0, SplitPane::pane_count), 0);
+        let split = SplitPane {
+            x: Some(2400.0),
+            y: Some(1800.0),
+            top_left: Some(CellRef::new(6, 3)),
+            active_pane: Some("bottomRight".into()),
+            panes: BTreeMap::new(),
+        };
+        assert_eq!(split.pane_count(), 4);
+        assert_eq!(split.pane_names(), ["topLeft", "topRight", "bottomLeft", "bottomRight"]);
+        assert_eq!(split.pane("bottomRight").top_left, CellRef::new(6, 3));
+        assert_eq!(split.pane("topRight").top_left, CellRef::new(0, 3));
+        assert_eq!(split.pane("bottomLeft").top_left, CellRef::new(6, 0));
+        assert_eq!(split.pane("topLeft").top_left, CellRef::default());
+
+        s.set_split_pane(Some(split.clone()));
+        assert_eq!(s.freeze, None);
+        assert_eq!(s.split_pane.as_ref().map(SplitPane::pane_count), Some(4));
+        let mut horizontal = split.clone();
+        horizontal.x = None;
+        horizontal.y = Some(1800.0);
+        assert_eq!(horizontal.pane_names(), ["topLeft", "bottomLeft"]);
+        let mut vertical = split.clone();
+        vertical.x = Some(2400.0);
+        vertical.y = None;
+        assert_eq!(vertical.pane_names(), ["topLeft", "topRight"]);
+        assert_eq!(SplitPane::default().pane_count(), 0);
+
+        let mut view = s.split_pane.clone().unwrap();
+        let mut pane = view.pane("topLeft");
+        pane.active = CellRef::new(1, 2);
+        pane.ranges = vec![RangeRef::parse("C2:C4").unwrap()];
+        view.set_pane("topLeft", pane.clone());
+        view.set_pane("notAPane", PaneView::default());
+        assert!(!view.panes.contains_key("notAPane"));
+        s.split_pane = Some(view);
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Sheet = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.split_pane.as_ref().unwrap().pane("topLeft"), pane);
+        assert_eq!(back.split_pane.as_ref().unwrap().x, Some(2400.0));
+
+        s.set_frozen_panes(Some((1, 1)));
+        assert!(s.split_pane.is_none(), "freezing replaces an unfrozen split");
+        s.split_pane = Some(split);
+        s.set_split_pane(None);
+        assert!(s.split_pane.is_none());
+        s.set_split_pane(Some(SplitPane::default()));
+        assert!(s.split_pane.is_none(), "a zero split is not a split");
     }
 }
 

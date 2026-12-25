@@ -32,6 +32,22 @@ pub enum FileKind {
     Sylk,
 }
 
+/// Whether a file name carries one of the template extensions (`.xltx`, `.xltm`), case-insensitively.
+pub fn is_template_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xltx") || ext.eq_ignore_ascii_case("xltm"))
+}
+
+/// Whether a file is a template by its extension or by its workbook-part content type
+/// (`…template.main+xml` / `…template.macroEnabled.main+xml`). A content-type template opened
+/// under another name is still a template, as Excel treats it.
+pub fn is_template(name: &str, bytes: &[u8]) -> bool {
+    is_template_name(name)
+        || matches!(gridcraft_xlsx::package_kind(bytes), Some(gridcraft_xlsx::XlsxKind::Template | gridcraft_xlsx::XlsxKind::MacroTemplate))
+}
+
 impl FileKind {
     pub fn from_path(path: &str) -> Option<FileKind> {
         let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();

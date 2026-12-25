@@ -1,6 +1,9 @@
+use gridcraft_core::RangeRef;
+use gridcraft_model::SplitPane;
+
 use super::{
-    CellRef, EngineError, Json, Result, Session, SheetViewMode, VIEWS_NAME, WATCH_NAME, Workbook, bad, bool_param, edit, json, ok, split_sheet,
-    stash_get, stash_map, stash_set, str_param, target_sheet, u32_param,
+    CellRef, EngineError, Json, Result, Session, SheetViewMode, VIEWS_NAME, WATCH_NAME, Workbook, bad, bool_param, edit, f64_param, json, ok,
+    split_sheet, stash_get, stash_map, stash_set, str_param, target_sheet, u32_param,
 };
 
 /// Switches a sheet's view. Like zoom, the view is saved with the file but is not an edit: it
@@ -163,9 +166,259 @@ pub(super) fn custom_views(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(stash_get(&s.doc()?.wb, VIEWS_NAME))
 }
 
-pub(super) fn split(s: &mut Session, _: &Json) -> Result<Json> {
-    let has = s.doc()?.wb.active().is_some_and(|sh| sh.freeze.is_some());
-    if has { s.execute("view.unfreezePanes", json!({})) } else { s.execute("view.freezePanes", json!({})) }
+/// `View › Window › Split`: divides the sheet into 2–4 independently scrolling panes.
+///
+/// With no split parameters it toggles a split at the active cell (at B2 when the active cell is
+/// A1); `{off: true}` removes it. A split is described by `xSplit`/`ySplit` (twips, 1/20 pt), or
+/// by `cell`/`at` (the split falls on that cell's top-left corner), `cols`/`rows` (how many
+/// columns/rows stay before the split), or `direction: "horizontal" | "vertical" | "both"`.
+/// `topLeftCell` and `activePane` are kept with the saved sheet view. Passing `pane` updates one
+/// pane's independent view: `scroll`/`scrollTopLeft` (a cell), `activeCell` and `selection`
+/// (A1 range) set its scroll position and selection. Frozen panes and a split are exclusive.
+pub(super) fn split(s: &mut Session, p: &Json) -> Result<Json> {
+    let si = target_sheet(s, p)?;
+    let d = s.doc()?;
+    let sh = d.wb.sheet(si).ok_or(EngineError::NoDocument)?;
+    let current = sh.split_pane.clone().filter(SplitPane::is_active);
+    let direction = str_param(p, "direction").unwrap_or("both").to_ascii_lowercase();
+    let explicit_off =
+        bool_param(p, "off").unwrap_or(false) || bool_param(p, "clear").unwrap_or(false) || matches!(direction.as_str(), "off" | "none" | "clear");
+    let cell_param = str_param(p, "cell").or_else(|| str_param(p, "at"));
+    let has_geometry = cell_param.is_some()
+        || p.get("xSplit").is_some()
+        || p.get("ySplit").is_some()
+        || p.get("x").is_some()
+        || p.get("y").is_some()
+        || p.get("cols").is_some()
+        || p.get("rows").is_some()
+        || str_param(p, "direction").is_some();
+    let positional = cell_param.is_some()
+        || p.get("xSplit").is_some()
+        || p.get("ySplit").is_some()
+        || p.get("x").is_some()
+        || p.get("y").is_some()
+        || p.get("cols").is_some()
+        || p.get("rows").is_some();
+    let update_pane = str_param(p, "pane");
+    let selection = d.selection.clone();
+
+    // Updating one pane's view requires an existing split and leaves its geometry alone.
+    if !explicit_off
+        && !positional
+        && str_param(p, "direction").is_none()
+        && let Some(pane) = update_pane
+    {
+        // Only enter here when the caller did not also give a geometry-only command. `pane`
+        // with a scroll/selection is an update; unknown pane names are refused.
+        let mut split = current.clone().ok_or_else(|| bad("view.split", "no split is active to update a pane"))?;
+        if !split.is_valid_pane(pane) {
+            return Err(bad("view.split", format!("unknown pane `{pane}`; use topLeft, topRight, bottomLeft or bottomRight")));
+        }
+        let mut view = split.pane(pane);
+        let scroll = str_param(p, "scroll")
+            .or_else(|| str_param(p, "scrollTopLeft"))
+            .or_else(|| str_param(p, "paneTopLeft"))
+            .or_else(|| str_param(p, "viewTopLeft"))
+            .or_else(|| str_param(p, "topLeftCell").filter(|_| cell_param.is_none()));
+        if let Some(cell) = scroll.and_then(CellRef::parse) {
+            view.top_left = cell;
+        }
+        if let Some(active) = str_param(p, "activeCell").and_then(CellRef::parse) {
+            view.active = active;
+            view.ranges = vec![RangeRef::cell(active)];
+        }
+        if let Some(selection) = str_param(p, "selection") {
+            let ranges: Vec<RangeRef> = selection.split_whitespace().filter_map(RangeRef::parse).collect();
+            if ranges.is_empty() {
+                return Err(bad("view.split", format!("`selection` is not an A1 range: `{selection}`")));
+            }
+            view.active = str_param(p, "activeCell").and_then(CellRef::parse).unwrap_or(ranges[0].start);
+            view.ranges = ranges;
+        }
+        split.set_pane(pane, view);
+        if let Some(active_pane) = str_param(p, "activePane") {
+            if !split.is_valid_pane(active_pane) {
+                return Err(bad("view.split", format!("unknown active pane `{active_pane}`")));
+            }
+            split.active_pane = Some(active_pane.to_string());
+        }
+        let out = split_json(&split);
+        edit(s, |cx| {
+            cx.sheet_mut(si)?.set_split_pane(Some(split.clone()));
+            Ok(Json::Null)
+        })?;
+        return Ok(out);
+    }
+
+    if explicit_off {
+        let out = json!({
+            "split": Json::Null,
+            "panes": 0,
+            "xSplit": Json::Null,
+            "ySplit": Json::Null,
+            "topLeftCell": Json::Null,
+            "activePane": Json::Null,
+            "paneViews": {},
+        });
+        edit(s, |cx| {
+            cx.sheet_mut(si)?.set_split_pane(None);
+            Ok(Json::Null)
+        })?;
+        return Ok(out);
+    }
+
+    // Toggle when no geometry was named at all.
+    if !has_geometry && current.is_some() {
+        edit(s, |cx| {
+            cx.sheet_mut(si)?.set_split_pane(None);
+            Ok(Json::Null)
+        })?;
+        return Ok(json!({
+            "split": Json::Null,
+            "panes": 0,
+            "xSplit": Json::Null,
+            "ySplit": Json::Null,
+            "topLeftCell": Json::Null,
+            "activePane": Json::Null,
+            "paneViews": {},
+        }));
+    }
+
+    let active_cell = if selection.active == CellRef::default() { CellRef::new(1, 1) } else { selection.active };
+    let split_cell = if !positional { Some(active_cell) } else { cell_param.and_then(CellRef::parse) };
+    if let Some(param) = cell_param.filter(|_| split_cell.is_none()) {
+        return Err(bad("view.split", format!("`cell` is not a cell reference: `{param}`")));
+    }
+    let horizontal = matches!(direction.as_str(), "horizontal" | "rows" | "row" | "both" | "");
+    let vertical = matches!(direction.as_str(), "vertical" | "cols" | "col" | "both" | "");
+    if !horizontal && !vertical {
+        return Err(bad("view.split", format!("unknown direction `{direction}`; use horizontal, vertical or both")));
+    }
+    let twips_per_px = 15.0_f64; // 1 px at 96 dpi = 0.75 pt = 15 twips.
+    let mut x = f64_param(p, "xSplit").or_else(|| f64_param(p, "x")).filter(|v| v.is_finite() && *v >= 0.0);
+    let mut y = f64_param(p, "ySplit").or_else(|| f64_param(p, "y")).filter(|v| v.is_finite() && *v >= 0.0);
+    if p.get("xSplit").is_some() && x.is_none() {
+        return Err(bad("view.split", "`xSplit` must be a non-negative finite number of twips"));
+    }
+    if p.get("ySplit").is_some() && y.is_none() {
+        return Err(bad("view.split", "`ySplit` must be a non-negative finite number of twips"));
+    }
+    if let Some(cols) = u32_param(p, "cols") {
+        let at = cols.min(gridcraft_core::MAX_COLS - 1);
+        x = Some(sh.col_left(at) * twips_per_px);
+    }
+    if let Some(rows) = u32_param(p, "rows") {
+        let at = rows.min(gridcraft_core::MAX_ROWS - 1);
+        y = Some(sh.row_top(at) * twips_per_px);
+    }
+    if let Some(cell) = split_cell {
+        if vertical && cell.col > 0 {
+            x = Some(sh.col_left(cell.col) * twips_per_px);
+        } else {
+            x = None;
+        }
+        if horizontal && cell.row > 0 {
+            y = Some(sh.row_top(cell.row) * twips_per_px);
+        } else {
+            y = None;
+        }
+    }
+    if !horizontal {
+        y = None;
+    }
+    if !vertical {
+        x = None;
+    }
+    x = x.filter(|v| *v > 0.0);
+    y = y.filter(|v| *v > 0.0);
+    if x.is_none() && y.is_none() {
+        // Splitting at A1 (or with zero splits) removes any split, like Excel's toggle.
+        edit(s, |cx| {
+            cx.sheet_mut(si)?.set_split_pane(None);
+            Ok(Json::Null)
+        })?;
+        return Ok(json!({
+            "split": Json::Null,
+            "panes": 0,
+            "xSplit": Json::Null,
+            "ySplit": Json::Null,
+            "topLeftCell": Json::Null,
+            "activePane": Json::Null,
+            "paneViews": {},
+        }));
+    }
+
+    let default_row = y.map_or(0, |v| sh.row_at(v / twips_per_px));
+    let default_col = x.map_or(0, |v| sh.col_at(v / twips_per_px));
+    let top_left = match str_param(p, "topLeftCell") {
+        Some(text) => Some(CellRef::parse(text).ok_or_else(|| bad("view.split", format!("`topLeftCell` is not a cell reference: `{text}`")))?),
+        None if split_cell.is_some() => split_cell,
+        None => Some(CellRef::new(default_row, default_col)),
+    };
+    let mut split = SplitPane { x, y, top_left, active_pane: None, panes: Default::default() };
+    let default_active = match (split.has_x(), split.has_y()) {
+        (true, true) => "bottomRight",
+        (false, true) => "bottomLeft",
+        (true, false) => "topRight",
+        (false, false) => "topLeft",
+    };
+    let active_pane = str_param(p, "activePane").unwrap_or(default_active);
+    if !split.is_valid_pane(active_pane) {
+        return Err(bad("view.split", format!("unknown active pane `{active_pane}`")));
+    }
+    split.active_pane = Some(active_pane.to_string());
+    // Store every pane's initial independent view: default scroll corners, and the active pane
+    // starts on the current selection so the split opens where the user was working.
+    for name in split.pane_names() {
+        let mut view = split.default_pane(name);
+        if name == active_pane {
+            view.active = selection.active;
+            view.ranges = selection.ranges.clone();
+            if view.ranges.is_empty() {
+                view.ranges = vec![RangeRef::cell(view.active)];
+            }
+        }
+        split.set_pane(name, view);
+    }
+    let out = split_json(&split);
+    edit(s, |cx| {
+        cx.sheet_mut(si)?.set_split_pane(Some(split.clone()));
+        Ok(Json::Null)
+    })?;
+    Ok(out)
+}
+
+fn split_json(split: &SplitPane) -> Json {
+    let mut views = serde_json::Map::new();
+    for name in split.pane_names() {
+        let view = split.pane(name);
+        let ranges: Vec<String> =
+            if view.ranges.is_empty() { vec![RangeRef::cell(view.active).a1()] } else { view.ranges.iter().map(|r| r.a1()).collect() };
+        views.insert(
+            name.to_string(),
+            json!({
+                "topLeftCell": view.top_left.a1(),
+                "activeCell": view.active.a1(),
+                "ranges": ranges,
+            }),
+        );
+    }
+    json!({
+        "split": {
+            "xSplit": split.x,
+            "ySplit": split.y,
+            "topLeftCell": split.top_left.map(|c| c.a1()),
+            "activePane": split.active_pane,
+            "panes": split.pane_count(),
+            "views": views,
+        },
+        "panes": split.pane_count(),
+        "xSplit": split.x,
+        "ySplit": split.y,
+        "topLeftCell": split.top_left.map(|c| c.a1()),
+        "activePane": split.active_pane,
+        "paneViews": views,
+    })
 }
 
 pub(super) fn new_window(s: &mut Session, _: &Json) -> Result<Json> {

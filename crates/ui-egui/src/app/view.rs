@@ -46,8 +46,25 @@ impl SheetApp {
     pub fn store_view_state(&mut self) {
         let window = self.session.active_window();
         let Some(d) = self.session.active_mut() else { return };
+        let doc_uid = d.uid;
         let mut tops = Vec::new();
         for (si, sh) in d.wb.sheets.iter().enumerate() {
+            if sh.view != gridcraft_engine::model::SheetViewMode::Normal {
+                continue;
+            }
+            if let Some(split) = sh.split_pane.as_ref().filter(|split| split.is_active()) {
+                // The primary split pane's scroll position is the sheetView's topLeftCell; the
+                // other panes keep their own scroll in the UI and the model's pane views.
+                let primary = split.primary_pane();
+                let scroll = self.grid.split_scroll.get(&(doc_uid, sh.uid.get(), primary.to_string())).copied().unwrap_or_else(|| {
+                    let top = split.pane(primary).top_left;
+                    egui::vec2(sh.col_left(top.col) as f32, sh.row_top(top.row) as f32)
+                });
+                let row = sh.row_at(scroll.y.max(0.0) as f64 + 0.01);
+                let col = sh.col_at(scroll.x.max(0.0) as f64 + 0.01);
+                tops.push((si, CellRef::new(row, col)));
+                continue;
+            }
             let Some(v) =
                 window.and_then(|w| self.views.get(&(w, sh.uid.get()))).filter(|_| sh.view == gridcraft_engine::model::SheetViewMode::Normal)
             else {

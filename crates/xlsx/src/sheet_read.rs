@@ -957,12 +957,39 @@ fn apply_craft_view(v: &craft_xlsx::SheetView, sheet: &mut Sheet) {
             let x = p.x_split.filter(position);
             let y = p.y_split.filter(position);
             if x.unwrap_or(0.0) > 0.0 || y.unwrap_or(0.0) > 0.0 {
-                sheet.split_pane = Some(gridcraft_model::sheet::SplitPane {
+                let mut split = gridcraft_model::sheet::SplitPane {
                     x,
                     y,
                     top_left: p.top_left_cell.as_deref().and_then(CellRef::parse),
                     active_pane: p.active_pane.clone().filter(|pane| matches!(pane.as_str(), "topLeft" | "topRight" | "bottomLeft" | "bottomRight")),
-                });
+                    panes: std::collections::BTreeMap::new(),
+                };
+                // Each pane's own `<selection pane="…">` keeps its active cell and areas; panes
+                // without one keep their default view.
+                for selection in &v.selections {
+                    // A `<selection>` without `pane` belongs to topLeft (SpreadsheetML default).
+                    let pane = selection.pane.as_deref().unwrap_or("topLeft");
+                    if !split.is_valid_pane(pane) {
+                        continue;
+                    }
+                    let ranges: Vec<RangeRef> = selection.sqref.iter().map(|r| to_range_ref(*r)).collect();
+                    let active = selection
+                        .active_cell
+                        .as_deref()
+                        .and_then(CellRef::parse)
+                        .or_else(|| ranges.first().map(|r| r.start))
+                        .unwrap_or_else(|| split.default_pane(pane).active);
+                    let top_left = split.panes.get(pane).map_or_else(|| split.default_pane(pane).top_left, |view| view.top_left);
+                    split.set_pane(
+                        pane,
+                        gridcraft_model::sheet::PaneView {
+                            top_left,
+                            active,
+                            ranges: if ranges.is_empty() { vec![RangeRef::cell(active)] } else { ranges },
+                        },
+                    );
+                }
+                sheet.set_split_pane(Some(split));
             }
         }
         active_pane = p.active_pane.as_deref();

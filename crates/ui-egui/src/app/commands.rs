@@ -551,7 +551,8 @@ impl SheetApp {
                 let suggested = self.session.active().map(|d| d.display_title()).unwrap_or_else(|| "Book1".into());
                 if let Some(pick) = &self.services.pick_save {
                     if let Some(path) = pick(&suggested) {
-                        let path = if std::path::Path::new(&path).extension().is_none() { format!("{path}.xlsx") } else { path };
+                        let default_ext = if self.session.active().is_some_and(|d| d.wb.vba_project.is_some()) { "xlsm" } else { "xlsx" };
+                        let path = if std::path::Path::new(&path).extension().is_none() { format!("{path}.{default_ext}") } else { path };
                         self.run_or_alert("file.save", json!({"path": path}));
                     }
                 } else if self.services.download.is_some() {

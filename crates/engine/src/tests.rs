@@ -11250,3 +11250,187 @@ fn get_data_without_a_file_asks_for_one_with_the_import_options() {
     let [crate::UiRequest::Dialog(name, p)] = requests.as_slice() else { panic!("expected one dialog request") };
     assert_eq!((name.as_str(), &p["delimiter"], &p["sheet"]), ("getData", &json!(";"), &json!("Sales")));
 }
+
+#[test]
+fn view_split_supports_two_to_four_independent_panes_and_round_trips() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
+    s.execute("selection.set", json!({"range": "C3"})).unwrap();
+    let r = s.execute("view.split", json!({})).unwrap();
+    assert_eq!(r["panes"], 4);
+    assert_eq!(r["xSplit"], 1920.0, "two default columns = 128 px = 1920 twips");
+    assert_eq!(r["ySplit"], 600.0, "two default rows = 40 px = 600 twips");
+    {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let split = sh.split_pane.as_ref().expect("split saved on sheet");
+        assert_eq!(split.x, Some(1920.0));
+        assert_eq!(split.y, Some(600.0));
+        assert_eq!(split.top_left, Some(CellRef::new(2, 2)));
+        assert_eq!(split.active_pane.as_deref(), Some("bottomRight"));
+        assert_eq!(split.pane_names(), ["topLeft", "topRight", "bottomLeft", "bottomRight"]);
+        assert_eq!(split.pane("bottomRight").active, CellRef::new(2, 2));
+        assert_eq!(split.pane("topLeft").active, CellRef::default());
+        assert_eq!(sh.freeze, None);
+    }
+    // One pane scrolls and selects independently without moving the others.
+    let r = s.execute("view.split", json!({"pane": "topRight", "scroll": "E2", "activeCell": "F4", "selection": "F4:F6"})).unwrap();
+    assert_eq!(r["paneViews"]["topRight"]["topLeftCell"], "E2");
+    assert_eq!(r["paneViews"]["topRight"]["activeCell"], "F4");
+    assert_eq!(r["paneViews"]["bottomRight"]["activeCell"], "C3");
+    assert!(s.execute("view.split", json!({"pane": "middle", "scroll": "A1"})).is_err());
+
+    // A toggle with no geometry removes the split; bad geometry is refused.
+    let r = s.execute("view.split", json!({})).unwrap();
+    assert_eq!(r["panes"], 0);
+    assert!(s.doc().unwrap().wb.active().unwrap().split_pane.is_none());
+    assert!(s.execute("view.split", json!({"xSplit": -5})).is_err());
+    assert!(s.execute("view.split", json!({"direction": "diagonal"})).is_err());
+}
+
+#[test]
+fn view_split_replaces_freeze_and_round_trips_two_three_and_four_panes() {
+    let mut s = s();
+    // Freeze replaces split and split replaces freeze.
+    s.execute("view.freezePanes", json!({"cell": "B3"})).unwrap();
+    {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert_eq!(sh.freeze, Some((2, 1)));
+        assert!(sh.split_pane.is_none());
+    }
+    s.execute("view.split", json!({"cell": "D5"})).unwrap();
+    {
+        let d = s.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        assert_eq!(sh.freeze, None);
+        assert_eq!(sh.split_pane.as_ref().unwrap().pane_count(), 4);
+        assert_eq!(sh.split_pane.as_ref().unwrap().top_left, Some(CellRef::new(4, 3)));
+    }
+    // Horizontal and vertical splits give two panes each.
+    s.execute("view.split", json!({"rows": 2, "direction": "horizontal"})).unwrap();
+    {
+        let d = s.doc().unwrap();
+        let split = d.wb.active().unwrap().split_pane.as_ref().unwrap();
+        assert_eq!(split.x, None);
+        assert_eq!(split.y, Some(600.0));
+        assert_eq!(split.pane_names(), ["topLeft", "bottomLeft"]);
+    }
+    s.execute("view.split", json!({"cols": 1, "direction": "vertical"})).unwrap();
+    let split_before = {
+        let d = s.doc().unwrap();
+        let split = d.wb.active().unwrap().split_pane.as_ref().unwrap().clone();
+        assert_eq!(split.x, Some(960.0));
+        assert_eq!(split.y, None);
+        assert_eq!(split.pane_names(), ["topLeft", "topRight"]);
+        split
+    };
+    // XLSX save writes state=\"split\" and reopening restores the split.
+    let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "split.xlsx").unwrap();
+    let (back, report) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let reopened = back.sheet(0).unwrap();
+    assert_eq!(reopened.freeze, None);
+    assert_eq!(reopened.split_pane.as_ref(), Some(&split_before));
+    // Freezing again replaces the split.
+    s.execute("view.freezePanes", json!({"cell": "B2"})).unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().split_pane.is_none());
+}
+
+#[test]
+fn flash_fill_is_one_undo_step_and_restores_every_filled_cell() {
+    let mut s = s();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [
+            ["John Smith", "Smith, John"],
+            ["Jane Doe", null],
+            ["Ada Lovelace", null],
+            ["Alan Turing", null]
+        ]}),
+    )
+    .unwrap();
+    s.execute("selection.set", json!({"range": "B2:B4"})).unwrap();
+    let before_undo = s.doc().unwrap().undo.len();
+    let r = s.execute("edit.flashFill", json!({})).unwrap();
+    assert_eq!(r["filled"], 3);
+    assert_eq!(s.doc().unwrap().undo.len(), before_undo + 1, "Flash Fill is one undo step");
+    for (cell, expected) in [("B2", "Doe, Jane"), ("B3", "Lovelace, Ada"), ("B4", "Turing, Alan")] {
+        assert_eq!(v(&s, cell), Value::text(expected), "{cell}");
+    }
+    assert_eq!(v(&s, "B1"), Value::text("Smith, John"), "the examples stay");
+    // One Undo brings back every filled cell, and Redo reapplies the whole pattern.
+    s.execute("edit.undo", json!({})).unwrap();
+    for cell in ["B2", "B3", "B4"] {
+        assert_eq!(v(&s, cell), Value::Empty, "{cell} after undo");
+    }
+    assert_eq!(v(&s, "B1"), Value::text("Smith, John"), "the examples survive undo");
+    s.execute("edit.redo", json!({})).unwrap();
+    for (cell, expected) in [("B2", "Doe, Jane"), ("B3", "Lovelace, Ada"), ("B4", "Turing, Alan")] {
+        assert_eq!(v(&s, cell), Value::text(expected), "{cell} after redo");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn templates_open_as_new_workbooks_and_save_as_xlsx_or_xlsm_without_touching_the_template() {
+    const XLTX: &[u8] = include_bytes!("../../xlsx/tests/fixtures/template.xltx");
+    const XLTM: &[u8] = include_bytes!("../../xlsx/tests/fixtures/template.xltm");
+    let dir = std::env::temp_dir().join(format!("gridcraft-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let xltx_path = dir.join("Budget.xltx");
+    let xltm_path = dir.join("Macro.xltm");
+    std::fs::write(&xltx_path, XLTX).unwrap();
+    std::fs::write(&xltm_path, XLTM).unwrap();
+
+    let mut s = Session::new();
+    let open = s.execute("file.open", json!({"path": xltx_path.to_str().unwrap()})).unwrap();
+    assert_eq!(open["template"], true);
+    assert_eq!(open["title"], "Budget1");
+    {
+        let d = s.doc().unwrap();
+        assert!(d.path.is_none(), "a template is never the document's save target");
+        assert_eq!(d.wb.sheet(0).unwrap().value(CellRef::new(0, 0)), Value::text("Budget Template"));
+    }
+    let saved_path = dir.join("Budget.xlsx");
+    s.execute("file.save", json!({"path": saved_path.to_str().unwrap()})).unwrap();
+    assert_eq!(std::fs::read(&xltx_path).unwrap(), XLTX, "the template file stays untouched");
+    let saved = std::fs::read(&saved_path).unwrap();
+    assert_eq!(gridcraft_xlsx::package_kind(&saved), Some(gridcraft_xlsx::XlsxKind::Workbook));
+    let (back, _) = gridcraft_xlsx::read_xlsx(&saved).unwrap();
+    assert_eq!(back.sheet(0).unwrap().value(CellRef::new(0, 0)), Value::text("Budget Template"));
+
+    // `file.newFromTemplate` opens the macro template as a new unsaved workbook; Save As .xlsm
+    // carries the VBA project and leaves the .xltm untouched.
+    let mut s = Session::new();
+    let open = s.execute("file.newFromTemplate", json!({"path": xltm_path.to_str().unwrap()})).unwrap();
+    assert_eq!(open["template"], true);
+    {
+        let d = s.doc().unwrap();
+        assert!(d.path.is_none());
+        assert_eq!(d.wb.vba_project.as_deref().map(|v| v.as_slice()), Some(&b"fake-vba-project"[..]));
+    }
+    let xlsm_path = dir.join("Macro.xlsm");
+    s.execute("file.saveAs", json!({"path": xlsm_path.to_str().unwrap()})).unwrap();
+    assert_eq!(std::fs::read(&xltm_path).unwrap(), XLTM, "the macro template file stays untouched");
+    let saved = std::fs::read(&xlsm_path).unwrap();
+    assert_eq!(gridcraft_xlsx::package_kind(&saved), Some(gridcraft_xlsx::XlsxKind::MacroWorkbook));
+    let (back, _) = gridcraft_xlsx::read_xlsx(&saved).unwrap();
+    assert_eq!(back.vba_project.as_deref().map(|v| v.as_slice()), Some(&b"fake-vba-project"[..]));
+
+    // A plain workbook is refused as a template.
+    let plain_path = dir.join("plain.xlsx");
+    std::fs::write(&plain_path, gridcraft_xlsx::write_xlsx(&gridcraft_model::Workbook::new()).unwrap()).unwrap();
+    assert!(s.execute("file.newFromTemplate", json!({"path": plain_path.to_str().unwrap()})).is_err());
+
+    // Content type wins over a non-template extension: a package whose workbook part is a
+    // template opens as a new unsaved workbook even when named .xlsx.
+    let disguised = dir.join("disguised.xlsx");
+    std::fs::write(&disguised, XLTX).unwrap();
+    let mut s = Session::new();
+    let open = s.execute("file.open", json!({"path": disguised.to_str().unwrap()})).unwrap();
+    assert_eq!(open["template"], true);
+    assert!(s.doc().unwrap().path.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -39,6 +39,7 @@ mod quadrant;
 pub(crate) use quadrant::paint_checkbox;
 mod selection;
 mod show;
+mod split;
 mod tables;
 
 pub(crate) use cell_paint::paint_border;
@@ -56,6 +57,7 @@ pub use selection::selection_fill;
 pub(crate) use selection::{SelectionPaintInput, paint_selection};
 pub(crate) use show::horizontal_scrollbar;
 pub use show::show;
+pub use split::{PaneRect, SplitLayout};
 #[cfg(test)]
 use tables::filter_table_range;
 pub use tables::{TableHeading, filter_button_rect, heading_table, table_headings};
@@ -416,6 +418,10 @@ pub struct GridState {
     pub place_start: Option<Pos2>,
     /// The horizontal scrollbar's track in the sheet tab bar (hit-testing for tests).
     pub hscroll: Option<Rect>,
+    /// Independent scroll offsets of split panes, keyed by (document uid, sheet uid, pane name).
+    pub split_scroll: std::collections::HashMap<(u64, u64, String), egui::Vec2>,
+    /// The split pane last used, keyed by (document uid, sheet uid).
+    pub split_active: std::collections::HashMap<(u64, u64), String>,
     /// The handle between the sheet tabs and the horizontal scrollbar (hit-testing for tests).
     pub tab_split: Option<Rect>,
     /// The live layout inputs shared by pointer dragging and Control.
