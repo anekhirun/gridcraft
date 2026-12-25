@@ -452,6 +452,7 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 quartiles: Default::default(),
                 smooth: false,
                 trendlines: Vec::new(),
+                error_bars: Vec::new(),
                 number_format: None,
                 innermost_categories: false,
             })
@@ -474,6 +475,10 @@ fn forecast_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             source: None,
             by_rows: false,
             pivot: None,
+            y2_title: None,
+            y_axis: gridcraft_model::AxisScale::default(),
+            y2_axis: gridcraft_model::AxisScale::default(),
+            format: Default::default(),
         });
         cx.wb.sheets.insert(at, Arc::new(sheet));
         for nm in cx.wb.names_mut().iter_mut() {

@@ -37,6 +37,7 @@ fn workbook(categories: &str, values: &str) -> Workbook {
             kind: None,
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             quartiles: Default::default(),
             number_format: None,
             innermost_categories: false,
@@ -53,6 +54,10 @@ fn workbook(categories: &str, values: &str) -> Workbook {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     Workbook { sheets: vec![Arc::new(s)], ..Workbook::default() }
 }

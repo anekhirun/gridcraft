@@ -35,6 +35,123 @@ pub enum PivotDateGroup {
     Quarters,
     Months,
     Days,
+    Hours,
+    Minutes,
+    Seconds,
+}
+
+impl PivotDateGroup {
+    /// The date and time levels from finest to coarsest, as the Grouping dialog lists them.
+    pub const LEVELS: [PivotDateGroup; 7] = [
+        PivotDateGroup::Seconds,
+        PivotDateGroup::Minutes,
+        PivotDateGroup::Hours,
+        PivotDateGroup::Days,
+        PivotDateGroup::Months,
+        PivotDateGroup::Quarters,
+        PivotDateGroup::Years,
+    ];
+
+    /// Position in [`Self::LEVELS`] (0 = finest); `None` for no grouping.
+    pub fn fineness(self) -> Option<usize> {
+        Self::LEVELS.iter().position(|g| *g == self)
+    }
+}
+
+/// Bounds and day span of a date grouping. `None` bounds are automatic.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PivotDateRange {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    /// Number of days per item when grouping by days (1 = one item per calendar day).
+    pub days: u32,
+}
+
+impl PivotDateRange {
+    pub const MAX_DAYS: u32 = 32_767;
+}
+
+impl Default for PivotDateRange {
+    fn default() -> Self {
+        PivotDateRange { start: None, end: None, days: 1 }
+    }
+}
+
+/// Grouping of a number field into ranges of equal width (Group > Starting at, Ending at, By).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PivotNumberGroup {
+    pub start: f64,
+    pub end: f64,
+    /// Width of each range; positive.
+    pub by: f64,
+}
+
+/// Which range a number falls into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberBucket {
+    Below,
+    Range(u32),
+    Above,
+}
+
+impl PivotNumberGroup {
+    pub const MAX_RANGES: u32 = 1_048_576;
+
+    /// `None` unless `start <= end` are finite and `by` is positive with at most
+    /// [`Self::MAX_RANGES`] ranges between them.
+    pub fn new(start: f64, end: f64, by: f64) -> Option<Self> {
+        let ok = start.is_finite() && end.is_finite() && by.is_finite() && by > 0.0 && start <= end;
+        let group = PivotNumberGroup { start, end, by };
+        (ok && steps(end - start, by) < f64::from(Self::MAX_RANGES)).then_some(group)
+    }
+
+    pub fn ranges(&self) -> u32 {
+        (steps(self.end - self.start, self.by) as u32).saturating_add(1).min(Self::MAX_RANGES)
+    }
+
+    pub fn bucket(&self, n: f64) -> NumberBucket {
+        if n < self.start {
+            NumberBucket::Below
+        } else if n > self.end {
+            NumberBucket::Above
+        } else {
+            NumberBucket::Range((steps(n - self.start, self.by) as u32).min(self.ranges() - 1))
+        }
+    }
+
+    /// The caption of an item: "<0", "0-9", "0-0.5", ">100".
+    pub fn label(&self, bucket: NumberBucket) -> String {
+        let text = |n: f64| gridcraft_core::number_to_text(n);
+        match bucket {
+            NumberBucket::Below => format!("<{}", text(self.start)),
+            NumberBucket::Above => format!(">{}", text(self.end)),
+            NumberBucket::Range(k) => {
+                let low = self.start + f64::from(k) * self.by;
+                let whole = self.start.fract() == 0.0 && self.by.fract() == 0.0;
+                match (whole, self.by == 1.0) {
+                    (true, true) => text(low),
+                    (true, false) => format!("{}-{}", text(low), text(low + self.by - 1.0)),
+                    (false, _) => format!("{}-{}", text(low), text(low + self.by)),
+                }
+            }
+        }
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        let mut out = vec![self.label(NumberBucket::Below)];
+        out.extend((0..self.ranges()).map(|k| self.label(NumberBucket::Range(k))));
+        out.push(self.label(NumberBucket::Above));
+        out
+    }
+}
+
+fn steps(span: f64, by: f64) -> f64 {
+    if span <= 0.0 || !by.is_finite() || by <= 0.0 {
+        return 0.0;
+    }
+    // A boundary value lands in the next range even when binary floating point makes the
+    // division a hair short (0.7 / 0.1 = 6.999999999999999).
+    (span / by + 1e-9).floor()
 }
 
 /// An item of a field on the other axis that a sort by value takes its values from (e.g. the
@@ -64,6 +181,8 @@ pub struct PivotField {
     pub source_col: String,
     pub sort: PivotSort,
     pub date_group: PivotDateGroup,
+    /// Number range grouping; when set, `date_group` is `None`.
+    pub number_group: Option<PivotNumberGroup>,
     /// Item labels whose detail is hidden (collapsed).
     pub collapsed_items: Vec<String>,
     /// Custom name shown in the field's header (Field Settings > Custom Name); `None` = the
@@ -88,6 +207,9 @@ pub struct PivotField {
     /// Number format of the item labels (Field Settings > Number Format); `None` = the source
     /// column's format.
     pub number_format: Option<String>,
+    /// Bounds and day span of a date grouping. A field grouped at several levels is one entry
+    /// per level, each carrying the same range.
+    pub date_range: Option<PivotDateRange>,
 }
 
 impl PivotField {
@@ -95,6 +217,41 @@ impl PivotField {
     pub fn header(&self) -> &str {
         self.caption.as_deref().unwrap_or(&self.source_col)
     }
+}
+
+/// Group Selection: a field (`Region2`) whose items gather items of a `base` field into named
+/// groups (`Group1`); base items in no group stay items of their own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotGroupField {
+    pub name: String,
+    pub base: String,
+    pub groups: Vec<PivotItemGroup>,
+}
+
+/// One manual group: its caption and the base items in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotItemGroup {
+    pub name: String,
+    pub items: Vec<String>,
+}
+
+impl PivotGroupField {
+    /// The group holding base item `label`, if any.
+    pub fn group_of(&self, label: &str) -> Option<&PivotItemGroup> {
+        self.groups.iter().find(|g| g.items.iter().any(|i| i.eq_ignore_ascii_case(label)))
+    }
+}
+
+/// A calculated item: an item `name` added to `field`, whose values come from a formula over
+/// the field's other items (`=East+West`, `=Region['North East']/2`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotCalcItem {
+    pub field: String,
+    pub name: String,
+    pub formula: String,
 }
 
 /// Summarize-values-by function.
@@ -118,6 +275,9 @@ pub enum PivotFunc {
 }
 
 /// Show-values-as transform.
+///
+/// Modes marked *base field* measure a cell against other items of one row or column field,
+/// [`PivotValue::base_field`] (the first row field, else the first column field, when unset).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PivotShowAs {
     #[default]
@@ -125,10 +285,94 @@ pub enum PivotShowAs {
     PercentOfGrandTotal,
     PercentOfColumnTotal,
     PercentOfRowTotal,
-    /// Running total in the first row field.
+    PercentOfParentRowTotal,
+    PercentOfParentColumnTotal,
+    PercentOfParentTotal,
+    /// Base field: the value over the base item's value.
+    PercentOf,
+    /// Base field: the value minus the base item's value.
+    DifferenceFrom,
+    /// Base field: (value - base item's value) / base item's value.
+    PercentDifferenceFrom,
+    /// Base field: the sum of the value over the base field's items up to this one.
     RunningTotal,
-    /// Rank largest to smallest among sibling row items.
+    /// Base field: the running total over the base field's total.
+    PercentRunningTotal,
+    /// Base field: rank among the base field's items, largest first.
     Rank,
+    /// Base field: rank among the base field's items, smallest first.
+    RankAscending,
+    /// (value * grand total) / (row total * column total).
+    Index,
+}
+
+impl PivotShowAs {
+    /// Every mode, in the order the Show Values As menu lists them.
+    pub const ALL: [PivotShowAs; 15] = [
+        Self::Normal,
+        Self::PercentOfGrandTotal,
+        Self::PercentOfColumnTotal,
+        Self::PercentOfRowTotal,
+        Self::PercentOf,
+        Self::PercentOfParentRowTotal,
+        Self::PercentOfParentColumnTotal,
+        Self::PercentOfParentTotal,
+        Self::DifferenceFrom,
+        Self::PercentDifferenceFrom,
+        Self::RunningTotal,
+        Self::PercentRunningTotal,
+        Self::Rank,
+        Self::RankAscending,
+        Self::Index,
+    ];
+
+    /// Whether the mode reads [`PivotValue::base_field`].
+    pub fn uses_base_field(self) -> bool {
+        matches!(
+            self,
+            Self::PercentOf
+                | Self::DifferenceFrom
+                | Self::PercentDifferenceFrom
+                | Self::RunningTotal
+                | Self::PercentRunningTotal
+                | Self::Rank
+                | Self::RankAscending
+                | Self::PercentOfParentTotal
+        )
+    }
+
+    /// Whether the mode reads [`PivotValue::base_item`].
+    pub fn uses_base_item(self) -> bool {
+        matches!(self, Self::PercentOf | Self::DifferenceFrom | Self::PercentDifferenceFrom)
+    }
+
+    /// Whether the mode shows a ratio (formatted as a percentage unless the field has a format).
+    pub fn is_percentage(self) -> bool {
+        matches!(
+            self,
+            Self::PercentOfGrandTotal
+                | Self::PercentOfColumnTotal
+                | Self::PercentOfRowTotal
+                | Self::PercentOfParentRowTotal
+                | Self::PercentOfParentColumnTotal
+                | Self::PercentOfParentTotal
+                | Self::PercentOf
+                | Self::PercentDifferenceFrom
+                | Self::PercentRunningTotal
+        )
+    }
+}
+
+/// The base item % Of and Difference From measure against.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PivotBaseItem {
+    /// The item before the cell's own item ("(previous)").
+    #[default]
+    Previous,
+    /// The item after the cell's own item ("(next)").
+    Next,
+    /// The item with this label (compared ignoring ASCII case).
+    Named(String),
 }
 
 /// A field in the Values area.
@@ -140,16 +384,59 @@ pub struct PivotValue {
     /// Caption, e.g. "Sum of Sales".
     pub name: String,
     pub show_as: PivotShowAs,
+    /// The row or column field a base-field mode measures against.
+    pub base_field: Option<String>,
+    pub base_item: PivotBaseItem,
     pub number_format: Option<String>,
 }
 
-/// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).
+/// Which items a value filter keeps, by their totals.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PivotValueRule {
+    Top { count: f64, of: PivotTopOf },
+    Bottom { count: f64, of: PivotTopOf },
+    Equal(f64),
+    NotEqual(f64),
+    Greater(f64),
+    GreaterOrEqual(f64),
+    Less(f64),
+    LessOrEqual(f64),
+    Between(f64, f64),
+    NotBetween(f64, f64),
+}
+
+/// What a Top/Bottom value filter counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PivotTopOf {
+    #[default]
+    Items,
+    Percent,
+    Sum,
+}
+
+/// A value filter: keeps a field's items by their total of value field `by` (its caption),
+/// within each item of the fields outside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PivotValueFilter {
+    pub by: String,
+    pub rule: PivotValueRule,
+}
+
+/// A report filter (or, for a field also in Rows/Columns, its hidden-items filter and value filter).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PivotFilter {
     pub source_col: String,
     /// Item labels shown; `None` = all.
     pub selected: Option<Vec<String>>,
+    /// A row or column field's value filter: keeps items whose total passes.
+    pub value: Option<PivotValueFilter>,
+}
+
+impl PivotFilter {
+    pub fn is_inactive(&self) -> bool {
+        self.selected.is_none() && self.value.is_none()
+    }
 }
 
 /// A PivotTable: its definition plus where its output was last written. The output itself is
@@ -211,6 +498,10 @@ pub struct PivotTable {
     /// Position of Σ Values among the row fields (`None` = after the last). Only used with
     /// `values_on_rows`: in Columns Σ Values always comes after the last column field.
     pub values_position: Option<usize>,
+    /// Fields made by Group Selection (`Region2`), usable in the areas by name.
+    pub group_fields: Vec<PivotGroupField>,
+    /// Calculated items, in solve order.
+    pub calculated_items: Vec<PivotCalcItem>,
 }
 
 /// A calculated field: a formula over other fields (`=Sales*0.1`, `='Unit Price'*Units`). As in
@@ -391,7 +682,16 @@ impl Default for PivotTable {
             data_index: PivotLookup::default(),
             values_on_rows: false,
             values_position: None,
+            group_fields: vec![],
+            calculated_items: vec![],
         }
+    }
+}
+
+impl PivotTable {
+    /// The Group Selection field named `name`, if any.
+    pub fn group_field(&self, name: &str) -> Option<&PivotGroupField> {
+        self.group_fields.iter().find(|g| g.name.eq_ignore_ascii_case(name.trim()))
     }
 }
 

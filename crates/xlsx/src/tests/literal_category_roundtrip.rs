@@ -31,6 +31,7 @@ fn literal_category_with_separators_survives_save() {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             number_format: None,
             innermost_categories: false,
         })
@@ -53,6 +54,10 @@ fn literal_category_with_separators_survives_save() {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     wb.sheets = vec![Arc::new(s)];
     let bytes = write_xlsx(&wb).unwrap();

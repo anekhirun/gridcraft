@@ -14,8 +14,9 @@ mod print;
 pub use print::ErrorPrintMode;
 
 pub use pivot::{
-    PIVOT_INDEXER, PivotCalcField, PivotDataCell, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotIndexer, PivotItemRef, PivotLayout,
-    PivotLookup, PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue, pivot_key,
+    NumberBucket, PIVOT_INDEXER, PivotBaseItem, PivotCalcField, PivotCalcItem, PivotDataCell, PivotDateGroup, PivotDateRange, PivotField,
+    PivotFilter, PivotFunc, PivotGroupField, PivotIndexer, PivotItemGroup, PivotItemRef, PivotLayout, PivotLookup, PivotNumberGroup, PivotScopeItem,
+    PivotShowAs, PivotSort, PivotTable, PivotTopOf, PivotValue, PivotValueFilter, PivotValueRule, pivot_key,
 };
 pub use print::{EditRange, HfPage, LineInfo, NotePrintMode, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 
@@ -662,6 +663,9 @@ pub struct Series {
     /// Trendlines fitted to this series (Excel allows several per series).
     #[serde(default)]
     pub trendlines: Vec<Trendline>,
+    /// Error bars: at most one set per direction (Y only on column, bar and line series).
+    #[serde(default)]
+    pub error_bars: Vec<ErrorBars>,
     /// Number format of literal values (an array constant, such as a PivotChart's cached
     /// points). Values that reference cells use the cells' format instead.
     #[serde(default)]
@@ -672,6 +676,56 @@ pub struct Series {
     /// cache of every level; a PivotChart reads that back with this flag set again.
     #[serde(default)]
     pub innermost_categories: bool,
+}
+
+/// Which axis error bars run along (`c:errDir`). On a bar chart, `Y` bars run along the
+/// horizontal value axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorBarDirection {
+    X,
+    #[default]
+    Y,
+}
+
+/// Which sides of the point error bars extend to (`c:errBarType`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorBarSides {
+    #[default]
+    Both,
+    Plus,
+    Minus,
+}
+
+/// How long error bars are (`c:errValType` with `c:val`, `c:plus`, `c:minus`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum ErrorAmount {
+    /// The same amount for every point.
+    Fixed(f64),
+    /// This percentage of each point's value.
+    Percentage(f64),
+    /// This many standard deviations of the series, centred on the series mean.
+    StdDev(f64),
+    /// The standard error of the series.
+    #[default]
+    StdErr,
+    /// Per-point amounts from references (`Sheet1!$C$2:$C$9`) or array constants (`{1,2}`).
+    Custom { plus: Option<String>, minus: Option<String> },
+}
+
+/// A series' error bars (Add Chart Element > Error Bars, Format Error Bars pane).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBars {
+    pub direction: ErrorBarDirection,
+    pub sides: ErrorBarSides,
+    pub amount: ErrorAmount,
+    /// End Style: No Cap.
+    pub no_end_cap: bool,
+    /// Line colour; `None` = automatic (dark grey).
+    pub color: Option<Color>,
+    /// Line width in points; `None` = default.
+    pub width: Option<f32>,
+    /// Line dash; `None` = solid.
+    pub dash: Option<LineDash>,
 }
 
 /// Regression a trendline fits (`c:trendlineType`).
@@ -764,6 +818,274 @@ impl Default for ChartDataTable {
     }
 }
 
+/// A chart line/outline: explicit RGBA colour and width in points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartStroke {
+    pub color: Option<[u8; 4]>,
+    pub width: Option<f32>,
+}
+
+/// DrawingML effects (`a:effectLst`) applied to one chart object.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartEffects {
+    pub blur: Option<ChartBlur>,
+    pub outer_shadow: Option<ChartShadow>,
+    pub inner_shadow: Option<ChartShadow>,
+    pub glow: Option<ChartGlow>,
+    pub soft_edge: Option<ChartSoftEdge>,
+    pub reflection: Option<ChartReflection>,
+}
+
+impl ChartEffects {
+    pub fn is_default(&self) -> bool {
+        self.blur.is_none()
+            && self.outer_shadow.is_none()
+            && self.inner_shadow.is_none()
+            && self.glow.is_none()
+            && self.soft_edge.is_none()
+            && self.reflection.is_none()
+    }
+}
+
+/// A Gaussian blur (`a:blur`); `radius` is in points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartBlur {
+    pub radius: f32,
+}
+
+/// An inner or outer shadow (`a:innerShdw` / `a:outerShdw`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartShadow {
+    pub color: Option<[u8; 4]>,
+    pub alpha: Option<u8>,
+    pub blur: Option<f32>,
+    pub distance: Option<f32>,
+    pub direction: Option<f32>,
+    pub align: Option<String>,
+    pub rotate_with_shape: Option<bool>,
+}
+
+/// A glow (`a:glow`); `radius` is in points and `alpha` 0-100 percent opacity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartGlow {
+    pub color: Option<[u8; 4]>,
+    pub alpha: Option<u8>,
+    pub radius: Option<f32>,
+}
+
+/// A soft (feathered) edge (`a:softEdge`); `radius` is in points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartSoftEdge {
+    pub radius: f32,
+}
+
+/// A mirrored reflection (`a:reflection`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartReflection {
+    pub blur: Option<f32>,
+    pub distance: Option<f32>,
+    pub direction: Option<f32>,
+    pub start_alpha: Option<u8>,
+    pub end_alpha: Option<u8>,
+    pub start_pos: Option<f32>,
+    pub end_pos: Option<f32>,
+    pub size_x: Option<f32>,
+    pub size_y: Option<f32>,
+    pub rotate_with_shape: Option<bool>,
+}
+
+/// One stop of a chart gradient. `pos` is in permille (0 to 1000) and `alpha` is 0-100 percent
+/// opacity when set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartGradientStop {
+    pub pos: u16,
+    pub color: [u8; 4],
+    pub alpha: Option<u8>,
+}
+
+impl Default for ChartGradientStop {
+    fn default() -> Self {
+        Self { pos: 0, color: [0, 0, 0, 255], alpha: None }
+    }
+}
+
+/// The predefined shapes a gradient path can take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChartGradientPath {
+    #[default]
+    Linear,
+    Circle,
+    Rect,
+    Shape,
+}
+
+/// A gradient fill: at least two stops, optionally a linear angle or a non-linear path.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartGradient {
+    pub stops: Vec<ChartGradientStop>,
+    /// Linear gradient angle in degrees clockwise; normalized to 0-360 by [`Self::sanitized`].
+    pub angle: Option<f32>,
+    /// Gradient shape; forced to [`ChartGradientPath::Linear`] when `angle` is set.
+    pub path: Option<ChartGradientPath>,
+}
+
+impl ChartGradient {
+    /// A two-stop gradient from `from` to `to`, suitable as a preset base.
+    pub fn two_stop(from: [u8; 4], to: [u8; 4]) -> Self {
+        Self {
+            stops: vec![ChartGradientStop { pos: 0, color: from, alpha: None }, ChartGradientStop { pos: 1000, color: to, alpha: None }],
+            angle: None,
+            path: None,
+        }
+    }
+
+    /// The gradient clamped to what can be rendered, or `None` when fewer than two stops remain.
+    pub fn sanitized(&self) -> Option<Self> {
+        let mut stops: Vec<ChartGradientStop> =
+            self.stops.iter().map(|stop| ChartGradientStop { pos: stop.pos.min(1000), color: stop.color, alpha: stop.alpha }).collect();
+        stops.sort_by_key(|stop| stop.pos);
+        stops.dedup_by(|next, kept| {
+            let same = next.pos == kept.pos;
+            if same {
+                *kept = next.clone();
+            }
+            same
+        });
+        if stops.len() < 2 {
+            return None;
+        }
+        stops.truncate(10);
+        let angle = self.angle.filter(|angle| angle.is_finite()).map(|angle| angle.rem_euclid(360.0));
+        Some(Self { stops, angle, path: if angle.is_some() { Some(ChartGradientPath::Linear) } else { self.path } })
+    }
+}
+
+/// A chart surface fill and border (chart area, plot area, legend).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartSurface {
+    pub fill: Option<[u8; 4]>,
+    /// Gradient fill; when present the solid `fill` is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<ChartGradient>,
+    pub border: Option<[u8; 4]>,
+    pub border_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "ChartEffects::is_default")]
+    pub effects: ChartEffects,
+}
+
+impl ChartSurface {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn solid_fill(&self) -> Option<[u8; 4]> {
+        if self.gradient.is_some() { None } else { self.fill }
+    }
+}
+
+/// Visual overrides for one point of a series; absent properties retain the series' own values.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartPointFormat {
+    pub fill_color: Option<[u8; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<ChartGradient>,
+    pub line_color: Option<[u8; 4]>,
+    pub line_width: Option<f32>,
+    pub marker: Option<String>,
+    pub marker_size: Option<f32>,
+}
+
+/// Visual overrides for one series; absent properties retain renderer or workbook defaults.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartSeriesFormat {
+    pub line_width: Option<f32>,
+    pub dashed: bool,
+    pub no_line: bool,
+    pub marker: Option<String>,
+    pub marker_size: Option<f32>,
+    pub border_width: Option<f32>,
+    pub fill_color: Option<[u8; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<ChartGradient>,
+    pub line_color: Option<[u8; 4]>,
+    pub marker_fill: Option<[u8; 4]>,
+    pub marker_no_fill: bool,
+    pub marker_border_color: Option<[u8; 4]>,
+    pub marker_border_width: Option<f32>,
+    pub smooth: Option<bool>,
+    #[serde(default, skip_serializing_if = "ChartEffects::is_default")]
+    pub effects: ChartEffects,
+    /// Per-point overrides (`c:dPt`), keyed by the point's position in the series data.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub points: std::collections::BTreeMap<u16, ChartPointFormat>,
+}
+
+impl ChartSeriesFormat {
+    pub fn point(&self, index: u16) -> Option<&ChartPointFormat> {
+        self.points.get(&index)
+    }
+    pub fn solid_fill(&self) -> Option<[u8; 4]> {
+        if self.gradient.is_some() { None } else { self.fill_color }
+    }
+}
+
+/// Optional chart-wide, series and per-point formatting.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartFormat {
+    /// Legend box fill and border.
+    #[serde(default, skip_serializing_if = "ChartSurface::is_default")]
+    pub legend: ChartSurface,
+    pub horizontal_gridline: ChartStroke,
+    pub vertical_gridline: ChartStroke,
+    pub vertical_gridlines: bool,
+    pub border_width: Option<f32>,
+    pub series: std::collections::BTreeMap<usize, ChartSeriesFormat>,
+    pub chart_area: ChartSurface,
+    pub plot_area: ChartSurface,
+    pub gap_width: Option<f32>,
+    pub overlap: Option<f32>,
+    /// Named formatting preset applied to the chart, when one was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub alt_title: Option<String>,
+    #[serde(default)]
+    pub alt_description: Option<String>,
+    #[serde(default)]
+    pub alt_decorative: bool,
+}
+
+impl ChartFormat {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    /// The override for a point of `series`, created when missing.
+    pub fn point_mut(&mut self, series: usize, index: u16) -> &mut ChartPointFormat {
+        self.series.entry(series).or_default().points.entry(index).or_default()
+    }
+    /// Drops a point override, then the series' format if nothing else is set.
+    pub fn clear_point(&mut self, series: usize, index: u16) {
+        if let Some(format) = self.series.get_mut(&series) {
+            format.points.remove(&index);
+            if *format == ChartSeriesFormat::default() {
+                self.series.remove(&series);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chart {
     pub id: u32,
@@ -793,6 +1115,36 @@ pub struct Chart {
     /// whenever the PivotTable is refreshed or its layout changes.
     #[serde(default)]
     pub pivot: Option<String>,
+    /// Title of the secondary (right-hand) value axis, drawn when a series is on it.
+    #[serde(default)]
+    pub y2_title: Option<String>,
+    /// Fixed bounds and unit of the primary value axis (Format Axis > Bounds / Units).
+    #[serde(default)]
+    pub y_axis: AxisScale,
+    /// Fixed bounds and unit of the secondary value axis.
+    #[serde(default)]
+    pub y2_axis: AxisScale,
+    /// Element formatting for this chart (series, points, fills, gradients and effects).
+    #[serde(default)]
+    pub format: ChartFormat,
+}
+
+/// Fixed settings of a value axis; `None` is Auto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AxisScale {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// Distance between major gridlines and labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub major_unit: Option<f64>,
+}
+
+impl AxisScale {
+    pub fn is_auto(&self) -> bool {
+        *self == AxisScale::default()
+    }
 }
 
 /// Whether a series of kind `b` can be drawn in a chart of kind `a` without making it a combo:
@@ -1614,6 +1966,10 @@ mod series_kind_tests {
             source: None,
             by_rows: false,
             pivot: None,
+            y2_title: None,
+            y_axis: Default::default(),
+            y2_axis: Default::default(),
+            format: Default::default(),
         }
     }
 
@@ -1777,6 +2133,10 @@ mod tests {
             source: None,
             by_rows: false,
             pivot: None,
+            y2_title: None,
+            y_axis: Default::default(),
+            y2_axis: Default::default(),
+            format: Default::default(),
         };
         let mut json = serde_json::to_value(&chart).expect("serialize chart");
         json.as_object_mut().expect("chart object").remove("hole_size");

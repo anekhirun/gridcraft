@@ -141,7 +141,7 @@ pub(super) fn decimate_area(top: Vec<[f32; 2]>, base: Vec<[f32; 2]>, max: usize)
 /// short runs between gaps escape decimation, and 100 sub-segments each would turn a
 /// 100,000-point series of three-point runs into millions of points. Past the budget the
 /// remaining runs are drawn through their data points only.
-pub(super) fn draw_runs(ctx: &mut Ctx, pts: &[Option<[f32; 2]>], color: Rgba, width: f32, smooth: Option<Bx>) {
+pub(super) fn draw_runs(ctx: &mut Ctx, pts: &[Option<[f32; 2]>], color: Rgba, width: f32, smooth: Option<Bx>, dash: bool) {
     let mut budget = MAX_LINE_PTS * 2;
     let mut run: Vec<[f32; 2]> = Vec::new();
     for p in pts.iter().chain(std::iter::once(&None)) {
@@ -158,7 +158,11 @@ pub(super) fn draw_runs(ctx: &mut Ctx, pts: &[Option<[f32; 2]>], color: Rgba, wi
                         }
                         None => r,
                     };
-                    ctx.line(r, color, width);
+                    if dash {
+                        ctx.out.push(Prim::Line { pts: r, color, width, dash: true });
+                    } else {
+                        ctx.line(r, color, width);
+                    }
                 } else {
                     run.clear();
                 }
@@ -255,7 +259,7 @@ mod smooth_tests {
             (0..100_000).map(|i| if i % 4 == 3 { None } else { Some([i as f32, if i % 2 == 0 { 20.0 } else { 80.0 }]) }).collect();
         let m = crate::ApproxMeasure;
         let mut ctx = Ctx { out: Vec::new(), m: &m };
-        draw_runs(&mut ctx, &pts, WHITE, 1.0, Some(plot));
+        draw_runs(&mut ctx, &pts, WHITE, 1.0, Some(plot), false);
         let total: usize = ctx.out.iter().map(|p| if let Prim::Line { pts, .. } = p { pts.len() } else { 0 }).sum();
         // 75,000 data points, plus at most the budget added by interpolation.
         assert!(total <= 75_000 + MAX_LINE_PTS * 2, "{total}");

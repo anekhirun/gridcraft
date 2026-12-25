@@ -5,10 +5,10 @@ use std::f32::consts::{PI, TAU};
 
 use gridcraft_model::{Chart, ChartKind, LineDash, QuartileMethod, Theme, TrendlineKind};
 
-use crate::axis::{Fmt, Scale, clean, nice_scale};
+use crate::axis::{Fmt, Scale, apply_fixed, clean, nice_scale};
 use crate::resolve::{MAX_POINTS, MAX_SERIES, MAX_TRENDLINES, points_per_series, series_color};
 use crate::trend::{auto_name, fit_trendline, moving_average};
-use crate::{ChartData, HAlign, Measure, Prim, Rgba, SeriesData, VAlign};
+use crate::{ChartData, ErrorBarData, HAlign, Measure, Prim, Rgba, SeriesData, VAlign};
 
 mod cartesian;
 mod frame;
@@ -159,6 +159,16 @@ pub(crate) fn sanitize(d: &ChartData) -> ChartData {
                 secondary: s.secondary,
                 smooth: s.smooth,
                 trendlines: s.trendlines.iter().take(MAX_TRENDLINES).cloned().collect(),
+                error_bars: s
+                    .error_bars
+                    .iter()
+                    .take(2)
+                    .map(|e| ErrorBarData { spec: e.spec.clone(), color: e.color, plus: sanitize_vals(&e.plus), minus: sanitize_vals(&e.minus) })
+                    .collect(),
+                dashed: s.dashed,
+                no_line: s.no_line,
+                line_width: s.line_width.filter(|w| w.is_finite() && *w > 0.0),
+                point_colors: s.point_colors.iter().take(MAX_POINTS).copied().collect(),
                 number_format: s.number_format.clone(),
             })
             .collect(),
@@ -188,6 +198,7 @@ fn needs_sanitizing(d: &ChartData) -> bool {
                 || s.x.as_ref().is_some_and(|x| long(x.len()) || !x.iter().all(is_clean))
                 || s.sizes.as_ref().is_some_and(|x| long(x.len()) || !x.iter().all(is_clean))
                 || s.trendlines.len() > MAX_TRENDLINES
+                || s.error_bars.len() > 2
         })
         || trendlines > MAX_TRENDLINES
 }
@@ -259,7 +270,7 @@ fn draw_kind(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         Funnel => funnel(ctx, chart, data, area),
         Radar => radar(ctx, chart, data, area),
         _ => {
-            let area = axis_titles(ctx, chart, area);
+            let area = axis_titles(ctx, chart, data, area);
             if !area.ok() {
                 return;
             }

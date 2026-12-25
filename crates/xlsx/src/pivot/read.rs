@@ -1,8 +1,18 @@
 use super::{
-    CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, MAX_FIELDS,
-    PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue,
-    RangeRef, VALUES_FIELD, abs_range, func_caption, func_from, number_to_text, quote_sheet, serial_from_iso_ymd,
+    BASE_ITEM_NEXT, CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap,
+    IoError, MAX_FIELDS, PivotBaseItem, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotNumberGroup,
+    PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueFilter, PivotValueRule, RangeRef, VALUES_FIELD, abs_range,
+    func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd, show_as_from_xml, value_filter_from_xml,
 };
+
+/// Grouping of a cache field as read.
+#[derive(Clone, Debug, Default)]
+struct GroupIn {
+    base: Option<usize>,
+    date: Option<PivotDateGroup>,
+    number: Option<PivotNumberGroup>,
+    items: Vec<String>,
+}
 
 /// A cache field as read.
 #[derive(Clone, Debug, Default)]
@@ -11,8 +21,8 @@ struct FieldIn {
     database: bool,
     /// Shared item captions.
     items: Vec<String>,
-    /// (base field, grouping, group item captions); grouping `None` = unsupported grouping.
-    group: Option<(Option<usize>, Option<PivotDateGroup>, Vec<String>)>,
+    /// Grouping and group item captions; `date` and `number` both `None` = unsupported grouping.
+    group: Option<GroupIn>,
     /// A calculated field's formula.
     formula: Option<String>,
 }
@@ -20,7 +30,7 @@ struct FieldIn {
 impl FieldIn {
     fn labels(&self) -> &[String] {
         match &self.group {
-            Some((_, _, items)) if !items.is_empty() => items,
+            Some(g) if !g.items.is_empty() => &g.items,
             _ => &self.items,
         }
     }
@@ -204,15 +214,23 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
             let items = f.child("sharedItems").map(|si| si.children.iter().map(|e| item_label_el(e, sys)).collect()).unwrap_or_default();
             let group = f.child("fieldGroup").map(|g| {
                 let base = g.attr_u32("base").map(|b| b as usize);
-                let by = match g.child("rangePr").map(|r| r.attr("groupBy").unwrap_or("range")) {
+                let range = g.child("rangePr");
+                let by = match range.map(|r| r.attr("groupBy").unwrap_or("range")) {
                     Some("years") => Some(PivotDateGroup::Years),
                     Some("quarters") => Some(PivotDateGroup::Quarters),
                     Some("months") => Some(PivotDateGroup::Months),
                     Some("days") => Some(PivotDateGroup::Days),
+                    Some("hours") => Some(PivotDateGroup::Hours),
+                    Some("minutes") => Some(PivotDateGroup::Minutes),
+                    Some("seconds") => Some(PivotDateGroup::Seconds),
                     _ => None,
                 };
+                let number = range.filter(|r| r.attr("groupBy").is_none_or(|g| g == "range")).and_then(|r| {
+                    let num = |k: &str| r.attr_f64(k).filter(|v| v.is_finite());
+                    gridcraft_model::PivotNumberGroup::new(num("startNum")?, num("endNum")?, num("groupInterval")?)
+                });
                 let gi = g.child("groupItems").map(|gi| gi.children.iter().map(|e| item_label_el(e, sys)).collect()).unwrap_or_default();
-                (base, by, gi)
+                GroupIn { base, date: by, number, items: gi }
             });
             fields.push(FieldIn {
                 name: f.attr("name").unwrap_or("").to_string(),
@@ -328,30 +346,70 @@ fn auto_sort_scope(e: &El) -> Option<AutoSort> {
     Some(Ok((data, scope)))
 }
 
-/// (source column name, date grouping) of a cache field used on an axis.
-fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<(String, PivotDateGroup)> {
+/// The source column a cache field stands for, without warnings.
+fn axis_source_name(cache: &CacheIn, i: usize) -> Option<String> {
+    let f = cache.fields.get(i)?;
+    match &f.group {
+        Some(g) if g.base.is_some() && !f.database => cache.fields.get(g.base?).map(|b| b.name.clone()),
+        _ => Some(f.name.clone()),
+    }
+}
+
+/// (source column name, date grouping, number grouping) of a cache field used on an axis.
+fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<(String, PivotDateGroup, Option<PivotNumberGroup>)> {
     let f = cache.fields.get(i)?;
     if f.formula.is_some() {
         cx.warn("calculated PivotTable fields are not supported");
         return None;
     }
     match &f.group {
-        Some((base, by, _)) => {
-            let by = match by {
-                Some(b) => *b,
+        Some(g) => {
+            let by = match g.date {
+                Some(b) => b,
+                None if g.number.is_some() => PivotDateGroup::None,
                 None => {
                     cx.warn(format!("PivotTable grouping of \"{}\" is not supported; the field is ungrouped", f.name));
                     PivotDateGroup::None
                 }
             };
-            let base_name = if f.database { f.name.clone() } else { base.and_then(|b| cache.fields.get(b))?.name.clone() };
-            Some((base_name, by))
+            let base_name = if f.database { f.name.clone() } else { g.base.and_then(|b| cache.fields.get(b))?.name.clone() };
+            Some((base_name, by, g.number))
         }
         None if !f.database => {
             cx.warn(format!("PivotTable field \"{}\" (grouped items) is not supported", f.name));
             None
         }
-        None => Some((f.name.clone(), PivotDateGroup::None)),
+        None => Some((f.name.clone(), PivotDateGroup::None, None)),
+    }
+}
+
+/// Parses the table's `<filters>` value filters (cache field, data field position, rule).
+fn read_value_filters_in(cx: &mut Ctx<'_>, x: &El) -> Vec<(usize, usize, PivotValueRule)> {
+    let mut out = Vec::new();
+    for f in x.child("filters").into_iter().flat_map(|fs| fs.kids("filter")) {
+        match (value_filter_from_xml(f), f.attr_u32("fld")) {
+            (Some(rule), Some(fld)) => out.push((fld as usize, f.attr_u32("iMeasureFld").unwrap_or(0) as usize, rule)),
+            _ => cx.warn(format!("PivotTable \"{}\": {} filters are not supported", x.attr("name").unwrap_or(""), f.attr("type").unwrap_or("label"))),
+        }
+    }
+    out
+}
+
+/// Applies read value filters to the row or column fields, once the values are known.
+fn apply_read_value_filters(pt: &mut PivotTable, cache: &CacheIn, data_value: &[Option<usize>], filters_in: Vec<(usize, usize, PivotValueRule)>) {
+    for (fld, measure, rule) in filters_in {
+        let Some(name) = axis_source_name(cache, fld) else { continue };
+        let Some(by) = data_value.get(measure).and_then(|o| *o).and_then(|idx| pt.values.get(idx)).map(|v| v.name.clone()) else {
+            continue;
+        };
+        if !pt.rows.iter().chain(pt.columns.iter()).any(|f| same(&f.source_col, &name)) {
+            continue;
+        }
+        let value = Some(PivotValueFilter { by, rule });
+        match pt.filters.iter_mut().find(|f| same(&f.source_col, &name)) {
+            Some(f) => f.value = value,
+            None => pt.filters.push(PivotFilter { source_col: name, selected: None, value }),
+        }
     }
 }
 
@@ -419,9 +477,10 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     pt.empty_caption = caption("missingCaption").filter(|_| x.flag("showMissing", true));
     pt.show_values_row = !x14_ext(x, EXT_X14_TABLE).is_some_and(|e| e.flag("hideValuesRow", false));
     pt.classic_layout = x.flag("gridDropZones", false);
-    if x.child("calculatedItems").is_some() || x.path(&["filters", "filter"]).is_some() {
-        cx.warn(format!("PivotTable \"{}\": calculated items and label/value filters are not supported", pt.name));
+    if x.child("calculatedItems").is_some() {
+        cx.warn(format!("PivotTable \"{}\": calculated items are not supported", pt.name));
     }
+    let value_filters_in = read_value_filters_in(cx, x);
 
     let mut filters: Vec<PivotFilter> = Vec::new();
 
@@ -445,9 +504,9 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 continue;
             }
             let i = i as usize;
-            let Some((name, group)) = field_ref(cx, cache, i) else { continue };
+            let Some((name, group, number_group)) = field_ref(cx, cache, i) else { continue };
             let labels: &[String] = cache.fields.get(i).map(|f| f.labels()).unwrap_or(&[]);
-            let mut f = PivotField { source_col: name.clone(), date_group: group, sort: PivotSort::None, ..PivotField::default() };
+            let mut f = PivotField { source_col: name.clone(), date_group: group, number_group, sort: PivotSort::None, ..PivotField::default() };
             let mut by = None;
             if let Some(e) = pf(i) {
                 f.sort = match e.attr("sortType") {
@@ -464,7 +523,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 let own = field_subtotals(e);
                 f.subtotal = (own != table_subtotals).then_some(own);
                 f.repeat_labels = x14_ext(e, EXT_X14_FIELD).is_some_and(|x| x.flag("fillDownLabels", false));
-                if group == PivotDateGroup::None {
+                if group == PivotDateGroup::None && number_group.is_none() {
                     f.number_format = e
                         .attr_u32("numFmtId")
                         .filter(|id| *id != 0)
@@ -479,12 +538,12 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 // so they keep a list only when it was reordered.
                 let xs: Vec<u32> = items.iter().filter_map(|it| it.attr_u32("x")).collect();
                 let reordered = xs.windows(2).any(|w| w[0] > w[1]);
-                if f.sort == PivotSort::None && (group == PivotDateGroup::None || reordered) {
+                if f.sort == PivotSort::None && ((group == PivotDateGroup::None && number_group.is_none()) || reordered) {
                     f.item_order = items.iter().filter_map(|it| lab(it)).collect();
                 }
                 if items.iter().any(|it| it.flag("h", false)) && axis_filtered.insert(name.to_lowercase()) {
                     let shown: Vec<String> = items.iter().filter(|it| !it.flag("h", false)).filter_map(|it| lab(it)).collect();
-                    filters.push(PivotFilter { source_col: name.clone(), selected: Some(shown) });
+                    filters.push(PivotFilter { source_col: name.clone(), selected: Some(shown), value: None });
                 }
             }
             sort_by.push(by);
@@ -496,7 +555,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let mut page_filters = Vec::new();
     for p in &pages {
         let Some(i) = p.attr_i64("fld").filter(|i| *i >= 0).map(|i| i as usize) else { continue };
-        let Some((name, _)) = field_ref(cx, cache, i) else { continue };
+        let Some((name, _, _)) = field_ref(cx, cache, i) else { continue };
         let labels: &[String] = cache.fields.get(i).map(|f| f.labels()).unwrap_or(&[]);
         let selected = if let Some(k) = p.attr_u32("item") {
             labels.get(k as usize).map(|l| vec![l.clone()])
@@ -512,7 +571,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 })
             })
         };
-        page_filters.push(PivotFilter { source_col: name, selected });
+        page_filters.push(PivotFilter { source_col: name, selected, value: None });
     }
     let mut axis_filters = Vec::new();
     let (rows, rows_values) = axis(cx, &row_x, &mut axis_filters);
@@ -553,22 +612,27 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 .any(|e| e.attr("func") == Some("distinctCount"));
             let func = if distinct && func == PivotFunc::Count { PivotFunc::DistinctCount } else { func };
             let ext = exts().filter_map(|e| e.child("dataField")).find_map(|e| e.attr("pivotShowAs").map(str::to_string));
-            let show_as = match (ext.as_deref(), d.attr("showDataAs")) {
-                (Some("rankDescending"), _) => PivotShowAs::Rank,
-                (Some(other), _) => {
-                    cx.warn(format!("PivotTable show-values-as {other} is not supported"));
-                    PivotShowAs::Normal
+            let show_as = show_as_from_xml(d.attr("showDataAs"), ext.as_deref()).unwrap_or_else(|other| {
+                cx.warn(format!("PivotTable show-values-as {other} is not supported"));
+                PivotShowAs::Normal
+            });
+            // Base field and item, where the mode uses them.
+            let base = d
+                .attr_u32("baseField")
+                .map(|i| i as usize)
+                .filter(|_| show_as.uses_base_field())
+                .and_then(|i| Some((i, axis_source_name(cache, i)?)))
+                .filter(|(_, name)| pt.rows.iter().chain(pt.columns.iter()).any(|f| same(&f.source_col, name)));
+            let base_item = match (&base, d.attr_u32("baseItem")) {
+                _ if !show_as.uses_base_item() => PivotBaseItem::default(),
+                (_, Some(BASE_ITEM_NEXT)) => PivotBaseItem::Next,
+                (Some((i, _)), Some(k)) => {
+                    cache.fields.get(*i).and_then(|f| f.labels().get(k as usize)).cloned().map_or(PivotBaseItem::Previous, PivotBaseItem::Named)
                 }
-                (None, None | Some("normal")) => PivotShowAs::Normal,
-                (None, Some("percentOfTotal")) => PivotShowAs::PercentOfGrandTotal,
-                (None, Some("percentOfCol")) => PivotShowAs::PercentOfColumnTotal,
-                (None, Some("percentOfRow")) => PivotShowAs::PercentOfRowTotal,
-                (None, Some("runTotal")) => PivotShowAs::RunningTotal,
-                (None, Some(other)) => {
-                    cx.warn(format!("PivotTable show-values-as {other} is not supported"));
-                    PivotShowAs::Normal
-                }
+                _ => PivotBaseItem::Previous,
             };
+            let default_base = pt.rows.first().or(pt.columns.first()).map(|f| f.source_col.clone());
+            let base_field = base.map(|(_, name)| name).filter(|name| !default_base.as_deref().is_some_and(|d| same(d, name)));
             let number_format = d
                 .attr_u32("numFmtId")
                 .filter(|id| *id != 0)
@@ -577,9 +641,11 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
             if let Some(last) = data_value.last_mut() {
                 *last = Some(pt.values.len());
             }
-            pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, number_format });
+            pt.values.push(PivotValue { source_col: f.name.clone(), func, name, show_as, base_field, base_item, number_format });
         }
     }
+    // Value filters, on the row or column field their cache field stands for.
+    apply_read_value_filters(&mut pt, cache, &data_value, value_filters_in);
     // Sort scopes: each reference must name an item of a field on the other axis.
     let n_rows = pt.rows.len();
     let keys: Vec<(String, PivotDateGroup)> = pt.rows.iter().chain(pt.columns.iter()).map(|f| (f.source_col.clone(), f.date_group)).collect();

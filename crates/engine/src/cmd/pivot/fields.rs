@@ -1,8 +1,8 @@
 use super::create::pivot_json;
 use super::params::{area_param, func_param, position_param, show_as_param};
 use super::{
-    Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotShowAs, PivotTable, PivotValue, Result, Session, Workbook, bad,
-    bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
+    Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotTable, PivotValue, Result, Session, Workbook, bad, bool_param,
+    edit, find_pivot, json, ok, other, pv, str_param, u32_param,
 };
 
 // ---------------------------------------------------------------- layout editing (pure)
@@ -192,7 +192,7 @@ pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: Area
                 _ => auto_name(f, &field),
             };
             let nm = unique_value_name(pt, &base, None);
-            let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None };
+            let v = PivotValue { source_col: field, func: f, name: nm, ..PivotValue::default() };
             let at = position.unwrap_or(pt.values.len()).min(pt.values.len());
             pt.values.insert(at, v);
         }
@@ -201,7 +201,7 @@ pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: Area
             let existing = pt.filters.iter().position(|f| f.source_col.eq_ignore_ascii_case(&field));
             let entry = match existing {
                 Some(i) => pt.filters.remove(i),
-                None => PivotFilter { source_col: field, selected: None },
+                None => PivotFilter { source_col: field, selected: None, value: None },
             };
             let at = position.unwrap_or(pt.filters.len()).min(pt.filters.len());
             pt.filters.insert(at, entry);
@@ -545,6 +545,13 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         Some(v) => Some(show_as_param(v).ok_or_else(|| bad(C, format!("unknown showAs `{v}`")))?),
         None => None,
     };
+    let base_field = str_param(p, "baseField").map(str::to_string);
+    let base_item = match str_param(p, "baseItem") {
+        Some("(previous)") | Some("previous") => Some(gridcraft_model::PivotBaseItem::Previous),
+        Some("(next)") | Some("next") => Some(gridcraft_model::PivotBaseItem::Next),
+        Some(label) => Some(gridcraft_model::PivotBaseItem::Named(label.to_string())),
+        None => None,
+    };
     let name = str_param(p, "name").map(str::to_string);
     let fmt = p.get("numberFormat").cloned();
     update(s, p, |pt, src, _| {
@@ -597,6 +604,24 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(sa) = show {
             v.show_as = sa;
+        }
+        if let Some(b) = &base_field {
+            if !in_axes(pt, b) {
+                return Err(bad(C, format!("the base field `{b}` must be a row or column field")));
+            }
+            v.base_field = Some(b.clone());
+        }
+        if let Some(bi) = &base_item {
+            v.base_item = bi.clone();
+        }
+        if v.show_as.uses_base_field() && v.base_field.is_none() {
+            v.base_field = pt.rows.first().or(pt.columns.first()).map(|f| f.source_col.clone());
+        }
+        if v.show_as.uses_base_item() && matches!(v.base_item, gridcraft_model::PivotBaseItem::Named(_)) && base_item.is_none() {
+            // Keep a named base item when only showAs changes; a new mode without one defaults to previous.
+            if show.is_some() {
+                v.base_item = gridcraft_model::PivotBaseItem::Previous;
+            }
         }
         match &fmt {
             Some(Json::String(f)) if !f.is_empty() && f.len() <= 255 => v.number_format = Some(f.clone()),

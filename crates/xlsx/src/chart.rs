@@ -9,7 +9,11 @@ use craft_drawingml::color::SchemeSlot;
 use craft_drawingml::style::{ColorBase, ColorRef as DmlColor, Fill as DmlFill};
 use gridcraft_core::{CellRef, RangeRef, Value, category_levels};
 use gridcraft_formula::Expr;
-use gridcraft_model::{Chart, ChartDataTable, ChartKind, Color, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook};
+use gridcraft_model::{
+    AxisScale, Chart, ChartBlur, ChartDataTable, ChartEffects, ChartFormat, ChartGlow, ChartGradient, ChartGradientPath, ChartGradientStop,
+    ChartKind, ChartPointFormat, ChartReflection, ChartSeriesFormat, ChartShadow, ChartSoftEdge, ChartSurface, Color, ErrorAmount, ErrorBarDirection,
+    ErrorBarSides, ErrorBars, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook,
+};
 
 use crate::drawing::{dml_color, srgb};
 use crate::xml::{El, esc, num};
@@ -138,6 +142,241 @@ fn map_trendline(t: &DmlTrendline, el: Option<&El>) -> Trendline {
         width: ln.and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32).filter(|w| w.is_finite() && *w >= 0.0),
         dash: ln.and_then(|l| l.child("prstDash")).and_then(|d| d.attr("val")).and_then(|v| DASHES.iter().find(|(_, n)| *n == v).map(|(d, _)| *d)),
     }
+}
+
+/// Colour, width (points) and preset dash of an element's `c:spPr/a:ln`.
+fn read_ln(e: &El) -> (Option<Color>, Option<f32>, Option<LineDash>) {
+    let ln = e.path(&["spPr", "ln"]);
+    (
+        ln.and_then(|l| l.child("solidFill")).and_then(dml_color),
+        ln.and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32).filter(|w| w.is_finite() && *w >= 0.0),
+        ln.and_then(|l| l.child("prstDash")).and_then(|d| d.attr("val")).and_then(|v| DASHES.iter().find(|(_, n)| *n == v).map(|(d, _)| *d)),
+    )
+}
+
+/// A custom error-bar amount: a reference, defined name or cached array constant.
+fn data_ref(e: Option<&El>) -> Option<String> {
+    let e = e?;
+    for k in ["numRef", "strRef", "multiLvlStrRef"] {
+        if let Some(f) = e.child(k).and_then(|r| r.child("f")) {
+            return Some(chart_ref_from_file(&f.text));
+        }
+    }
+    for k in ["numLit", "strLit"] {
+        if let Some(l) = e.child(k) {
+            let pts: Vec<String> = l
+                .kids("pt")
+                .filter_map(|p| p.child("v"))
+                .map(|v| if k == "numLit" { v.text.trim().to_string() } else { format!("\"{}\"", v.text.replace('"', "\"\"")) })
+                .collect();
+            return Some(format!("{{{}}}", pts.join(",")));
+        }
+    }
+    None
+}
+
+/// A series' `<c:errBars>`: at most one set per direction (the first wins); unknown value
+/// types are dropped.
+fn read_series_error_bars(s: &El) -> Vec<ErrorBars> {
+    let mut out: Vec<ErrorBars> = Vec::new();
+    for e in s.kids("errBars").filter_map(read_error_bars) {
+        if !out.iter().any(|o| o.direction == e.direction) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+const DEFAULT_FIXED: f64 = 1.0;
+const DEFAULT_PERCENT: f64 = 5.0;
+const DEFAULT_STD_DEV: f64 = 1.0;
+
+/// `<c:errBars>` (ECMA-376 Part 1, 21.2.2.55).
+fn read_error_bars(e: &El) -> Option<ErrorBars> {
+    let val = e.child("val").and_then(|c| c.attr_f64("val")).filter(|v| v.is_finite());
+    let amount = match e.child_val("errValType").unwrap_or("fixedVal") {
+        "fixedVal" => ErrorAmount::Fixed(val.unwrap_or(DEFAULT_FIXED)),
+        "percentage" => ErrorAmount::Percentage(val.unwrap_or(DEFAULT_PERCENT)),
+        "stdDev" => ErrorAmount::StdDev(val.unwrap_or(DEFAULT_STD_DEV)),
+        "stdErr" => ErrorAmount::StdErr,
+        "cust" => ErrorAmount::Custom { plus: data_ref(e.child("plus")), minus: data_ref(e.child("minus")) },
+        _ => return None,
+    };
+    let (color, width, dash) = read_ln(e);
+    Some(ErrorBars {
+        direction: if e.child_val("errDir") == Some("x") { ErrorBarDirection::X } else { ErrorBarDirection::Y },
+        sides: match e.child_val("errBarType") {
+            Some("plus") => ErrorBarSides::Plus,
+            Some("minus") => ErrorBarSides::Minus,
+            _ => ErrorBarSides::Both,
+        },
+        amount,
+        no_end_cap: e.child("noEndCap").is_some_and(|c| c.flag("val", true)),
+        color,
+        width,
+        dash,
+    })
+}
+
+/// RGBA from a DrawingML colour element (`a:srgbClr`, `a:sysClr`, `a:schemeClr` mapped to a
+/// neutral office palette when the theme is not known). Alpha (0-100%) scales the alpha byte.
+fn rgb_hex(v: &str) -> Option<[u8; 3]> {
+    let rgb = u32::from_str_radix(v.trim(), 16).ok()?;
+    Some([((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8])
+}
+
+fn rgba(el: &El) -> Option<[u8; 4]> {
+    let (c, color_el) = if let Some(c) = el.child("srgbClr") {
+        (rgb_hex(c.attr("val")?)?, Some(c))
+    } else if let Some(c) = el.child("sysClr") {
+        (rgb_hex(c.attr("lastClr")?)?, Some(c))
+    } else {
+        let c = el.child("schemeClr")?;
+        let rgb = match c.attr("val")? {
+            "bg1" | "lt1" => [0xFF, 0xFF, 0xFF],
+            "tx1" | "dk1" => [0x00, 0x00, 0x00],
+            "accent1" => [0x44, 0x72, 0xC4],
+            "accent2" => [0xED, 0x7D, 0x31],
+            "accent3" => [0xA5, 0xA5, 0xA5],
+            "accent4" => [0xFF, 0xC0, 0x00],
+            "accent5" => [0x5B, 0x9B, 0xD5],
+            "accent6" => [0x70, 0xAD, 0x47],
+            _ => [0x59, 0x59, 0x59],
+        };
+        (rgb, Some(c))
+    };
+    let alpha = color_el
+        .and_then(|c| c.child("alpha"))
+        .and_then(|a| a.attr_f64("val"))
+        .map(|v| ((v / 100000.0).clamp(0.0, 1.0) * 255.0).round() as u8)
+        .unwrap_or(255);
+    Some([c[0], c[1], c[2], alpha])
+}
+
+/// Fill of a shape properties element: solid colour or a gradient.
+fn read_fill(sp_pr: &El) -> (Option<[u8; 4]>, Option<ChartGradient>) {
+    if let Some(g) = sp_pr.child("gradFill") {
+        let mut stops = Vec::new();
+        for gs in g.kids("gsLst").flat_map(|l| l.kids("gs")) {
+            let pos = (gs.attr_f64("pos").unwrap_or(0.0).clamp(0.0, 100000.0) / 100.0).round() as u16;
+            let color = rgba(gs).unwrap_or([0, 0, 0, 255]);
+            let alpha = rgba(gs).map(|c| (f32::from(c[3]) / 2.55).round() as u8);
+            stops.push(ChartGradientStop { pos, color, alpha });
+        }
+        let angle = g.child("lin").and_then(|l| l.attr_f64("ang")).map(|a| (a / 60000.0) as f32);
+        let path = if let Some(p) = g.child("path") {
+            match p.attr("path").unwrap_or("circle") {
+                "rect" => Some(ChartGradientPath::Rect),
+                "shape" => Some(ChartGradientPath::Shape),
+                _ => Some(ChartGradientPath::Circle),
+            }
+        } else if angle.is_some() {
+            Some(ChartGradientPath::Linear)
+        } else {
+            None
+        };
+        return (None, Some(ChartGradient { stops, angle, path }));
+    }
+    (sp_pr.child("solidFill").and_then(rgba), None)
+}
+
+/// Effects from an `a:effectLst`.
+fn read_effects(sp_pr: &El) -> ChartEffects {
+    let Some(e) = sp_pr.child("effectLst") else { return ChartEffects::default() };
+    let pt = |v: f64| (v / EMU_PER_PT) as f32;
+    let shadow = |s: &El| ChartShadow {
+        color: rgba(s),
+        alpha: rgba(s).map(|c| (f32::from(c[3]) / 2.55).round() as u8),
+        blur: s.attr_f64("blurRad").map(pt),
+        distance: s.attr_f64("dist").map(pt),
+        direction: s.attr_f64("dir").map(|d| (d / 60000.0) as f32),
+        align: s.attr("algn").map(str::to_string),
+        rotate_with_shape: s.attr("rotWithShape").map(|v| v == "1" || v == "true"),
+    };
+    ChartEffects {
+        blur: e.child("blur").map(|b| ChartBlur { radius: b.attr_f64("rad").map(pt).unwrap_or(0.0) }),
+        outer_shadow: e.child("outerShdw").map(shadow),
+        inner_shadow: e.child("innerShdw").map(shadow),
+        glow: e.child("glow").map(|g| ChartGlow {
+            color: rgba(g),
+            alpha: rgba(g).map(|c| (f32::from(c[3]) / 2.55).round() as u8),
+            radius: g.attr_f64("rad").map(pt),
+        }),
+        soft_edge: e.child("softEdge").map(|s| ChartSoftEdge { radius: s.attr_f64("rad").map(pt).unwrap_or(0.0) }),
+        reflection: e.child("reflection").map(|r| ChartReflection {
+            blur: r.attr_f64("blurRad").map(pt),
+            distance: r.attr_f64("dist").map(pt),
+            direction: r.attr_f64("dir").map(|d| (d / 60000.0) as f32),
+            start_alpha: r.attr_f64("stA").map(|v| (v / 1000.0).round() as u8),
+            end_alpha: r.attr_f64("endA").map(|v| (v / 1000.0).round() as u8),
+            start_pos: r.attr_f64("stPos").map(|v| (v / 1000.0) as f32),
+            end_pos: r.attr_f64("endPos").map(|v| (v / 1000.0) as f32),
+            size_x: r.attr_f64("sx").map(|v| (v / 1000.0) as f32),
+            size_y: r.attr_f64("sy").map(|v| (v / 1000.0) as f32),
+            rotate_with_shape: r.attr("rotWithShape").map(|v| v == "1" || v == "true"),
+        }),
+    }
+}
+
+fn read_surface(sp_pr: Option<&El>) -> ChartSurface {
+    let Some(sp_pr) = sp_pr else { return ChartSurface::default() };
+    let (fill, gradient) = read_fill(sp_pr);
+    let ln = sp_pr.child("ln");
+    ChartSurface {
+        fill,
+        gradient,
+        border: ln.and_then(|l| l.child("solidFill")).and_then(rgba),
+        border_width: ln.and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32),
+        effects: read_effects(sp_pr),
+    }
+}
+
+/// Per-series and per-point formatting from `<c:spPr>` and `<c:dPt>`.
+fn read_series_format(s: &El) -> ChartSeriesFormat {
+    let mut f = ChartSeriesFormat::default();
+    if let Some(sp) = s.child("spPr") {
+        let (fill, gradient) = read_fill(sp);
+        f.fill_color = fill;
+        f.gradient = gradient;
+        let ln = sp.child("ln");
+        f.no_line = ln.is_some_and(|l| l.child("noFill").is_some());
+        f.line_color = ln.and_then(|l| l.child("solidFill")).and_then(rgba);
+        f.line_width = ln.and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32);
+        f.dashed = ln.and_then(|l| l.child("prstDash").and_then(|d| d.attr("val"))).is_some_and(|v| v != "solid");
+        f.effects = read_effects(sp);
+    }
+    if let Some(m) = s.child("marker") {
+        f.marker = m.child_val("symbol").map(str::to_string);
+        f.marker_size = m.child_val("size").and_then(|v| v.trim().parse::<f32>().ok());
+        if let Some(sp) = m.child("spPr") {
+            let (fill, gradient) = read_fill(sp);
+            f.marker_fill = fill;
+            if gradient.is_some() {
+                f.marker_fill = None;
+            }
+            f.marker_no_fill = sp.child("noFill").is_some();
+            f.marker_border_color = sp.child("ln").and_then(|l| l.child("solidFill")).and_then(rgba);
+            f.marker_border_width = sp.child("ln").and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32);
+        }
+    }
+    for dpt in s.kids("dPt") {
+        let Some(idx) = dpt.child_val("idx").and_then(|v| v.trim().parse::<u16>().ok()) else { continue };
+        let mut p = ChartPointFormat::default();
+        if let Some(sp) = dpt.child("spPr") {
+            let (fill, gradient) = read_fill(sp);
+            p.fill_color = fill;
+            p.gradient = gradient;
+            let ln = sp.child("ln");
+            p.line_color = ln.and_then(|l| l.child("solidFill")).and_then(rgba);
+            p.line_width = ln.and_then(|l| l.attr_f64("w")).map(|w| (w / EMU_PER_PT) as f32);
+        }
+        if let Some(m) = dpt.child("marker") {
+            p.marker = m.child_val("symbol").map(str::to_string);
+            p.marker_size = m.child_val("size").and_then(|v| v.trim().parse::<f32>().ok());
+        }
+        f.points.insert(idx, p);
+    }
+    f
 }
 
 const MAX_CHART_CACHED_POINTS: usize = 16_777_216;
@@ -541,6 +780,25 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     };
     let title_of = |a: Option<&El>| a.and_then(|a| a.child("title")).map(axis_title);
     let axis_titles = if plot.is_some() { (title_of(x_ax), title_of(y_ax)) } else { dc.axis_titles.clone() };
+    // The secondary value axis is the value axis no series group on the primary pair uses.
+    let y2_ax = plot
+        .into_iter()
+        .flat_map(|p| p.kids("valAx"))
+        .find(|a| a.child_val("axId").is_some_and(|id| !primary_axes.contains(&id)) && matches!(a.child_val("axPos"), Some("r" | "t")))
+        .or_else(|| plot.into_iter().flat_map(|p| p.kids("valAx")).find(|a| a.child_val("axId").is_some_and(|id| !primary_axes.contains(&id))));
+    let read_scale = |ax: Option<&El>| -> AxisScale {
+        let Some(ax) = ax else { return AxisScale::default() };
+        let scaling = ax.child("scaling");
+        let num = |e: Option<&El>, tag: &str| e.and_then(|e| e.child(tag)).and_then(|c| c.attr_f64("val")).filter(|v| v.is_finite());
+        let (min, max) = match (num(scaling, "min"), num(scaling, "max")) {
+            (Some(lo), Some(hi)) if lo >= hi => (None, None),
+            pair => pair,
+        };
+        AxisScale { min, max, major_unit: ax.child("majorUnit").and_then(|c| c.attr_f64("val")).filter(|u| *u > 0.0) }
+    };
+    let y2_title = y2_ax.and_then(|a| a.child("title")).and_then(rich_title);
+    let y_scale = read_scale(y_ax);
+    let y2_scale = read_scale(y2_ax);
     // Each series element with its axes and the kind its group draws it as (a line's markers and
     // a scatter's lines are the series' own), in the order the shared reader lists them.
     let ser_els: Vec<(&El, bool, ChartKind)> = groups
@@ -603,6 +861,7 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
                 quartiles: Default::default(),
                 smooth: sel.map_or(s.smooth, |e| e.child("smooth").is_some_and(|c| c.flag("val", true))),
                 trendlines: s.trendlines.iter().map(|t| map_trendline(t, trendline_els.next())).collect(),
+                error_bars: sel.map(read_series_error_bars).unwrap_or_default(),
                 number_format: values_el
                     .filter(|v| v.child("numRef").is_none())
                     .and_then(|v| v.path(&["numLit", "formatCode"]))
@@ -624,9 +883,22 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     }
     let mut drawn = Vec::with_capacity(series.len());
     let mut caches = Vec::new();
+    let mut format = ChartFormat {
+        chart_area: read_surface(root.and_then(|r| r.child("spPr"))),
+        plot_area: read_surface(plot.and_then(|p| p.child("spPr"))),
+        legend: read_surface(root.and_then(|r| r.path(&["chart", "legend", "spPr"]))),
+        ..ChartFormat::default()
+    };
     let series: Vec<Series> = series
         .into_iter()
-        .map(|(s, k, _, cache)| {
+        .enumerate()
+        .map(|(idx, (s, k, sel, cache))| {
+            if let Some(el) = sel {
+                let f = read_series_format(el);
+                if f != ChartSeriesFormat::default() {
+                    format.series.insert(idx, f);
+                }
+            }
             drawn.push(k);
             caches.extend(cache);
             s
@@ -684,6 +956,10 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         source: None,
         by_rows: false,
         pivot,
+        y2_title,
+        y_axis: y_scale,
+        y2_axis: y2_scale,
+        format,
     };
     // Series of one family are one chart; series of other families make a combination chart.
     ch.set_drawn_kinds(&drawn, first_kind);
@@ -1010,7 +1286,7 @@ fn multi_level_cat(f: &str, values: &str, wb: &Workbook, si: usize) -> Option<St
 
 /// Series `s` in group `g`, drawn as kind `own`: a line or scatter series keeps its own markers
 /// or lines within its group.
-fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: usize) -> String {
+fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: usize, fmt: Option<&ChartSeriesFormat>) -> String {
     let g = match (g, group_for(own)) {
         (G::Line { grouping, .. }, G::Line { markers, .. }) => G::Line { grouping, markers },
         (G::Scatter { .. }, mine @ G::Scatter { .. }) => mine,
@@ -1024,23 +1300,43 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: u
             let _ = write!(x, "<c:tx><c:v>{}</c:v></c:tx>", esc(&literal_text(n)));
         }
     }
-    let color = s.color.as_ref().and_then(|c: &Color| srgb(c, &wb.theme));
     let line_like = matches!(g, G::Line { .. } | G::Radar | G::Scatter { lines: true });
-    match (&color, line_like) {
-        (Some(c), true) => {
-            let _ = write!(x, "<c:spPr><a:ln w=\"28575\" cap=\"rnd\"><a:solidFill>{c}</a:solidFill><a:round/></a:ln></c:spPr>");
+    let marker_only = g == (G::Scatter { lines: false }) || g == G::Stock;
+    let sp = if fmt.is_some() {
+        series_sp_xml(s, fmt, line_like, marker_only, wb)
+    } else {
+        // Without model formatting, keep the original compact automatic output.
+        let color = s.color.as_ref().and_then(|c: &Color| srgb(c, &wb.theme));
+        let mut out = String::new();
+        match (&color, line_like) {
+            (Some(c), true) => {
+                let _ = write!(out, "<c:spPr><a:ln w=\"28575\" cap=\"rnd\"><a:solidFill>{c}</a:solidFill><a:round/></a:ln></c:spPr>");
+            }
+            (Some(c), false) if g == (G::Scatter { lines: false }) => {
+                let _ = write!(
+                    out,
+                    "<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"5\"/><c:spPr><a:solidFill>{c}</a:solidFill></c:spPr></c:marker>"
+                );
+            }
+            (Some(c), false) => {
+                let _ = write!(out, "<c:spPr><a:solidFill>{c}</a:solidFill></c:spPr>");
+            }
+            (None, _) if marker_only => out.push_str("<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr>"),
+            _ => {}
         }
-        (Some(c), false) if g == (G::Scatter { lines: false }) => {
-            let _ = write!(
-                x,
-                "<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"5\"/><c:spPr><a:solidFill>{c}</a:solidFill></c:spPr></c:marker>"
-            );
-        }
-        (Some(c), false) => {
-            let _ = write!(x, "<c:spPr><a:solidFill>{c}</a:solidFill></c:spPr>");
-        }
-        (None, _) if g == (G::Scatter { lines: false }) || g == G::Stock => x.push_str("<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr>"),
-        _ => {}
+        out
+    };
+    x.push_str(&sp);
+    // If the series format supplied line only for a scatter, keep a marker for points.
+    if fmt.is_some() && g == (G::Scatter { lines: false }) {
+        let color = fmt.and_then(|f| f.marker_fill).map(rgba_xml).or_else(|| s.color.as_ref().and_then(|c| srgb(c, &wb.theme))).unwrap_or_default();
+        let symbol = fmt.and_then(|f| f.marker.clone()).unwrap_or_else(|| "circle".into());
+        let size = fmt.and_then(|f| f.marker_size).map(|s| s.round().clamp(2.0, 72.0) as i32).unwrap_or(5);
+        let _ = write!(
+            x,
+            "<c:marker><c:symbol val=\"{}\"/><c:size val=\"{size}\"/><c:spPr><a:solidFill>{color}</a:solidFill></c:spPr></c:marker>",
+            esc(&symbol)
+        );
     }
     match g {
         G::Bar { .. } => x.push_str("<c:invertIfNegative val=\"0\"/>"),
@@ -1048,12 +1344,14 @@ fn series_xml(s: &Series, idx: usize, g: G, own: ChartKind, wb: &Workbook, si: u
         G::Bubble => x.push_str("<c:invertIfNegative val=\"0\"/>"),
         _ => {}
     }
+    x.push_str(&dpts_xml(fmt));
     // Trendlines sit between dLbls and the data in CT_LineSer, CT_BarSer, CT_AreaSer,
     // CT_ScatterSer and CT_BubbleSer; pie and radar series have none.
     if !matches!(g, G::Pie | G::Doughnut | G::Radar) {
         for t in &s.trendlines {
             x.push_str(&trendline_xml(t, wb));
         }
+        x.push_str(&series_error_bars_xml(s, g, wb, si));
     }
     match g {
         G::Scatter { .. } | G::Bubble => {
@@ -1139,6 +1437,361 @@ fn trendline_xml(t: &Trendline, wb: &Workbook) -> String {
     x
 }
 
+/// `<c:spPr><a:ln>` with the given colour, width and dash; empty when all are automatic.
+fn ln_xml(color: Option<&Color>, width: Option<f32>, dash: Option<LineDash>, wb: &Workbook) -> String {
+    let color = color.and_then(|c| srgb(c, &wb.theme));
+    if color.is_none() && width.is_none() && dash.is_none() {
+        return String::new();
+    }
+    let mut x = String::from("<c:spPr><a:ln");
+    if let Some(w) = width.filter(|w| w.is_finite()) {
+        let _ = write!(x, " w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64);
+    }
+    x.push_str(" cap=\"rnd\">");
+    if let Some(c) = &color {
+        let _ = write!(x, "<a:solidFill>{c}</a:solidFill>");
+    }
+    if let Some(d) = dash.and_then(|d| DASHES.iter().find(|(k, _)| *k == d)) {
+        let _ = write!(x, "<a:prstDash val=\"{}\"/>", d.1);
+    }
+    x.push_str("</a:ln></c:spPr>");
+    x
+}
+
+/// The series' error bars as its chart group allows them: CT_BarSer and CT_LineSer (also
+/// stock) hold one set, in Y; CT_AreaSer, CT_ScatterSer and CT_BubbleSer one per direction.
+fn series_error_bars_xml(s: &Series, g: G, wb: &Workbook, si: usize) -> String {
+    let two = matches!(g, G::Area { .. } | G::Scatter { .. } | G::Bubble);
+    let mut x = String::new();
+    let mut seen: Vec<ErrorBarDirection> = Vec::new();
+    for e in &s.error_bars {
+        if seen.contains(&e.direction) || (!two && (e.direction == ErrorBarDirection::X || !seen.is_empty())) {
+            continue;
+        }
+        if let ErrorAmount::Custom { plus, minus } = &e.amount
+            && !plus.iter().chain(minus).any(|f| custom_amount_ok(f))
+        {
+            continue;
+        }
+        seen.push(e.direction);
+        x.push_str(&error_bars_xml(e, matches!(g, G::Bar { .. }), wb, si));
+    }
+    x
+}
+
+/// Whether a custom error amount can be written: a reference, a defined name or an array
+/// constant.
+fn custom_amount_ok(f: &str) -> bool {
+    let f = f.trim();
+    (f.starts_with('{') && f.ends_with('}')) || matches!(gridcraft_formula::parse(f), Ok(Expr::Ref(_) | Expr::Name(_)))
+}
+
+/// `<c:errBars>` with children in schema order: errDir, errBarType, errValType, noEndCap,
+/// plus, minus, val, spPr. Column and bar series leave errDir out, as Excel writes them.
+fn error_bars_xml(e: &ErrorBars, bar: bool, wb: &Workbook, si: usize) -> String {
+    let dir = if e.direction == ErrorBarDirection::X { "x" } else { "y" };
+    let dir = if bar { String::new() } else { format!("<c:errDir val=\"{dir}\"/>") };
+    let sides = match e.sides {
+        ErrorBarSides::Both => "both",
+        ErrorBarSides::Plus => "plus",
+        ErrorBarSides::Minus => "minus",
+    };
+    let (ty, val) = match &e.amount {
+        ErrorAmount::Fixed(v) => ("fixedVal", Some(*v)),
+        ErrorAmount::Percentage(v) => ("percentage", Some(*v)),
+        ErrorAmount::StdDev(v) => ("stdDev", Some(*v)),
+        ErrorAmount::StdErr => ("stdErr", None),
+        ErrorAmount::Custom { .. } => ("cust", None),
+    };
+    let mut x = format!("<c:errBars>{dir}<c:errBarType val=\"{sides}\"/><c:errValType val=\"{ty}\"/><c:noEndCap val=\"{}\"/>", e.no_end_cap as u8);
+    if let ErrorAmount::Custom { plus, minus } = &e.amount {
+        for (tag, f) in [("plus", plus), ("minus", minus)] {
+            if let Some(f) = f.as_deref().filter(|f| custom_amount_ok(f)) {
+                x.push_str(&num_data(tag, Some(f), None, wb, si));
+            }
+        }
+    }
+    if let Some(v) = val.filter(|v| v.is_finite()) {
+        let _ = write!(x, "<c:val val=\"{}\"/>", num(v));
+    }
+    x.push_str(&ln_xml(e.color.as_ref(), e.width, e.dash, wb));
+    x.push_str("</c:errBars>");
+    x
+}
+
+fn rgba_xml(c: [u8; 4]) -> String {
+    if c[3] == 255 {
+        format!("<a:srgbClr val=\"{:02X}{:02X}{:02X}\"/>", c[0], c[1], c[2])
+    } else {
+        let a = (f64::from(c[3]) / 255.0 * 100000.0).round() as i64;
+        format!("<a:srgbClr val=\"{:02X}{:02X}{:02X}\"><a:alpha val=\"{}\"/></a:srgbClr>", c[0], c[1], c[2], a)
+    }
+}
+
+fn gradient_xml(g: &ChartGradient) -> String {
+    let Some(g) = g.sanitized() else { return String::new() };
+    let mut s = String::from("<a:gradFill rotWithShape=\"1\"><a:gsLst>");
+    for stop in &g.stops {
+        let mut color = stop.color;
+        if let Some(alpha) = stop.alpha {
+            color[3] = ((f32::from(alpha.clamp(0, 100)) / 100.0) * 255.0).round() as u8;
+        }
+        let _ = write!(s, "<a:gs pos=\"{}\">{}</a:gs>", u32::from(stop.pos.min(1000)) * 100, rgba_xml(color));
+    }
+    s.push_str("</a:gsLst>");
+    match g.path {
+        Some(ChartGradientPath::Circle) => {
+            s.push_str("<a:path path=\"circle\"><a:fillToRect l=\"50000\" t=\"50000\" r=\"50000\" b=\"50000\"/></a:path>")
+        }
+        Some(ChartGradientPath::Rect) => s.push_str("<a:path path=\"rect\"><a:fillToRect l=\"50000\" t=\"50000\" r=\"50000\" b=\"50000\"/></a:path>"),
+        Some(ChartGradientPath::Shape) => {
+            s.push_str("<a:path path=\"shape\"><a:fillToRect l=\"50000\" t=\"50000\" r=\"50000\" b=\"50000\"/></a:path>")
+        }
+        _ => {
+            if let Some(a) = g.angle {
+                let _ = write!(s, "<a:lin ang=\"{}\" scaled=\"1\"/>", (a * 60000.0).round() as i64);
+            }
+        }
+    }
+    s.push_str("</a:gradFill>");
+    s
+}
+
+fn effects_xml(e: &ChartEffects) -> String {
+    if e.is_default() {
+        return String::new();
+    }
+    let mut s = String::from("<a:effectLst>");
+    if let Some(b) = &e.blur {
+        let _ = write!(s, "<a:blur rad=\"{}\"/>", (f64::from(b.radius) * EMU_PER_PT).round() as i64);
+    }
+    let shadow = |tag: &str, sh: &ChartShadow, out: &mut String| {
+        let mut color = sh.color.unwrap_or([0, 0, 0, 255]);
+        if let Some(a) = sh.alpha {
+            color[3] = ((f32::from(a.clamp(0, 100)) / 100.0) * 255.0).round() as u8;
+        }
+        let color_xml = if color[3] == 255 {
+            format!("<a:srgbClr val=\"{:02X}{:02X}{:02X}\"/>", color[0], color[1], color[2])
+        } else {
+            let a = (f64::from(color[3]) / 255.0 * 100000.0).round() as i64;
+            format!("<a:srgbClr val=\"{:02X}{:02X}{:02X}\"><a:alpha val=\"{a}\"/></a:srgbClr>", color[0], color[1], color[2])
+        };
+        let _ = write!(out, "<a:{tag}");
+        if let Some(v) = sh.blur {
+            let _ = write!(out, " blurRad=\"{}\"", (f64::from(v) * EMU_PER_PT).round() as i64);
+        }
+        if let Some(v) = sh.distance {
+            let _ = write!(out, " dist=\"{}\"", (f64::from(v) * EMU_PER_PT).round() as i64);
+        }
+        if let Some(v) = sh.direction {
+            let _ = write!(out, " dir=\"{}\"", (f64::from(v) * 60000.0).round() as i64);
+        }
+        if let Some(a) = &sh.align {
+            let _ = write!(out, " algn=\"{}\"", esc(a));
+        }
+        if let Some(v) = sh.rotate_with_shape {
+            let _ = write!(out, " rotWithShape=\"{}\"", u8::from(v));
+        }
+        let _ = write!(out, ">{color_xml}</a:{tag}>");
+    };
+    if let Some(g) = &e.glow {
+        let mut color = g.color.unwrap_or([0, 0, 0, 255]);
+        if let Some(a) = g.alpha {
+            color[3] = ((f32::from(a.clamp(0, 100)) / 100.0) * 255.0).round() as u8;
+        }
+        let _ = write!(s, "<a:glow rad=\"{}\">", (f64::from(g.radius.unwrap_or(0.0)) * EMU_PER_PT).round() as i64);
+        let _ = write!(s, "{}</a:glow>", rgba_xml(color));
+    }
+    if let Some(sh) = &e.outer_shadow {
+        shadow("outerShdw", sh, &mut s);
+    }
+    if let Some(sh) = &e.inner_shadow {
+        shadow("innerShdw", sh, &mut s);
+    }
+    if let Some(se) = &e.soft_edge {
+        let _ = write!(s, "<a:softEdge rad=\"{}\"/>", (f64::from(se.radius) * EMU_PER_PT).round() as i64);
+    }
+    if let Some(r) = &e.reflection {
+        let _ = write!(s, "<a:reflection");
+        if let Some(v) = r.blur {
+            let _ = write!(s, " blurRad=\"{}\"", (f64::from(v) * EMU_PER_PT).round() as i64);
+        }
+        if let Some(v) = r.distance {
+            let _ = write!(s, " dist=\"{}\"", (f64::from(v) * EMU_PER_PT).round() as i64);
+        }
+        if let Some(v) = r.direction {
+            let _ = write!(s, " dir=\"{}\"", (f64::from(v) * 60000.0).round() as i64);
+        }
+        if let Some(v) = r.start_alpha {
+            let _ = write!(s, " stA=\"{}\"", u32::from(v) * 1000);
+        }
+        if let Some(v) = r.end_alpha {
+            let _ = write!(s, " endA=\"{}\"", u32::from(v) * 1000);
+        }
+        if let Some(v) = r.start_pos {
+            let _ = write!(s, " stPos=\"{}\"", (f64::from(v) * 1000.0).round() as i64);
+        }
+        if let Some(v) = r.end_pos {
+            let _ = write!(s, " endPos=\"{}\"", (f64::from(v) * 1000.0).round() as i64);
+        }
+        if let Some(v) = r.size_x {
+            let _ = write!(s, " sx=\"{}\"", (f64::from(v) * 1000.0).round() as i64);
+        }
+        if let Some(v) = r.size_y {
+            let _ = write!(s, " sy=\"{}\"", (f64::from(v) * 1000.0).round() as i64);
+        }
+        if let Some(v) = r.rotate_with_shape {
+            let _ = write!(s, " rotWithShape=\"{}\"", u8::from(v));
+        }
+        s.push_str("/>");
+    }
+    s.push_str("</a:effectLst>");
+    s
+}
+
+fn surface_sp_xml(surface: &ChartSurface) -> String {
+    if surface.is_default() {
+        return String::new();
+    }
+    let mut s = String::from("<c:spPr>");
+    if let Some(g) = &surface.gradient {
+        let gx = gradient_xml(g);
+        if gx.is_empty() {
+            if let Some(f) = surface.fill {
+                let _ = write!(s, "<a:solidFill>{}</a:solidFill>", rgba_xml(f));
+            }
+        } else {
+            s.push_str(&gx);
+        }
+    } else if let Some(f) = surface.fill {
+        let _ = write!(s, "<a:solidFill>{}</a:solidFill>", rgba_xml(f));
+    }
+    if surface.border.is_some() || surface.border_width.is_some() {
+        s.push_str("<a:ln");
+        if let Some(w) = surface.border_width {
+            let _ = write!(s, " w=\"{}\"", (f64::from(w) * EMU_PER_PT).round() as i64);
+        }
+        s.push('>');
+        if let Some(c) = surface.border {
+            let _ = write!(s, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+        }
+        s.push_str("</a:ln>");
+    }
+    s.push_str(&effects_xml(&surface.effects));
+    s.push_str("</c:spPr>");
+    s
+}
+
+/// Series `<c:spPr>` from the series colour and model formatting overrides.
+fn series_sp_xml(s: &Series, fmt: Option<&ChartSeriesFormat>, line_like: bool, marker_only: bool, wb: &Workbook) -> String {
+    let base_color = s.color.as_ref().and_then(|c| srgb(c, &wb.theme));
+    let default_width = if line_like { 28575 } else { 19050 };
+    let mut inner = String::new();
+    if let Some(f) = fmt {
+        // Line attributes.
+        if line_like || marker_only || f.no_line || f.line_color.is_some() || f.line_width.is_some() || f.dashed {
+            let mut ln = String::from("<a:ln");
+            if let Some(w) = f.line_width.filter(|w| w.is_finite()) {
+                let _ = write!(ln, " w=\"{}\"", (f64::from(w) * EMU_PER_PT).round().clamp(0.0, 20_116_800.0) as i64);
+            } else if line_like {
+                let _ = write!(ln, " w=\"{default_width}\" cap=\"rnd\"");
+            }
+            ln.push('>');
+            if f.no_line || marker_only && !line_like && f.line_color.is_none() {
+                ln.push_str("<a:noFill/>");
+            } else if let Some(c) = f.line_color {
+                let _ = write!(ln, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+            } else if let Some(c) = &base_color {
+                let _ = write!(ln, "<a:solidFill>{c}</a:solidFill>");
+            }
+            if f.dashed {
+                ln.push_str("<a:prstDash val=\"dash\"/>");
+            }
+            if line_like {
+                ln.push_str("<a:round/>");
+            }
+            ln.push_str("</a:ln>");
+            inner.push_str(&ln);
+        }
+        if !line_like {
+            if let Some(g) = &f.gradient {
+                inner.push_str(&gradient_xml(g));
+            } else if let Some(c) = f.fill_color {
+                let _ = write!(inner, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+            } else if let Some(c) = &base_color {
+                let _ = write!(inner, "<a:solidFill>{c}</a:solidFill>");
+            }
+            if let Some(c) = f.line_color.or(f.fill_color) {
+                let mut ln = String::from("<a:ln");
+                if let Some(w) = f.border_width.filter(|w| w.is_finite()) {
+                    let _ = write!(ln, " w=\"{}\"", (f64::from(w) * EMU_PER_PT).round() as i64);
+                }
+                ln.push('>');
+                let _ = write!(ln, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+                ln.push_str("</a:ln>");
+                inner.push_str(&ln);
+            }
+        }
+        inner.push_str(&effects_xml(&f.effects));
+    } else if let Some(c) = &base_color {
+        if line_like {
+            let _ = write!(inner, "<a:ln w=\"{default_width}\" cap=\"rnd\"><a:solidFill>{c}</a:solidFill><a:round/></a:ln>");
+        } else if marker_only {
+            let _ = write!(inner, "<a:ln w=\"19050\"><a:noFill/></a:ln>");
+        } else {
+            let _ = write!(inner, "<a:solidFill>{c}</a:solidFill>");
+        }
+    } else if marker_only {
+        inner.push_str("<a:ln w=\"19050\"><a:noFill/></a:ln>");
+    }
+    if inner.is_empty() { String::new() } else { format!("<c:spPr>{inner}</c:spPr>") }
+}
+
+fn point_sp_xml(p: &ChartPointFormat) -> String {
+    let mut inner = String::new();
+    if let Some(g) = &p.gradient {
+        let gx = gradient_xml(g);
+        if !gx.is_empty() {
+            inner.push_str(&gx);
+        } else if let Some(c) = p.fill_color {
+            let _ = write!(inner, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+        }
+    } else if let Some(c) = p.fill_color {
+        let _ = write!(inner, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+    }
+    if p.line_color.is_some() || p.line_width.is_some() {
+        let mut ln = String::from("<a:ln");
+        if let Some(w) = p.line_width.filter(|w| w.is_finite()) {
+            let _ = write!(ln, " w=\"{}\"", (f64::from(w) * EMU_PER_PT).round() as i64);
+        }
+        ln.push('>');
+        if let Some(c) = p.line_color {
+            let _ = write!(ln, "<a:solidFill>{}</a:solidFill>", rgba_xml(c));
+        }
+        ln.push_str("</a:ln>");
+        inner.push_str(&ln);
+    }
+    if inner.is_empty() { String::new() } else { format!("<c:spPr>{inner}</c:spPr>") }
+}
+
+fn dpts_xml(fmt: Option<&ChartSeriesFormat>) -> String {
+    let Some(f) = fmt else { return String::new() };
+    let mut s = String::new();
+    for (idx, p) in &f.points {
+        let _ = write!(s, "<c:dPt><c:idx val=\"{idx}\"/>");
+        s.push_str(&point_sp_xml(p));
+        if let Some(m) = &p.marker {
+            let _ = write!(s, "<c:marker><c:symbol val=\"{}\"/>", esc(m));
+            if let Some(sz) = p.marker_size {
+                let _ = write!(s, "<c:size val=\"{}\"/>", sz.round().clamp(2.0, 72.0) as i32);
+            }
+            s.push_str("</c:marker>");
+        }
+        s.push_str("</c:dPt>");
+    }
+    s
+}
+
 fn dlbls(show: bool) -> String {
     format!(
         "<c:dLbls><c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>",
@@ -1148,8 +1801,10 @@ fn dlbls(show: bool) -> String {
 
 /// Group `g` of `series`, each drawn as its kind in `kinds` (by series index).
 fn group_xml(g: G, series: &[(usize, &Series)], kinds: &[ChartKind], ch: &Chart, axes: (u32, u32), wb: &Workbook, si: usize) -> String {
-    let sers: String =
-        series.iter().map(|(i, s)| series_xml(s, *i, g, kinds.get(*i).copied().unwrap_or(ChartKind::ColumnClustered), wb, si)).collect();
+    let sers: String = series
+        .iter()
+        .map(|(i, s)| series_xml(s, *i, g, kinds.get(*i).copied().unwrap_or(ChartKind::ColumnClustered), wb, si, ch.format.series.get(i)))
+        .collect();
     let dl = dlbls(ch.data_labels);
     let ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", axes.0, axes.1);
     match g {
@@ -1203,16 +1858,20 @@ struct Ax<'a> {
     grid: bool,
     title: Option<&'a str>,
     crosses_max: bool,
+    /// Fixed bounds and major unit (value axes).
+    scale: AxisScale,
 }
 
 fn axis_xml(a: &Ax<'_>) -> String {
-    let mut s = format!(
-        "<c:{0}><c:axId val=\"{1}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"{2}\"/><c:axPos val=\"{3}\"/>",
-        if a.cat { "catAx" } else { "valAx" },
-        a.id,
-        a.delete as u8,
-        a.pos
-    );
+    // CT_Scaling: orientation, then max before min.
+    let mut s = format!("<c:{0}><c:axId val=\"{1}\"/><c:scaling><c:orientation val=\"minMax\"/>", if a.cat { "catAx" } else { "valAx" }, a.id);
+    if let Some(v) = a.scale.max {
+        let _ = write!(s, "<c:max val=\"{}\"/>", num(v));
+    }
+    if let Some(v) = a.scale.min {
+        let _ = write!(s, "<c:min val=\"{}\"/>", num(v));
+    }
+    let _ = write!(s, "</c:scaling><c:delete val=\"{}\"/><c:axPos val=\"{}\"/>", a.delete as u8, a.pos);
     if a.grid {
         s.push_str("<c:majorGridlines/>");
     }
@@ -1228,7 +1887,11 @@ fn axis_xml(a: &Ax<'_>) -> String {
     if a.cat {
         s.push_str("<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>");
     } else {
-        s.push_str("<c:crossBetween val=\"between\"/></c:valAx>");
+        s.push_str("<c:crossBetween val=\"between\"/>");
+        if let Some(u) = a.scale.major_unit.filter(|u| *u > 0.0) {
+            let _ = write!(s, "<c:majorUnit val=\"{}\"/>", num(u));
+        }
+        s.push_str("</c:valAx>");
     }
     s
 }
@@ -1355,6 +2018,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             grid: false,
             title: ch.x_title.as_deref(),
             crosses_max: false,
+            scale: AxisScale::default(),
         }));
         s.push_str(&axis_xml(&Ax {
             cat: false,
@@ -1365,6 +2029,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             grid: ch.gridlines,
             title: ch.y_title.as_deref(),
             crosses_max: false,
+            scale: ch.y_axis,
         }));
     }
     // The secondary axes: their categories (or x values) hidden, their values on the far side.
@@ -1375,8 +2040,28 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
         Axes::Category => (true, "b", "r"),
     };
     if !cat_pos.is_empty() {
-        s.push_str(&axis_xml(&Ax { cat, id: 3, cross: 4, pos: cat_pos, delete: true, grid: false, title: None, crosses_max: false }));
-        s.push_str(&axis_xml(&Ax { cat: false, id: 4, cross: 3, pos: val_pos, delete: false, grid: false, title: None, crosses_max: true }));
+        s.push_str(&axis_xml(&Ax {
+            cat,
+            id: 3,
+            cross: 4,
+            pos: cat_pos,
+            delete: true,
+            grid: false,
+            title: None,
+            crosses_max: false,
+            scale: AxisScale::default(),
+        }));
+        s.push_str(&axis_xml(&Ax {
+            cat: false,
+            id: 4,
+            cross: 3,
+            pos: val_pos,
+            delete: false,
+            grid: false,
+            title: ch.y2_title.as_deref(),
+            crosses_max: true,
+            scale: ch.y2_axis,
+        }));
     }
     if let Some(t) = &ch.data_table {
         let _ = write!(
@@ -1388,6 +2073,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             u8::from(t.show_keys)
         );
     }
+    s.push_str(&surface_sp_xml(&ch.format.plot_area));
     s.push_str("</c:plotArea>");
     let pos = match ch.legend {
         LegendPos::None => None,
@@ -1397,8 +2083,12 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
         LegendPos::Right => Some("r"),
     };
     if let Some(p) = pos {
-        let _ = write!(s, "<c:legend><c:legendPos val=\"{p}\"/><c:overlay val=\"0\"/></c:legend>");
+        let _ = write!(s, "<c:legend><c:legendPos val=\"{p}\"/><c:overlay val=\"0\"/>");
+        s.push_str(&surface_sp_xml(&ch.format.legend));
+        s.push_str("</c:legend>");
     }
-    s.push_str("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>");
+    s.push_str("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>");
+    s.push_str(&surface_sp_xml(&ch.format.chart_area));
+    s.push_str("</c:chartSpace>");
     s
 }

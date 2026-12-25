@@ -47,7 +47,7 @@ pub(super) fn filter(s: &mut Session, p: &Json) -> Result<Json> {
                     f.selected = Some(sel);
                 }
             }
-            (None, Some(sel)) => pt.filters.push(PivotFilter { source_col: field.clone(), selected: Some(sel) }),
+            (None, Some(sel)) => pt.filters.push(PivotFilter { source_col: field.clone(), selected: Some(sel), value: None }),
             (None, None) => {}
         }
         Ok(json!({"field": field}))
@@ -98,19 +98,125 @@ pub(super) fn group(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.group";
     let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
     let raw = str_param(p, "by").unwrap_or("months");
-    let by = group_param(Some(raw)).ok_or_else(|| bad(C, format!("unknown grouping `{raw}` (years|quarters|months|days|none)")))?;
+    let number = matches!(raw.to_ascii_lowercase().as_str(), "numbers" | "numeric" | "range") || (p.get("start").is_some() && p.get("end").is_some());
+    let number_group = if number {
+        use gridcraft_model::PivotNumberGroup;
+        let start = p.get("start").and_then(Json::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(C, "numeric grouping needs `start`"))?;
+        let end = p.get("end").and_then(Json::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(C, "numeric grouping needs `end`"))?;
+        let step = p
+            .get("interval")
+            .or_else(|| p.get("step"))
+            .or_else(|| p.get("by"))
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| bad(C, "numeric grouping needs a positive `interval`"))?;
+        Some(PivotNumberGroup::new(start, end, step).ok_or_else(|| bad(C, "invalid numeric grouping bounds or interval"))?)
+    } else {
+        None
+    };
+    let by = if number {
+        PivotDateGroup::None
+    } else {
+        group_param(Some(raw))
+            .ok_or_else(|| bad(C, format!("unknown grouping `{raw}` (years|quarters|months|days|hours|minutes|seconds|numbers|none)")))?
+    };
     update(s, p, |pt, src, _| {
         let field = stored_name(pt, &field, "axes");
-        if by != PivotDateGroup::None {
+        if number_group.is_none() && by != PivotDateGroup::None {
             let c = src.col(&field).ok_or_else(|| bad(C, format!("no field `{field}` in the source data")))?;
             if !src.numeric.get(c).copied().unwrap_or(false) {
                 return Err(other("Cannot group that selection."));
             }
         }
         let f = axis_field(C, pt, &field)?;
-        f.date_group = by;
+        if let Some(ng) = number_group {
+            f.number_group = Some(ng);
+            f.date_group = PivotDateGroup::None;
+        } else {
+            f.date_group = by;
+            f.number_group = None;
+        }
         f.collapsed_items.clear();
         Ok(json!({}))
+    })
+}
+
+pub(super) fn value_filter(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.valueFilter";
+    let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
+    let by = str_param(p, "by").map(str::to_string);
+    let kind = str_param(p, "rule").or_else(|| str_param(p, "type")).unwrap_or("").to_ascii_lowercase();
+    let clear = bool_param(p, "clear").unwrap_or(false) || matches!(kind.as_str(), "none" | "clear" | "all");
+    let num = |k: &str| p.get(k).and_then(Json::as_f64).filter(|v| v.is_finite());
+    let rule = if clear {
+        None
+    } else {
+        use gridcraft_model::{PivotTopOf, PivotValueRule};
+        let v = num("value").or_else(|| num("count")).ok_or_else(|| bad(C, "missing `value` or `count`"))?;
+        let v2 = num("value2");
+        let of = match str_param(p, "of")
+            .unwrap_or(if bool_param(p, "percent").unwrap_or(false) { "percent" } else { "items" })
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "percent" | "percentof" => PivotTopOf::Percent,
+            "sum" => PivotTopOf::Sum,
+            _ => PivotTopOf::Items,
+        };
+        let top = |count: f64, of| PivotValueRule::Top { count, of };
+        let bottom = |count: f64, of| PivotValueRule::Bottom { count, of };
+        Some(match kind.as_str() {
+            "top" | "topitems" => top(v, of),
+            "bottom" | "bottomitems" => bottom(v, of),
+            "equal" | "valueequal" => PivotValueRule::Equal(v),
+            "notequal" | "valuenotequal" => PivotValueRule::NotEqual(v),
+            "greater" | "greaterthan" | "valuegreaterthan" => PivotValueRule::Greater(v),
+            "greaterorequal" | "greaterthanorequal" | "valuegreaterthanorequal" => PivotValueRule::GreaterOrEqual(v),
+            "less" | "lessthan" | "valuelessthan" => PivotValueRule::Less(v),
+            "lessorequal" | "lessthanorequal" | "valuelessthanorequal" => PivotValueRule::LessOrEqual(v),
+            "between" | "valuebetween" => PivotValueRule::Between(v, v2.ok_or_else(|| bad(C, "`between` needs `value` and `value2`"))?),
+            "notbetween" | "valuenotbetween" => PivotValueRule::NotBetween(v, v2.ok_or_else(|| bad(C, "`notBetween` needs `value` and `value2`"))?),
+            other => return Err(bad(C, format!("unknown value filter rule `{other}`"))),
+        })
+    };
+    update(s, p, |pt, _, _| {
+        let field = stored_name(pt, &field, "axes");
+        if !in_axes(pt, &field) {
+            return Err(bad(C, format!("`{field}` isn't in the rows or columns area")));
+        }
+        let by = match &by {
+            Some(b) => pt
+                .values
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(b))
+                .or_else(|| pt.values.iter().find(|v| v.source_col.eq_ignore_ascii_case(b)))
+                .map(|v| v.name.clone())
+                .ok_or_else(|| bad(C, format!("`{b}` isn't in the values area")))?,
+            None => pt.values.first().map(|v| v.name.clone()).ok_or_else(|| bad(C, "the PivotTable has no value fields"))?,
+        };
+        let existing = pt.filters.iter().position(|f| f.source_col.eq_ignore_ascii_case(&field));
+        if let Some(rule) = rule {
+            let value = Some(gridcraft_model::PivotValueFilter { by, rule });
+            match existing {
+                Some(i) => {
+                    if let Some(f) = pt.filters.get_mut(i) {
+                        f.value = value;
+                    }
+                }
+                None => pt.filters.push(PivotFilter { source_col: field.clone(), selected: None, value }),
+            }
+        } else if let Some(i) = existing {
+            let remove = if let Some(f) = pt.filters.get_mut(i) {
+                f.value = None;
+                f.is_inactive()
+            } else {
+                false
+            };
+            if remove {
+                pt.filters.remove(i);
+            }
+        }
+        Ok(json!({"field": field}))
     })
 }
 

@@ -78,6 +78,10 @@ pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
         y_title: None,
         source: None,
         by_rows: false,
+        y2_title: None,
+        y_axis: gridcraft_model::AxisScale::default(),
+        y2_axis: gridcraft_model::AxisScale::default(),
+        format: Default::default(),
         pivot: Some(link),
     };
     edit(s, |cx| {

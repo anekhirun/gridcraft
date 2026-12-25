@@ -22,7 +22,8 @@ mod window;
 
 pub(crate) use cells::is_checkbox_cell;
 use cells::{background, checkbox, draw_border, new_cell_style, recently_used, theme_colors, theme_fonts, toggle_checkbox, use_in_formula};
-use chart::{add_element, change_colors, format_series, move_chart, quick_layout, select_data, set_scatter_series_x, set_values_range};
+pub(crate) use chart::apply_chart_preset_to;
+use chart::{add_element, apply_preset, change_colors, format_series, move_chart, quick_layout, select_data, set_scatter_series_x, set_values_range};
 use data::{from_csv, from_table_range, queries, table_resize};
 use objects::{align, arrange, rotate, selection_pane, shape_fill, shape_outline};
 pub(crate) use scripts::has_scripts;
@@ -38,11 +39,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Chart Element",
             ["Chart Design", "Chart Layouts"],
             None,
-            "{chart?, element: title|legend|dataLabels|dataTable|gridlines|axisTitles|smooth|trendline, on?: bool, position?: bottom|top|left|right; dataTable: dataTableKeys?: bool, dataTableHorizontalBorder?: bool, dataTableVerticalBorder?: bool, dataTableOutline?: bool; trendline: series?: index (default all), type?: linear|exponential|linearForecast|movingAverage|logarithmic|power|polynomial, order?: 2..6, period?: 2..255, forward?, backward?, displayEquation?, displayRSquared?}",
+            "{chart?, element: title|legend|dataLabels|dataTable|gridlines|axisTitles|smooth|trendline|errorBars, on?: bool, position?: bottom|top|left|right; dataTable: dataTableKeys?: bool, dataTableHorizontalBorder?: bool, dataTableVerticalBorder?: bool, dataTableOutline?: bool; trendline: series?: index (default all), type?: linear|exponential|linearForecast|movingAverage|logarithmic|power|polynomial, order?: 2..6, period?: 2..255, forward?, backward?, displayEquation?, displayRSquared?; errorBars: series?: index (default all), type?: standardError|percentage|standardDeviation|fixed|custom, value?: number, plus?/minus?: reference or one-row array constant (custom), direction?: y|x, display?: both|plus|minus, endStyle?: cap|noCap, color?, width?: points}",
             has_doc,
             add_element
         ),
         cmd!("chart.quickLayout", "Quick Layout", ["Chart Design", "Chart Layouts"], None, "{chart?, layout: 1..6}", has_doc, quick_layout),
+        cmd!(
+            "chart.applyPreset",
+            "Apply Chart Preset",
+            ["Chart Design", "Chart Styles"],
+            None,
+            "{chart?, preset: gradientBlue|sunset|monochrome|outline|shadow|clear}",
+            has_doc,
+            apply_preset
+        ),
         cmd!(
             "chart.changeColors",
             "Change Colors",
@@ -96,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Format Selection",
             ["Format", "Current Selection"],
             None,
-            "{chart?, series?: index, color?: hex}",
+            "{chart?, series?: index, color?: hex, secondary?: bool (plot the series on the secondary axis), type?: column|line|area|scatter (its own chart type, making a combo chart)}",
             has_doc,
             format_series
         ),

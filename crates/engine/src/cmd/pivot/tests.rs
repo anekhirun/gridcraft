@@ -309,6 +309,108 @@ fn show_values_as() {
     assert_eq!(text(&s, "B3"), "Biggest sale");
 }
 
+#[test]
+fn show_values_as_all_modes_with_base_field_and_item() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    // East 415, North 135, West 285, Grand Total 835.
+    let close = |s: &Session, a: &str, want: f64| {
+        let got = val(s, a).as_f64().unwrap_or_else(|| panic!("{a} = {:?}", val(s, a)));
+        assert!((got - want).abs() < 1e-12, "{a}: {got} vs {want}");
+    };
+    let set = |s: &mut Session, p: Json| {
+        let mut p = p;
+        p["field"] = json!("Sum of Sales");
+        s.execute("pivot.valueSettings", p).unwrap();
+    };
+    set(&mut s, json!({"showAs": "percentOf", "baseField": "Region", "baseItem": "East"}));
+    close(&s, "B4", 1.0);
+    close(&s, "B5", 135.0 / 415.0);
+    set(&mut s, json!({"showAs": "differenceFrom", "baseItem": "(previous)"}));
+    assert_eq!(val(&s, "B4"), Value::Empty, "East has no previous item");
+    close(&s, "B5", 135.0 - 415.0);
+    close(&s, "B6", 285.0 - 135.0);
+    set(&mut s, json!({"showAs": "percentDifferenceFrom", "baseItem": "East"}));
+    close(&s, "B6", (285.0 - 415.0) / 415.0);
+    set(&mut s, json!({"showAs": "runningTotal", "baseField": "Region"}));
+    close(&s, "B4", 415.0);
+    close(&s, "B5", 550.0);
+    close(&s, "B6", 835.0);
+    set(&mut s, json!({"showAs": "percentRunningTotal"}));
+    close(&s, "B5", 550.0 / 835.0);
+    set(&mut s, json!({"showAs": "rankAscending"}));
+    close(&s, "B4", 3.0);
+    close(&s, "B5", 1.0);
+    close(&s, "B6", 2.0);
+    set(&mut s, json!({"showAs": "rankDescending"}));
+    close(&s, "B4", 1.0);
+    close(&s, "B5", 3.0);
+    set(&mut s, json!({"showAs": "percentOfParentRowTotal"}));
+    close(&s, "B4", 415.0 / TOTAL);
+    // Index and parent column total need a cross-tab: Region rows, Product columns.
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    let set = |s: &mut Session, p: Json| {
+        let mut p = p;
+        p["field"] = json!("Sum of Sales");
+        s.execute("pivot.valueSettings", p).unwrap();
+    };
+    // B5 = East/Apples = 160; total 835; row total 415; column total 420.
+    set(&mut s, json!({"showAs": "index"}));
+    close(&s, "B5", 160.0 * 835.0 / (415.0 * 420.0));
+    set(&mut s, json!({"showAs": "percentOfParentColumnTotal"}));
+    close(&s, "B5", 160.0 / 415.0);
+    // Round trip through xlsx keeps the mode, base field and base item.
+    set(&mut s, json!({"showAs": "percentOf", "baseField": "Product", "baseItem": "Apples"}));
+    let want = pt(&s).values;
+    assert_eq!(want[0].base_field.as_deref(), Some("Product"));
+    let b64 = s.execute("file.saveBytes", json!({"format": "xlsx"})).unwrap()["base64"].as_str().unwrap().to_string();
+    s.execute("file.open", json!({"name": "p.xlsx", "base64": b64})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+    assert_eq!(pt(&s).values, want);
+}
+
+#[test]
+fn numeric_grouping_makes_ranges_and_round_trips() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Units"], "values": ["Sales"]})).unwrap();
+    s.execute("pivot.group", json!({"field": "Units", "by": "numbers", "start": 0, "end": 12, "interval": 5})).unwrap();
+    let p = pt(&s);
+    assert_eq!(p.rows[0].number_group.and_then(|g| gridcraft_model::PivotNumberGroup::new(g.start, g.end, g.by)), p.rows[0].number_group);
+    assert_eq!(p.rows[0].number_group.map(|g| (g.start, g.end, g.by)), Some((0.0, 12.0, 5.0)));
+    assert!(find_row(&s, "0-4").is_some(), "numeric range caption: {}", text(&s, "A4"));
+    assert!(find_row(&s, "10-14").is_some(), "ranges include the bucket holding 12");
+    let want = p.rows;
+    let b64 = s.execute("file.saveBytes", json!({"format": "xlsx"})).unwrap()["base64"].as_str().unwrap().to_string();
+    s.execute("file.open", json!({"name": "g.xlsx", "base64": b64})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+    assert_eq!(pt(&s).rows, want);
+}
+
+#[test]
+fn value_filters_keep_items_by_total_and_round_trip() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    // East 415, North 135, West 285.
+    s.execute("pivot.valueFilter", json!({"field": "Region", "by": "Sum of Sales", "rule": "top", "value": 1})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Number(415.0));
+    assert!(find_row(&s, "North").is_none(), "North was filtered out");
+    assert_eq!(val(&s, "B5"), Value::Number(415.0), "grand total counts only kept items");
+    s.execute("pivot.valueFilter", json!({"field": "Region", "rule": "greater", "value": 200})).unwrap();
+    assert_eq!(val(&s, "B4"), Value::Number(415.0));
+    assert_eq!(val(&s, "B5"), Value::Number(285.0));
+    assert!(find_row(&s, "North").is_none());
+    // Filter survives a save/open round trip.
+    let f = pt(&s).filters;
+    let b64 = s.execute("file.saveBytes", json!({"format": "xlsx"})).unwrap()["base64"].as_str().unwrap().to_string();
+    s.execute("file.open", json!({"name": "f.xlsx", "base64": b64})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+    assert_eq!(pt(&s).filters, f);
+    // Clearing restores every item.
+    s.execute("pivot.valueFilter", json!({"field": "Region", "rule": "none"})).unwrap();
+    assert!(pt(&s).filters.is_empty());
+}
+
 /// Running Total over nested rows adds up each child's value across the top-level items, in the
 /// order they appear: the same value as summing the plain values of the earlier items' rows.
 #[test]

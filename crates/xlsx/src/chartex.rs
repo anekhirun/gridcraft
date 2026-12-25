@@ -6,7 +6,7 @@ use std::{collections::HashMap, fmt::Write as _};
 
 use gridcraft_core::RangeRef;
 use gridcraft_formula::{Expr, SheetSel};
-use gridcraft_model::{Chart, ChartKind, LegendPos, QuartileMethod, Series, Workbook};
+use gridcraft_model::{AxisScale, Chart, ChartFormat, ChartKind, LegendPos, QuartileMethod, Series, Workbook};
 
 use crate::drawing::srgb;
 use crate::xml::{El, esc, esc_attr};
@@ -192,6 +192,10 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: AxisScale::default(),
+        y2_axis: AxisScale::default(),
+        format: ChartFormat::default(),
     })
 }
 

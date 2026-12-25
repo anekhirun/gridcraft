@@ -484,6 +484,7 @@ fn sample() -> Workbook {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             number_format: None,
             innermost_categories: false,
         }],
@@ -499,6 +500,10 @@ fn sample() -> Workbook {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     };
     for kind in [
         ChartKind::ColumnClustered,
@@ -2898,6 +2903,10 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     wb.sheets[0] = Arc::new(s);
 

@@ -20,6 +20,7 @@ fn smooth_line_setting_round_trips() {
         quartiles: Default::default(),
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         number_format: None,
         innermost_categories: false,
     };
@@ -41,6 +42,10 @@ fn smooth_line_setting_round_trips() {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     let mut smooth_series = base_series.clone();
     smooth_series.smooth = true;
@@ -62,6 +67,10 @@ fn smooth_line_setting_round_trips() {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     wb.sheets = vec![Arc::new(s)];
     let bytes = write_xlsx(&wb).unwrap();

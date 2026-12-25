@@ -312,7 +312,45 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             }
         }
     });
-    ui.collapsing("Series", |ui| {
+    ui.collapsing(lang.tr("Axes"), |ui| {
+        let has_secondary = chart.series.iter().any(|s| s.secondary);
+        for (secondary, label) in [(false, "Vertical axis"), (true, "Secondary vertical axis")] {
+            if secondary && !has_secondary {
+                continue;
+            }
+            let ax = if secondary { chart.y2_axis } else { chart.y_axis };
+            let prefix = if secondary { "y2" } else { "y" };
+            ui.label(egui::RichText::new(lang.tr(label)).strong());
+            for (key, text, cur) in [("Min", "Minimum:", ax.min), ("Max", "Maximum:", ax.max), ("Unit", "Major unit:", ax.major_unit)] {
+                let key = format!("{prefix}{key}");
+                ui.horizontal(|ui| {
+                    ui.label(lang.tr(text));
+                    let field = egui::Id::unique(("gridcraft.chart_axis", id, key.clone()));
+                    let shown = cur.map(|v| gridcraft_chart::format_number(v, "General", None)).unwrap_or_default();
+                    if let Some(typed) = crate::widgets::committed_text(ui, field, &shown, Some(80.0)) {
+                        let t = typed.trim().replace(',', "");
+                        if t.is_empty() {
+                            app.run_or_alert("chart.set", json!({"chart": id, key.as_str(): Json::Null}));
+                        } else if let Ok(v) = t.parse::<f64>() {
+                            app.run_or_alert("chart.set", json!({"chart": id, key.as_str(): v}));
+                        } else {
+                            app.message = Some(("Format Axis".into(), format!("'{typed}' is not a number. Leave the box empty for Auto.")));
+                        }
+                    }
+                });
+            }
+            if secondary {
+                ui.horizontal(|ui| {
+                    ui.label(lang.tr("Axis title:"));
+                    let field = egui::Id::unique(("gridcraft.chart_y2_title", id));
+                    if let Some(t) = crate::widgets::committed_text(ui, field, chart.y2_title.as_deref().unwrap_or(""), None) {
+                        app.run_or_alert("chart.set", json!({"chart": id, "y2Title": if t.is_empty() { Json::Null } else { json!(t) }}));
+                    }
+                });
+            }
+        }
+    });
+    ui.collapsing(lang.tr("Series"), |ui| {
         let data = app.session.active().map(|d| gridcraft_chart::resolve(&d.wb, d.wb.active_sheet(), &chart));
         for (i, s) in chart.series.iter().enumerate() {
             let name = data.as_ref().and_then(|d| d.series.get(i)).map(|x| x.name.clone()).unwrap_or_else(|| format!("Series {}", i + 1));
@@ -323,8 +361,8 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
                 ui.painter().rect_filled(r, 2.0, col);
                 ui.label(&name);
                 ui.label(egui::RichText::new(&s.values).small().color(crate::theme::Tokens::get(ui.ctx()).text_dim));
-                ui.menu_button("Fill…", |ui| {
-                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, "Automatic") {
+                ui.menu_button(lang.tr("Fill…"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
                         app.run_or_alert(
                             "chart.formatSelection",
                             json!({"chart": id, "series": i, "color": if c == "none" { Json::Null } else { json!(c) }}),
@@ -332,7 +370,180 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
                         ui.close();
                     }
                 });
+                if combo_capable(chart.kind) {
+                    let kind = chart.series_kind(i);
+                    let kinds = [
+                        ("Column", "column", gridcraft_chart::ChartKind::ColumnClustered),
+                        ("Line", "line", gridcraft_chart::ChartKind::Line),
+                        ("Area", "area", gridcraft_chart::ChartKind::Area),
+                    ];
+                    let shown = kinds.iter().find(|(_, _, k)| *k == kind).map(|(l, _, _)| lang.tr(l)).unwrap_or(lang.tr("Column"));
+                    egui::ComboBox::from_id_salt(("gridcraft.chart_series_kind", id, i)).selected_text(shown).width(80.0).show_ui(ui, |ui| {
+                        for (l, v, k) in kinds {
+                            if ui.selectable_label(k == kind, lang.tr(l)).clicked() && k != kind {
+                                app.run_or_alert("chart.formatSelection", json!({"chart": id, "series": i, "type": v}));
+                            }
+                        }
+                    });
+                    let mut sec = s.secondary;
+                    if ui.checkbox(&mut sec, lang.tr("Secondary axis")).changed() {
+                        app.run_or_alert("chart.formatSelection", json!({"chart": id, "series": i, "secondary": sec}));
+                    }
+                }
             });
+        }
+    });
+    ui.collapsing(lang.tr("Formatting"), |ui| {
+        ui.label(egui::RichText::new(lang.tr("Chart presets")).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (label, preset) in [
+                ("Blue gradient", "gradientBlue"),
+                ("Sunset gradient", "sunset"),
+                ("Monochrome", "monochrome"),
+                ("Outline", "outline"),
+                ("Shadow glow", "shadow"),
+                ("Clear", "clear"),
+            ] {
+                if ui.button(lang.tr(label)).clicked() {
+                    app.run_or_alert("chart.applyPreset", json!({"chart": id, "preset": preset}));
+                }
+            }
+        });
+        ui.separator();
+        let mut format = chart.format.clone();
+        let series_count = chart.series.len().max(1);
+        let key = egui::Id::unique(("gridcraft.chart_format_series", id));
+        let mut si = ui.ctx().data(|d| d.get_temp::<usize>(key).unwrap_or(0)).min(series_count.saturating_sub(1));
+        ui.horizontal(|ui| {
+            ui.label(lang.tr("Series:"));
+            egui::ComboBox::from_id_salt(("gridcraft.chart_format_series_pick", id)).selected_text(format!("Series {}", si + 1)).show_ui(ui, |ui| {
+                for i in 0..series_count {
+                    ui.selectable_value(&mut si, i, format!("Series {}", i + 1));
+                }
+            });
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(key, si));
+        let point_count = app
+            .session
+            .active()
+            .map(|d| gridcraft_chart::resolve(&d.wb, d.wb.active_sheet(), &chart).series.get(si).map(|s| s.values.len()).unwrap_or(0))
+            .unwrap_or(0)
+            .min(u16::MAX as usize);
+        let pkey = egui::Id::unique(("gridcraft.chart_format_point", id, si));
+        let mut point = ui.ctx().data(|d| d.get_temp::<usize>(pkey).unwrap_or(0)).min(point_count);
+        ui.horizontal(|ui| {
+            ui.label(lang.tr("Point:"));
+            egui::ComboBox::from_id_salt(("gridcraft.chart_format_point_pick", id, si))
+                .selected_text(if point == 0 { lang.tr("All").to_string() } else { format!("Point {point}") })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut point, 0, lang.tr("All"));
+                    for p in 1..=point_count.min(64) {
+                        ui.selectable_value(&mut point, p, format!("Point {p}"));
+                    }
+                });
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(pkey, point));
+        let mut changed = false;
+        if point == 0 {
+            let f = format.series.entry(si).or_default();
+            ui.horizontal(|ui| {
+                ui.menu_button(lang.tr("Fill color"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        if c == "none" {
+                            f.fill_color = None;
+                        } else if let Some(col) = parse_hex_rgba(&c) {
+                            f.fill_color = Some(col);
+                            f.gradient = None;
+                        }
+                        changed = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button(lang.tr("Line color"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        if c == "none" {
+                            f.line_color = None;
+                        } else if let Some(col) = parse_hex_rgba(&c) {
+                            f.line_color = Some(col);
+                        }
+                        changed = true;
+                        ui.close();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(lang.tr("Line width:"));
+                let mut w = f.line_width.unwrap_or(0.0);
+                if ui.add(egui::DragValue::new(&mut w).range(0.0..=12.0).speed(0.25)).changed() {
+                    f.line_width = (w > 0.0).then_some(w);
+                    changed = true;
+                }
+                if ui.checkbox(&mut f.dashed, lang.tr("Dashed")).changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut f.no_line, lang.tr("No line")).changed() {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(lang.tr("Blue gradient")).clicked() {
+                    f.gradient = Some(gridcraft_engine::model::ChartGradient::two_stop([0x44, 0x72, 0xC4, 255], [0x1F, 0x3B, 0x73, 255]));
+                    changed = true;
+                }
+                if ui.button(lang.tr("Sunset gradient")).clicked() {
+                    f.gradient = Some(gridcraft_engine::model::ChartGradient::two_stop([0xED, 0x7D, 0x31, 255], [0x9C, 0x45, 0x0F, 255]));
+                    changed = true;
+                }
+                if ui.button(lang.tr("Clear fill")).clicked() {
+                    f.gradient = None;
+                    f.fill_color = None;
+                    changed = true;
+                }
+            });
+            let mut shadow = f.effects.outer_shadow.is_some();
+            if ui.checkbox(&mut shadow, lang.tr("Outer shadow")).changed() {
+                f.effects.outer_shadow = shadow.then_some(gridcraft_engine::model::ChartShadow {
+                    color: Some([0, 0, 0, 255]),
+                    alpha: Some(35),
+                    blur: Some(6.0),
+                    distance: Some(3.0),
+                    direction: Some(45.0),
+                    align: None,
+                    rotate_with_shape: None,
+                });
+                changed = true;
+            }
+        } else {
+            let p = format.point_mut(si, (point - 1) as u16);
+            let mut clear = false;
+            ui.horizontal(|ui| {
+                ui.menu_button(lang.tr("Fill color"), |ui| {
+                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, lang.tr("Automatic")) {
+                        if c == "none" {
+                            p.fill_color = None;
+                        } else if let Some(col) = parse_hex_rgba(&c) {
+                            p.fill_color = Some(col);
+                            p.gradient = None;
+                        }
+                        changed = true;
+                        ui.close();
+                    }
+                });
+                if ui.button(lang.tr("Blue gradient")).clicked() {
+                    p.gradient = Some(gridcraft_engine::model::ChartGradient::two_stop([0x44, 0x72, 0xC4, 255], [0x1F, 0x3B, 0x73, 255]));
+                    changed = true;
+                }
+                if ui.button(lang.tr("Clear point")).clicked() {
+                    clear = true;
+                }
+            });
+            if clear {
+                format.clear_point(si, (point - 1) as u16);
+                changed = true;
+            }
+        }
+        if changed {
+            app.run_or_alert("chart.set", json!({"chart": id, "format": format}));
         }
     });
     ui.collapsing("Colors & Layout", |ui| {
@@ -384,6 +595,26 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             ui.data_mut(|d| d.remove::<(f32, f32)>(draft));
         }
     });
+}
+
+/// Parses `#RRGGBB` (or `#RRGGBBAA`) into opaque RGBA bytes.
+fn parse_hex_rgba(c: &str) -> Option<[u8; 4]> {
+    let t = c.trim().trim_start_matches('#');
+    if t.len() == 8 {
+        let n = u32::from_str_radix(t, 16).ok()?;
+        return Some([((n >> 24) & 0xFF) as u8, ((n >> 16) & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, (n & 0xFF) as u8]);
+    }
+    if t.len() != 6 {
+        return None;
+    }
+    let n = u32::from_str_radix(t, 16).ok()?;
+    Some([((n >> 16) & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, (n & 0xFF) as u8, 255])
+}
+
+/// Chart kinds whose series can mix types and the secondary axis.
+fn combo_capable(k: gridcraft_chart::ChartKind) -> bool {
+    use gridcraft_chart::ChartKind::*;
+    matches!(k, ColumnClustered | ColumnStacked | ColumnStacked100 | Line | LineMarkers | LineStacked | Area | AreaStacked | Combo)
 }
 
 /// A chart slider that keeps the value being dragged in a per-chart draft and submits it once

@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(s.col_left(2), 128.0);
     }
 
-    use crate::features::{ChartKind, EquationCache, LegendPos, ShapeFormat, ShapeKind};
+    use crate::features::{AxisScale, ChartKind, EquationCache, LegendPos, ShapeFormat, ShapeKind};
 
     /// Adds a floating object of `kind` with id `id` at `anchor`. The match is exhaustive on
     /// purpose: a new kind of floating object does not compile here until this test covers it,
@@ -1123,6 +1123,10 @@ mod tests {
                 source: None,
                 by_rows: false,
                 pivot: None,
+                y2_title: None,
+                y_axis: AxisScale::default(),
+                y2_axis: AxisScale::default(),
+                format: Default::default(),
             }),
             ObjKind::Image => s.images.push(Image { id, anchor, data: Arc::new(vec![]), mime: String::new(), alt: String::new() }),
             ObjKind::Shape | ObjKind::Equation => s.shapes.push(Shape {

@@ -47,25 +47,45 @@ pub(super) fn func_name(f: PivotFunc) -> &'static str {
 }
 
 pub(super) fn show_as_param(v: &str) -> Option<PivotShowAs> {
+    use PivotShowAs::*;
     Some(match v.to_ascii_lowercase().as_str() {
-        "normal" | "none" => PivotShowAs::Normal,
-        "percentofgrandtotal" => PivotShowAs::PercentOfGrandTotal,
-        "percentofcolumntotal" => PivotShowAs::PercentOfColumnTotal,
-        "percentofrowtotal" => PivotShowAs::PercentOfRowTotal,
-        "runningtotal" => PivotShowAs::RunningTotal,
-        "rank" => PivotShowAs::Rank,
+        "normal" | "none" => Normal,
+        "percentofgrandtotal" | "percentoftotal" => PercentOfGrandTotal,
+        "percentofcolumntotal" | "percentofcol" | "percentofcolumn" => PercentOfColumnTotal,
+        "percentofrowtotal" | "percentofrow" => PercentOfRowTotal,
+        "percentofparentrowtotal" | "percentofparentrow" => PercentOfParentRowTotal,
+        "percentofparentcolumntotal" | "percentofparentcol" => PercentOfParentColumnTotal,
+        "percentofparenttotal" | "percentofparent" => PercentOfParentTotal,
+        "percentof" | "percent" => PercentOf,
+        "differencefrom" | "difference" => DifferenceFrom,
+        "percentdifferencefrom" | "percentdiff" => PercentDifferenceFrom,
+        "runningtotal" | "runtotal" => RunningTotal,
+        "percentrunningtotal" | "percentofrunningtotal" => PercentRunningTotal,
+        "rank" | "rankdescending" => Rank,
+        "rankascending" => RankAscending,
+        "index" => Index,
         _ => return None,
     })
 }
 
 pub(super) fn show_as_name(v: PivotShowAs) -> &'static str {
+    use PivotShowAs::*;
     match v {
-        PivotShowAs::Normal => "normal",
-        PivotShowAs::PercentOfGrandTotal => "percentOfGrandTotal",
-        PivotShowAs::PercentOfColumnTotal => "percentOfColumnTotal",
-        PivotShowAs::PercentOfRowTotal => "percentOfRowTotal",
-        PivotShowAs::RunningTotal => "runningTotal",
-        PivotShowAs::Rank => "rank",
+        Normal => "normal",
+        PercentOfGrandTotal => "percentOfGrandTotal",
+        PercentOfColumnTotal => "percentOfColumnTotal",
+        PercentOfRowTotal => "percentOfRowTotal",
+        PercentOfParentRowTotal => "percentOfParentRowTotal",
+        PercentOfParentColumnTotal => "percentOfParentColumnTotal",
+        PercentOfParentTotal => "percentOfParentTotal",
+        PercentOf => "percentOf",
+        DifferenceFrom => "differenceFrom",
+        PercentDifferenceFrom => "percentDifferenceFrom",
+        RunningTotal => "runningTotal",
+        PercentRunningTotal => "percentRunningTotal",
+        Rank => "rankDescending",
+        RankAscending => "rankAscending",
+        Index => "index",
     }
 }
 
@@ -84,6 +104,9 @@ pub(super) fn group_name(g: PivotDateGroup) -> &'static str {
         PivotDateGroup::Quarters => "quarters",
         PivotDateGroup::Months => "months",
         PivotDateGroup::Days => "days",
+        PivotDateGroup::Hours => "hours",
+        PivotDateGroup::Minutes => "minutes",
+        PivotDateGroup::Seconds => "seconds",
     }
 }
 
@@ -107,6 +130,9 @@ pub(super) fn group_param(v: Option<&str>) -> Option<PivotDateGroup> {
         "quarters" | "quarter" => PivotDateGroup::Quarters,
         "months" | "month" => PivotDateGroup::Months,
         "days" | "day" => PivotDateGroup::Days,
+        "hours" | "hour" => PivotDateGroup::Hours,
+        "minutes" | "minute" => PivotDateGroup::Minutes,
+        "seconds" | "second" => PivotDateGroup::Seconds,
         "none" | "ungroup" => PivotDateGroup::None,
         _ => return None,
     })

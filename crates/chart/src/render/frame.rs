@@ -43,7 +43,7 @@ pub(super) fn chart_title(chart: &Chart, data: &ChartData) -> Option<String> {
     }
 }
 
-pub(super) fn axis_titles(ctx: &mut Ctx, chart: &Chart, mut area: Bx) -> Bx {
+pub(super) fn axis_titles(ctx: &mut Ctx, chart: &Chart, data: &ChartData, mut area: Bx) -> Bx {
     let lh = AXIS_TITLE_SIZE * 1.4 + 2.0;
     if let Some(t) = chart.x_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         let t = ctx.fit(t, AXIS_TITLE_SIZE, area.w);
@@ -68,7 +68,35 @@ pub(super) fn axis_titles(ctx: &mut Ctx, chart: &Chart, mut area: Bx) -> Bx {
         area.x += lh;
         area.w -= lh;
     }
+    // The secondary axis title stands on the right, reading top to bottom as in Excel.
+    if let Some(t) = chart.y2_title.as_deref().map(str::trim).filter(|t| !t.is_empty())
+        && has_secondary_axis(chart, data)
+    {
+        let t = ctx.fit(t, AXIS_TITLE_SIZE, area.h);
+        if !t.is_empty() {
+            ctx.out.push(Prim::Text {
+                x: area.right(),
+                y: area.cy(),
+                text: t,
+                size: AXIS_TITLE_SIZE,
+                color: TEXT,
+                bold: false,
+                align: HAlign::Center,
+                valign: VAlign::Top,
+                rotation: PI / 2.0,
+            });
+        }
+        area.w -= lh;
+    }
     area
+}
+
+/// Whether the chart draws a secondary value axis: a vertical cartesian chart with a series on
+/// it and another on the primary axis.
+fn has_secondary_axis(chart: &Chart, data: &ChartData) -> bool {
+    use gridcraft_model::ChartKind::*;
+    let vertical = !matches!(chart.kind, BarClustered | BarStacked | BarStacked100 | Pie | Doughnut | Scatter | ScatterLines | Bubble | Radar);
+    vertical && data.series.iter().any(|s| s.secondary) && data.series.iter().any(|s| !s.secondary)
 }
 
 // ---------------------------------------------------------------- axes frame

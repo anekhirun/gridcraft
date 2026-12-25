@@ -61,6 +61,10 @@ fn chart(kind: ChartKind) -> Chart {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     }
 }
 
@@ -75,6 +79,11 @@ fn series(name: &str, values: &[f64], color: Rgba, kind: ChartKind) -> SeriesDat
         secondary: false,
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
+        dashed: false,
+        no_line: false,
+        line_width: None,
+        point_colors: vec![],
         number_format: "$#,##0".into(),
     }
 }
@@ -747,6 +756,7 @@ fn resolve_from_workbook() {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             // References use their cells' format, whatever the series says.
             number_format: Some("0%".into()),
             innermost_categories: false,
@@ -762,6 +772,7 @@ fn resolve_from_workbook() {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             number_format: None,
             innermost_categories: false,
         },
@@ -776,6 +787,7 @@ fn resolve_from_workbook() {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             number_format: Some("0.0%".into()),
             innermost_categories: false,
         },
@@ -818,6 +830,7 @@ fn resolve_from_workbook() {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             number_format: None,
             innermost_categories: false,
         },
@@ -832,6 +845,7 @@ fn resolve_from_workbook() {
             quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            error_bars: Vec::new(),
             number_format: None,
             innermost_categories: false,
         },
@@ -851,6 +865,7 @@ fn resolve_from_workbook() {
         quartiles: Default::default(),
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         number_format: None,
         innermost_categories: false,
     }];
@@ -871,6 +886,7 @@ fn resolve_from_workbook() {
         quartiles: Default::default(),
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         number_format: None,
         innermost_categories: false,
     }];
@@ -1186,6 +1202,11 @@ fn fuzz_random_data_and_sizes() {
                         color: [0, 0, 0, 255],
                     })
                     .collect(),
+                error_bars: Vec::new(),
+                dashed: false,
+                no_line: false,
+                line_width: None,
+                point_colors: vec![],
                 number_format: ["General", "$#,##0", "0.00%", "yyyy-mm-dd", "#,##0.0;[Red]-#,##0.0", "@"][(r.next() % 6) as usize].into(),
             })
             .collect();
@@ -1806,6 +1827,7 @@ fn pie_points_follow_workbook_theme() {
         quartiles: Default::default(),
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         number_format: None,
         innermost_categories: false,
     }];
@@ -2230,6 +2252,7 @@ fn a_series_named_by_a_name_on_a_sheet_with_an_apostrophe_resolves() {
         quartiles: Default::default(),
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         ..Series::default()
     }];
     let d = resolve(&wb, 0, &c);
@@ -2268,6 +2291,7 @@ fn a_series_named_by_a_name_on_a_sheet_with_a_bang_resolves() {
         quartiles: Default::default(),
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         ..Series::default()
     }];
     let d = resolve(&wb, 0, &c);
@@ -2291,6 +2315,7 @@ fn volatile_series_formulas_are_detected() {
             smooth: false,
             quartiles: Default::default(),
             trendlines: vec![],
+            error_bars: Vec::new(),
             innermost_categories: false,
             number_format: None,
         });
@@ -2323,6 +2348,7 @@ fn volatile_defined_names_are_followed() {
             smooth: false,
             quartiles: Default::default(),
             trendlines: vec![],
+            error_bars: Vec::new(),
             innermost_categories: false,
             number_format: None,
         });
@@ -2656,4 +2682,70 @@ fn narrow_style_9_bars_retain_visible_fill() {
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
     }
+}
+
+#[test]
+fn fixed_axis_bounds_and_unit_drive_the_value_scale() {
+    let auto = nice_scale(0.0, 100.0, true);
+    let fixed = apply_fixed(auto, &gridcraft_model::AxisScale { min: Some(0.0), max: Some(50.0), major_unit: Some(10.0) });
+    assert_eq!((fixed.min, fixed.max, fixed.step), (0.0, 50.0, 10.0));
+    assert_eq!(fixed.ticks(), vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0]);
+    // A fixed minimum that is not a multiple of the step keeps its own ticks.
+    let off = apply_fixed(auto, &gridcraft_model::AxisScale { min: Some(3.0), max: Some(13.0), major_unit: Some(5.0) });
+    assert_eq!(off.ticks(), vec![3.0, 8.0, 13.0]);
+    // Reversed or empty bounds fall back to the automatic scale.
+    assert_eq!(apply_fixed(auto, &gridcraft_model::AxisScale { min: Some(10.0), max: Some(0.0), major_unit: None }), auto);
+}
+
+#[test]
+fn formatted_series_uses_gradient_and_per_point_colors() {
+    let mut wb = Workbook::new();
+    let mut sh = gridcraft_model::Sheet::new("Data");
+    sh.set_value(CellRef::new(0, 0), Value::Text("Sales".into()));
+    sh.set_value(CellRef::new(1, 0), Value::Number(10.0));
+    sh.set_value(CellRef::new(2, 0), Value::Number(20.0));
+    wb.sheets = vec![Arc::new(sh)];
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.series = vec![Series { values: "Data!$A$2:$A$3".into(), ..Series::default() }];
+    c.format.series.entry(0).or_default().gradient = Some(gridcraft_model::ChartGradient::two_stop([1, 2, 3, 255], [4, 5, 6, 255]));
+    c.format.point_mut(0, 1).fill_color = Some([9, 8, 7, 255]);
+    let data = resolve(&wb, 0, &c);
+    assert_eq!(data.series[0].color, [1, 2, 3, 255], "gradient's first stop is the base fill");
+    assert_eq!(data.series[0].point_colors.get(1).copied().flatten(), Some([9, 8, 7, 255]));
+    let prims = render(&c, &data, 300.0, 200.0, &ApproxMeasure);
+    assert!(prims.iter().any(|p| matches!(p, Prim::Rect { fill: Some([9, 8, 7, 255]), .. })), "the formatted point paints its own colour");
+}
+
+#[test]
+fn error_bars_add_lines_and_widen_the_value_axis() {
+    let data = ChartData {
+        categories: vec!["A".into(), "B".into()],
+        category_levels: vec![],
+        palette: vec![],
+        series: vec![series("S", &[10.0, 20.0], [10, 20, 30, 255], ChartKind::ColumnClustered)],
+    };
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.legend = LegendPos::None;
+    c.gridlines = false;
+    let plain = render(&c, &data, 300.0, 200.0, &ApproxMeasure);
+    let mut with = data.clone();
+    with.series[0].error_bars.push(ErrorBarData {
+        spec: ErrorBars {
+            direction: ErrorBarDirection::Y,
+            sides: ErrorBarSides::Both,
+            amount: ErrorAmount::Fixed(25.0),
+            no_end_cap: false,
+            color: None,
+            width: Some(1.0),
+            dash: None,
+        },
+        color: [0x59, 0x59, 0x59, 0xFF],
+        plus: vec![],
+        minus: vec![],
+    });
+    let bars = render(&c, &with, 300.0, 200.0, &ApproxMeasure);
+    let plain_lines = plain.iter().filter(|p| matches!(p, Prim::Line { .. })).count();
+    let bar_lines = bars.iter().filter(|p| matches!(p, Prim::Line { .. })).count();
+    assert!(bar_lines > plain_lines, "error bars draw lines: {plain_lines} -> {bar_lines}");
 }

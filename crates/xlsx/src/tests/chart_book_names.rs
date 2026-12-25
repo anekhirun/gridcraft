@@ -45,6 +45,7 @@ fn series(name: &str, values: &str) -> Series {
         kind: None,
         smooth: false,
         trendlines: Vec::new(),
+        error_bars: Vec::new(),
         quartiles: Default::default(),
         number_format: None,
         innermost_categories: false,
@@ -86,6 +87,10 @@ fn chart_names_are_written_qualified() {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     wb.sheets = vec![Arc::new(s), Arc::new(Sheet::new("My Data"))];
     *wb.names_mut() = vec![
@@ -167,6 +172,10 @@ fn chart_names_keep_spaces_around_a_quoted_sheet_name() {
         source: None,
         by_rows: false,
         pivot: None,
+        y2_title: None,
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
+        format: Default::default(),
     });
     wb.sheets = vec![Arc::new(s), Arc::new(Sheet::new(" Sales "))];
     *wb.names_mut() = vec![

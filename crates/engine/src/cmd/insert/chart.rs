@@ -109,6 +109,7 @@ pub fn series_from_range(sh: &Sheet, r: RangeRef, by_rows: bool) -> Vec<Series> 
                 quartiles: Default::default(),
                 smooth: false,
                 trendlines: Vec::new(),
+                error_bars: Vec::new(),
                 number_format: None,
                 innermost_categories: false,
             });
@@ -127,6 +128,7 @@ pub fn series_from_range(sh: &Sheet, r: RangeRef, by_rows: bool) -> Vec<Series> 
                 quartiles: Default::default(),
                 smooth: false,
                 trendlines: Vec::new(),
+                error_bars: Vec::new(),
                 number_format: None,
                 innermost_categories: false,
             });
@@ -244,6 +246,11 @@ pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'st
 /// The chart `insert.chart` would insert for these params, without inserting it: the sheet it
 /// goes on and the chart (previews in the Recommended Charts dialog).
 pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
+    let format = p
+        .get("format")
+        .map(|v| serde_json::from_value::<gridcraft_model::ChartFormat>(v.clone()).map_err(|_| bad("insert.chart", "invalid chart format")))
+        .transpose()?
+        .unwrap_or_default();
     let areas = chart_areas(s, p)?;
     if areas.iter().fold(0_u64, |count, area| count.saturating_add(area.count())) > MAX_CHART_CELLS {
         return Err(bad("insert.chart", "range too large for a chart"));
@@ -302,6 +309,10 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
         source: (areas.len() == 1).then(|| format!("{}!{}", gridcraft_formula::quote_sheet(&sh.name), bounds.a1())),
         by_rows,
         pivot: None,
+        y2_title: None,
+        y_axis: gridcraft_model::AxisScale::default(),
+        y2_axis: gridcraft_model::AxisScale::default(),
+        format,
     };
     Ok((sheet, chart))
 }
@@ -313,6 +324,17 @@ pub(super) fn insert_chart(s: &mut Session, p: &Json) -> Result<Json> {
         cx.sheet_mut(sheet)?.charts.push(chart);
         Ok(json!({"chart": id}))
     })
+}
+
+/// After a chart type change, drops error bars the new kind can't show or save: all of them on
+/// pie, radar and the other kinds without error bars, X bars on column, bar, line and area.
+fn keep_supported_error_bars(c: &mut Chart) {
+    let kinds: Vec<ChartKind> = (0..c.series.len()).map(|i| c.series_kind(i)).collect();
+    for (se, k) in c.series.iter_mut().zip(kinds) {
+        let xy = matches!(k, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
+        let saved = gridcraft_chart::supports_error_bars(k) || matches!(k, ChartKind::ColumnStacked100 | ChartKind::BarStacked100 | ChartKind::Stock);
+        se.error_bars.retain(|e| saved && (xy || e.direction == gridcraft_model::ErrorBarDirection::Y));
+    }
 }
 
 fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
@@ -328,6 +350,10 @@ fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
 
 pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ci) = find_chart(s, p)?;
+    let format = p
+        .get("format")
+        .map(|v| serde_json::from_value::<gridcraft_model::ChartFormat>(v.clone()).map_err(|_| bad("chart.set", "invalid chart format")))
+        .transpose()?;
     let at = cell_param_on(s, p, "at", si)?;
     let quartiles = p
         .get("quartiles")
@@ -340,6 +366,15 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         let Some(c) = sh.charts.get_mut(ci) else { return Ok(Json::Null) };
+        if let Some(f) = &format {
+            let mut f = f.clone();
+            if let Some(preset) = f.preset.clone()
+                && c.format.preset.as_deref() != Some(preset.as_str())
+            {
+                crate::cmd::extra::apply_chart_preset_to(&mut f, &preset).map_err(|e| bad("chart.set", e))?;
+            }
+            c.format = f;
+        }
         if let Some(t) = str_param(p, "type") {
             let kind = chart_kind(t, str_param(p, "subtype").unwrap_or(""));
             // A new type (other than a combo) applies to every series, as choosing it did before
@@ -350,6 +385,7 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
                 }
             }
             c.kind = kind;
+            keep_supported_error_bars(c);
             if !c.supports_data_table() {
                 c.data_table = None;
             }
@@ -395,6 +431,25 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(t) = p.get("yTitle") {
             c.y_title = t.as_str().map(str::to_string);
         }
+        if let Some(t) = p.get("y2Title") {
+            c.y2_title = t.as_str().map(str::to_string).filter(|t| !t.is_empty());
+        }
+        // Format Axis > Bounds and Units for the two vertical value axes; `null` restores Auto.
+        for (prefix, ax) in [("y", &mut c.y_axis), ("y2", &mut c.y2_axis)] {
+            for (key, field) in [("Min", &mut ax.min), ("Max", &mut ax.max), ("Unit", &mut ax.major_unit)] {
+                if let Some(v) = axis_param(p, &format!("{prefix}{key}"))? {
+                    *field = v;
+                }
+            }
+            if ax.major_unit.is_some_and(|u| u <= 0.0) {
+                return Err(bad("chart.set", format!("`{prefix}Unit` must be positive")));
+            }
+            if let (Some(lo), Some(hi)) = (ax.min, ax.max)
+                && lo >= hi
+            {
+                return Err(bad("chart.set", format!("`{prefix}Min` must be below `{prefix}Max`")));
+            }
+        }
         if let Some(at) = at {
             c.anchor.cell = at;
         }
@@ -412,6 +467,18 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         }
         Ok(Json::Null)
     })
+}
+
+/// An axis bound or unit parameter: absent = unchanged, `null` = Auto, else a finite number.
+fn axis_param(p: &Json, key: &str) -> Result<Option<Option<f64>>> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(Json::Null) => Ok(Some(None)),
+        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+            Some(n) => Ok(Some(Some(n))),
+            None => Err(bad("chart.set", format!("`{key}` must be a number or null"))),
+        },
+    }
 }
 
 /// Shared by Chart Properties and Add Chart Element; no separate UI state.

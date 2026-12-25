@@ -2,6 +2,7 @@ use super::{
     CellRef, Chart, Color, EngineError, Json, LegendPos, RangeRef, Result, Session, Trendline, TrendlineKind, bad, bool_param, cell_param_on, edit,
     f64_param, json, split_sheet, str_param, u32_param,
 };
+use gridcraft_model::ChartKind;
 
 fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
     let d = s.doc()?;
@@ -48,12 +49,16 @@ pub(super) fn add_element(s: &mut Session, p: &Json) -> Result<Json> {
             "axisTitles" => {
                 c.x_title = on.then(|| c.x_title.clone().unwrap_or_else(|| "Axis Title".into()));
                 c.y_title = on.then(|| c.y_title.clone().unwrap_or_else(|| "Axis Title".into()));
+                if c.series.iter().any(|s| s.secondary) {
+                    c.y2_title = on.then(|| c.y2_title.clone().unwrap_or_else(|| "Axis Title".into()));
+                }
             }
             "smooth" => {
                 for s in &mut c.series {
                     s.smooth = on;
                 }
             }
+            "errorBars" => add_error_bars(c, p, on)?,
             "trendline" => {
                 let only = u32_param(p, "series").map(|i| i as usize);
                 if only.is_some_and(|i| i >= c.series.len()) {
@@ -329,12 +334,258 @@ pub(super) fn move_chart(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+/// `chart.addElement` `errorBars`: adds (or replaces, per direction) or removes error bars on
+/// one series or all that can show them.
+fn add_error_bars(c: &mut Chart, p: &Json, on: bool) -> Result<()> {
+    use gridcraft_model::ErrorBarDirection;
+    let only = u32_param(p, "series").map(|i| i as usize);
+    if only.is_some_and(|i| i >= c.series.len()) {
+        return Err(bad("chart.addElement", "no such series"));
+    }
+    let targets: Vec<usize> = (0..c.series.len()).filter(|i| only.is_none_or(|o| o == *i)).collect();
+    if !on {
+        for i in targets {
+            if let Some(se) = c.series.get_mut(i) {
+                se.error_bars.clear();
+            }
+        }
+        return Ok(());
+    }
+    let e = error_bars_param(p)?;
+    let kinds = c.series_kinds();
+    let eligible: Vec<usize> = targets
+        .into_iter()
+        .filter(|i| {
+            let k = kinds.get(*i).copied().unwrap_or(c.kind);
+            gridcraft_chart::supports_error_bars(k)
+                && (e.direction == ErrorBarDirection::Y || matches!(k, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Err(bad(
+            "chart.addElement",
+            if e.direction == ErrorBarDirection::X {
+                "X error bars need a scatter or bubble series"
+            } else {
+                "error bars need a 2-D column, bar, line, area, scatter or bubble series"
+            },
+        ));
+    }
+    for i in eligible {
+        if let Some(se) = c.series.get_mut(i) {
+            se.error_bars.retain(|o| o.direction != e.direction);
+            se.error_bars.push(e.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Longest reference or array text accepted for custom error amounts.
+const MAX_ERROR_REF: usize = 8192;
+
+/// The error bars described by `chart.addElement`'s errorBars parameters.
+fn error_bars_param(p: &Json) -> Result<gridcraft_model::ErrorBars> {
+    use gridcraft_model::{ErrorAmount, ErrorBarDirection, ErrorBarSides, ErrorBars};
+    let value = |default: f64| f64_param(p, "value").filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default);
+    let amount = match str_param(p, "type").unwrap_or("standardError") {
+        "standardError" => ErrorAmount::StdErr,
+        "percentage" => ErrorAmount::Percentage(value(5.0)),
+        "standardDeviation" => ErrorAmount::StdDev(value(1.0)),
+        "fixed" => ErrorAmount::Fixed(value(1.0)),
+        "custom" => {
+            let r = |k: &str| -> Result<Option<String>> {
+                match str_param(p, k).map(str::trim) {
+                    None | Some("") => Ok(None),
+                    Some(t) if t.len() > MAX_ERROR_REF => Err(bad("chart.addElement", format!("`{k}` is too long"))),
+                    Some(t) => {
+                        let t = t.strip_prefix('=').unwrap_or(t).trim();
+                        match gridcraft_formula::parse(t) {
+                            Ok(gridcraft_formula::Expr::Ref(_) | gridcraft_formula::Expr::Name(_)) => Ok(Some(t.to_string())),
+                            Ok(gridcraft_formula::Expr::Array(rows)) if rows.len() == 1 => Ok(Some(t.to_string())),
+                            _ => Err(bad("chart.addElement", format!("`{k}` must be a reference, a name or a one-row array constant"))),
+                        }
+                    }
+                }
+            };
+            let (plus, minus) = (r("plus")?, r("minus")?);
+            if plus.is_none() && minus.is_none() {
+                return Err(bad("chart.addElement", "custom error bars need `plus` or `minus`"));
+            }
+            ErrorAmount::Custom { plus, minus }
+        }
+        other => return Err(bad("chart.addElement", format!("unknown error bar type `{other}`"))),
+    };
+    let direction = match str_param(p, "direction").unwrap_or("y") {
+        "y" => ErrorBarDirection::Y,
+        "x" => ErrorBarDirection::X,
+        other => return Err(bad("chart.addElement", format!("unknown error bar direction `{other}`"))),
+    };
+    let sides = match str_param(p, "display").unwrap_or("both") {
+        "both" => ErrorBarSides::Both,
+        "plus" => ErrorBarSides::Plus,
+        "minus" => ErrorBarSides::Minus,
+        other => return Err(bad("chart.addElement", format!("unknown error bar display `{other}`"))),
+    };
+    let no_end_cap = match str_param(p, "endStyle").unwrap_or("cap") {
+        "cap" => false,
+        "noCap" => true,
+        other => return Err(bad("chart.addElement", format!("unknown error bar end style `{other}`"))),
+    };
+    Ok(ErrorBars {
+        direction,
+        sides,
+        amount,
+        no_end_cap,
+        color: str_param(p, "color").and_then(Color::from_hex),
+        width: f64_param(p, "width").filter(|w| w.is_finite() && *w > 0.0).map(|w| w.min(100.0) as f32),
+        dash: None,
+    })
+}
+
+/// Applies one of GridCraft's chart format presets to `f` (gradient palette, effects or an
+/// outline style). The preset name is kept in `f.preset` so later edits know it was applied.
+pub(crate) fn apply_chart_preset_to(f: &mut gridcraft_model::ChartFormat, name: &str) -> std::result::Result<(), String> {
+    use gridcraft_model::{ChartEffects, ChartGlow, ChartGradient, ChartShadow};
+    let key = name.trim().to_ascii_lowercase();
+    *f = gridcraft_model::ChartFormat::default();
+    match key.as_str() {
+        "clear" | "none" | "default" => return Ok(()),
+        "gradientblue" | "gradient" | "blue" => {
+            f.chart_area.fill = Some([0xF2, 0xF6, 0xFB, 255]);
+            f.plot_area.fill = Some([0xFF, 0xFF, 0xFF, 255]);
+            let pairs = [
+                ([0x44, 0x72, 0xC4, 255], [0x1F, 0x3B, 0x73, 255]),
+                ([0xED, 0x7D, 0x31, 255], [0x9C, 0x45, 0x0F, 255]),
+                ([0xA5, 0xA5, 0xA5, 255], [0x5A, 0x5A, 0x5A, 255]),
+                ([0xFF, 0xC0, 0x00, 255], [0x9C, 0x6A, 0x00, 255]),
+                ([0x5B, 0x9B, 0xD5, 255], [0x24, 0x50, 0x7A, 255]),
+            ];
+            for (i, (a, b)) in pairs.into_iter().enumerate() {
+                f.series.entry(i).or_default().gradient = Some(ChartGradient::two_stop(a, b));
+            }
+        }
+        "sunset" | "warm" => {
+            f.chart_area.fill = Some([0xFF, 0xF6, 0xEF, 255]);
+            f.plot_area.fill = Some([0xFF, 0xFD, 0xFA, 255]);
+            let pairs = [
+                ([0xC0, 0x39, 0x2B, 255], [0x6E, 0x10, 0x0A, 255]),
+                ([0xF3, 0x9C, 0x12, 255], [0xA6, 0x4B, 0x00, 255]),
+                ([0x8E, 0x44, 0xAD, 255], [0x4A, 0x23, 0x5A, 255]),
+                ([0xE6, 0x7E, 0x22, 255], [0x9C, 0x45, 0x0F, 255]),
+            ];
+            for (i, (a, b)) in pairs.into_iter().enumerate() {
+                f.series.entry(i).or_default().gradient = Some(ChartGradient::two_stop(a, b));
+            }
+        }
+        "monochrome" | "grey" | "gray" => {
+            f.chart_area.fill = Some([0xFF, 0xFF, 0xFF, 255]);
+            f.plot_area.fill = Some([0xFA, 0xFA, 0xFA, 255]);
+            for (i, c) in [[0x40, 0x40, 0x40, 255], [0x80, 0x80, 0x80, 255], [0xA0, 0xA0, 0xA0, 255], [0x60, 0x60, 0x60, 255]].into_iter().enumerate()
+            {
+                f.series.entry(i).or_default().fill_color = Some(c);
+            }
+        }
+        "outline" => {
+            f.chart_area.fill = Some([0xFF, 0xFF, 0xFF, 255]);
+            f.chart_area.border = Some([0x26, 0x26, 0x26, 255]);
+            f.chart_area.border_width = Some(1.5);
+            let line = [0x1F, 0x3B, 0x73, 255];
+            for i in 0..5 {
+                let f = f.series.entry(i).or_default();
+                f.fill_color = None;
+                f.line_color = Some(line);
+                f.line_width = Some(2.25);
+                f.border_width = Some(2.25);
+                f.dashed = false;
+                f.no_line = false;
+            }
+            f.series.entry(1).or_default().line_color = Some([0x9C, 0x45, 0x0F, 255]);
+        }
+        "shadow" | "glow" => {
+            f.chart_area.fill = Some([0xFF, 0xFF, 0xFF, 255]);
+            let shadow = ChartShadow {
+                color: Some([0x00, 0x00, 0x00, 255]),
+                alpha: Some(35),
+                blur: Some(6.0),
+                distance: Some(3.0),
+                direction: Some(45.0),
+                align: None,
+                rotate_with_shape: None,
+            };
+            f.chart_area.effects.outer_shadow = Some(shadow.clone());
+            f.plot_area.effects.outer_shadow = Some(shadow);
+            for i in 0..5 {
+                let g = ChartGlow { color: Some([0x5B, 0x9B, 0xD5, 255]), alpha: Some(60), radius: Some(4.0) };
+                f.series.entry(i).or_default().effects = ChartEffects { glow: Some(g), ..Default::default() };
+            }
+        }
+        _ => return Err(format!("unknown chart preset `{name}`")),
+    }
+    f.preset = Some(name.to_string());
+    Ok(())
+}
+
+pub(super) fn apply_preset(s: &mut Session, p: &Json) -> Result<Json> {
+    let name = str_param(p, "preset").unwrap_or("gradientBlue").to_string();
+    with_chart(s, p, |c| {
+        let mut f = c.format.clone();
+        apply_chart_preset_to(&mut f, &name).map_err(|e| bad("chart.applyPreset", e))?;
+        c.format = f;
+        Ok(())
+    })
+}
+
+/// A series' own chart type in a combo chart.
+fn series_kind(t: &str) -> Option<ChartKind> {
+    Some(match t {
+        "column" | "clustered" => ChartKind::ColumnClustered,
+        "columnStacked" | "stacked" => ChartKind::ColumnStacked,
+        "line" => ChartKind::Line,
+        "lineMarkers" | "markers" => ChartKind::LineMarkers,
+        "area" => ChartKind::Area,
+        "scatter" => ChartKind::Scatter,
+        _ => return None,
+    })
+}
+
+/// Chart kinds whose series can mix types and axes (combination charts).
+fn cartesian_kind(k: ChartKind) -> bool {
+    use ChartKind::*;
+    matches!(k, ColumnClustered | ColumnStacked | ColumnStacked100 | Line | LineMarkers | LineStacked | Area | AreaStacked | Combo)
+}
+
 pub(super) fn format_series(s: &mut Session, p: &Json) -> Result<Json> {
     let idx = u32_param(p, "series").unwrap_or(0) as usize;
-    let color = str_param(p, "color").and_then(Color::from_hex);
+    let color = p.get("color").map(|c| c.as_str().and_then(Color::from_hex));
+    let secondary = bool_param(p, "secondary");
+    let kind = match str_param(p, "type") {
+        None => None,
+        Some(t) => Some(series_kind(t).ok_or_else(|| bad("chart.formatSelection", format!("unknown series type `{t}`")))?),
+    };
     with_chart(s, p, |c| {
-        if let Some(se) = c.series.get_mut(idx) {
-            se.color = color;
+        if idx >= c.series.len() {
+            return Err(bad("chart.formatSelection", "no such series"));
+        }
+        if let Some(color) = color.or((secondary.is_none() && kind.is_none()).then_some(None)) {
+            c.series[idx].color = color;
+        }
+        if secondary.is_some() || kind.is_some() {
+            if !matches!(c.kind, ChartKind::Combo) {
+                if !cartesian_kind(c.kind) {
+                    return Err(bad("chart.formatSelection", "only column, line and area charts can mix series types or use a secondary axis"));
+                }
+                let was = c.kind;
+                for se in &mut c.series {
+                    se.kind.get_or_insert(was);
+                }
+                c.kind = ChartKind::Combo;
+            }
+            if let Some(on) = secondary {
+                c.series[idx].secondary = on;
+            }
+            if let Some(k) = kind {
+                c.series[idx].kind = Some(k);
+            }
         }
         Ok(())
     })

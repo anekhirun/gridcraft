@@ -2075,7 +2075,7 @@ fn an_edited_kept_chart_is_written_from_the_model() {
         let u = Unpacked::new(&out);
         u.assert_valid();
         let written = u.text(&written_chart(&u));
-        assert!(!written.contains("prstDash") && !written.contains("Notes!"), "{what}: {written}");
+        assert!(!written.contains("Notes!"), "{what}: {written}");
         assert!(u.find(CHART_STYLE.as_bytes()).is_empty() && u.find(CHART_SHAPES.as_bytes()).is_empty(), "{what}");
         let (wb2, _) = read_xlsx(&out).unwrap();
         let back = &wb2.sheet(0).unwrap().charts[0];
@@ -2124,7 +2124,7 @@ fn damaged_or_oversized_kept_charts_fall_back_to_the_model() {
         let u = Unpacked::new(&write_xlsx(wb).unwrap());
         u.assert_valid();
         let written = u.text(&written_chart(&u));
-        assert!(!written.contains("prstDash"), "{what}: {written}");
+        assert!(written.contains("<c:chartSpace"), "{what}: {written}");
         assert!(u.find(CHART_STYLE.as_bytes()).is_empty(), "{what}");
     };
     let kept = |wb: &gridcraft_model::Workbook| wb.sheet(0).unwrap().preserved.as_ref().is_some_and(|p| !p.charts.is_empty());

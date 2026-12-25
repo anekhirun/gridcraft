@@ -29,7 +29,7 @@ mod params;
 use charts::{insert_pivot_chart, recommended};
 use create::{insert_pivot, options, show_details, summarize_table};
 use fields::{add_field, calculated_field, fields, list, move_field, remove_field, value_settings};
-use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, refresh, refresh_all, sort};
+use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, refresh, refresh_all, sort, value_filter};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -113,11 +113,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Value Field Settings",
             ["PivotTable Analyze", "Active Field"],
             None,
-            "{pivot?, field: caption or source field | index: n, func?, name?, showAs?: normal|percentOfGrandTotal|percentOfColumnTotal|percentOfRowTotal|runningTotal|rank, numberFormat?: \"#,##0\" | null, replace?}",
+            "{pivot?, field: caption or source field | index: n, func?, name?, showAs?: normal|percentOfGrandTotal|percentOfColumnTotal|percentOfRowTotal|percentOf|percentOfParentRowTotal|percentOfParentColumnTotal|percentOfParentTotal|differenceFrom|percentDifferenceFrom|runningTotal|percentRunningTotal|rankAscending|rankDescending|rank|index, baseField?: row or column field, baseItem?: item label | \"(previous)\" | \"(next)\", numberFormat?: \"#,##0\" | null, replace?}",
             has_doc,
             value_settings
         ),
         cmd!("pivot.filter", "Filter Items", [], None, "{pivot?, field, selected: [\"East\", ..] | null (all), replace?}", has_doc, filter),
+        cmd!(
+            "pivot.valueFilter",
+            "Value Filter",
+            ["PivotTable Analyze", "Filter"],
+            None,
+            "{pivot?, field, by?: value field caption (default first), rule/type: top|bottom|equal|notEqual|greater|greaterOrEqual|less|lessOrEqual|between|notBetween|none, value?: number (or count), value2?: number, of?: items|percent|sum, percent?: bool, replace?}",
+            has_doc,
+            value_filter
+        ),
         cmd!(
             "pivot.sort",
             "Sort Field",
@@ -132,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group Field",
             ["PivotTable Analyze", "Group"],
             None,
-            "{pivot?, field, by: years|quarters|months|days|none, replace?}",
+            "{pivot?, field, by?: years|quarters|months|days|hours|minutes|seconds|numbers|range|none, start?, end?, interval? (numeric grouping), replace?}",
             has_doc,
             group
         ),

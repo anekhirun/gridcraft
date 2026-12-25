@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use super::{
-    CellError, HashMap, MONTHS, Ordering, PivotDateGroup, PivotField, PivotFunc, PivotSort, Source, Value, Workbook, datetime_from_serial,
-    number_to_text,
+    CellError, HashMap, MONTHS, NumberBucket, Ordering, PivotDateGroup, PivotField, PivotFunc, PivotNumberGroup, PivotSort, Source, Value, Workbook,
+    datetime_from_serial, number_to_text,
 };
 
 // ---------------------------------------------------------------- items
@@ -45,9 +45,68 @@ fn cmp_items(a: &Item, b: &Item) -> Ordering {
     a.class.cmp(&b.class).then(a.num.total_cmp(&b.num)).then_with(|| gridcraft_core::compare_text(&a.text, &b.text))
 }
 
-/// (identity key, item) for a source value under a field's date grouping; `date` marks a number
+/// How a field turns source values into items: numbers into ranges, else date serials into date
+/// or time parts, else each value is its own item.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Grouping {
+    pub dates: PivotDateGroup,
+    pub numbers: Option<PivotNumberGroup>,
+}
+
+impl Grouping {
+    pub fn of(field: &PivotField) -> Self {
+        Grouping { dates: field.date_group, numbers: field.number_group }
+    }
+}
+
+impl From<PivotDateGroup> for Grouping {
+    fn from(dates: PivotDateGroup) -> Self {
+        Grouping { dates, numbers: None }
+    }
+}
+
+fn hour_caption(hour: u32) -> String {
+    let twelve = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{twelve} {}", if hour % 24 < 12 { "AM" } else { "PM" })
+}
+
+fn bucket_order(bucket: NumberBucket) -> f64 {
+    match bucket {
+        NumberBucket::Below => f64::NEG_INFINITY,
+        NumberBucket::Range(k) => f64::from(k),
+        NumberBucket::Above => f64::INFINITY,
+    }
+}
+
+/// The caption and sort key of a date serial's part under a date grouping; `None` when the number
+/// isn't a date.
+fn date_part(wb: &Workbook, n: f64, group: PivotDateGroup) -> Option<(String, f64)> {
+    if group == PivotDateGroup::None {
+        return None;
+    }
+    let dt = datetime_from_serial(wb.date_system, n)?;
+    let mon = MONTHS.get(dt.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+    Some(match group {
+        PivotDateGroup::None => return None,
+        PivotDateGroup::Years => (dt.year.to_string(), dt.year as f64),
+        PivotDateGroup::Quarters => {
+            let q = (dt.month.saturating_sub(1)) / 3 + 1;
+            (format!("Qtr{q}"), q as f64)
+        }
+        PivotDateGroup::Months => (mon.to_string(), dt.month as f64),
+        PivotDateGroup::Days => (format!("{}-{mon}", dt.day), (dt.month * 100 + dt.day) as f64),
+        PivotDateGroup::Hours => (hour_caption(dt.hour), dt.hour as f64),
+        PivotDateGroup::Minutes => (format!(":{:02}", dt.minute), dt.minute as f64),
+        PivotDateGroup::Seconds => (format!(":{:02}", dt.second), dt.second as f64),
+    })
+}
+
+/// (identity key, item) for a source value under a field's grouping; `date` marks a number
 /// whose cell has a date format.
-fn make_item(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: bool, first: usize) -> (String, Item) {
+fn make_item(wb: &Workbook, v: &Value, grouping: Grouping, fmt: &str, date: bool, first: usize) -> (String, Item) {
     let it = |value: Value, label: String, class: u8, num: f64, formatted: bool| Item {
         text: label.to_lowercase(),
         value,
@@ -62,19 +121,13 @@ fn make_item(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: b
     match v {
         Value::Empty => ("b".into(), it(Value::text("(blank)"), "(blank)".into(), 5, 0.0, false)),
         Value::Number(n) => {
-            if group != PivotDateGroup::None
-                && let Some(dt) = datetime_from_serial(wb.date_system, *n)
-            {
-                let mon = MONTHS.get(dt.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
-                let (label, key) = match group {
-                    PivotDateGroup::Years => (dt.year.to_string(), dt.year as f64),
-                    PivotDateGroup::Quarters => {
-                        let q = (dt.month.saturating_sub(1)) / 3 + 1;
-                        (format!("Qtr{q}"), q as f64)
-                    }
-                    PivotDateGroup::Months => (mon.to_string(), dt.month as f64),
-                    _ => (format!("{}-{mon}", dt.day), (dt.month * 100 + dt.day) as f64),
-                };
+            if let Some(numbers) = grouping.numbers {
+                let bucket = numbers.bucket(*n);
+                let label = numbers.label(bucket);
+                let order = bucket_order(bucket);
+                return (format!("r{}", order.to_bits()), it(Value::text(label.as_str()), label, 0, order, false));
+            }
+            if let Some((label, key)) = date_part(wb, *n, grouping.dates) {
                 return (format!("g{key}"), it(Value::text(label.as_str()), label, 0, key, false));
             }
             let shown = crate::display::format(v, fmt, wb);
@@ -87,13 +140,13 @@ fn make_item(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: b
             (format!("l{l}"), it(Value::Bool(*b), l.into(), 2, *b as u8 as f64, false))
         }
         Value::Error(e) => (format!("e{}", e.as_str()), it(v.clone(), e.as_str().into(), 3, 0.0, false)),
-        Value::Array(_) => make_item(wb, &v.scalar(), group, fmt, date, first),
+        Value::Array(_) => make_item(wb, &v.scalar(), grouping, fmt, date, first),
     }
 }
 
 impl FieldItems {
-    pub(super) fn intern(&mut self, wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: bool, first: usize) -> u32 {
-        let (key, item) = make_item(wb, v, group, fmt, date, first);
+    pub(super) fn intern(&mut self, wb: &Workbook, v: &Value, grouping: Grouping, fmt: &str, date: bool, first: usize) -> u32 {
+        let (key, item) = make_item(wb, v, grouping, fmt, date, first);
         if let Some(i) = self.index.get(&key) {
             return *i;
         }
@@ -139,19 +192,20 @@ impl FieldItems {
     }
 }
 
-/// The label of a source value under a date grouping (for filters and field lists).
-pub fn item_label(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) -> String {
-    make_item(wb, v, group, fmt, false, 0).1.label
+/// The label of a source value under a grouping (for filters and field lists).
+pub fn item_label(wb: &Workbook, v: &Value, grouping: impl Into<Grouping>, fmt: &str) -> String {
+    make_item(wb, v, grouping.into(), fmt, false, 0).1.label
 }
 
 /// Distinct item labels of a source column, sorted like the field list shows them.
-pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDateGroup, limit: usize) -> Vec<String> {
+pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, grouping: impl Into<Grouping>, limit: usize) -> Vec<String> {
+    let grouping = grouping.into();
     let mut fi = FieldItems::default();
     let fmt = src.formats.get(col).map(String::as_str).unwrap_or("General");
-    let dates = date_flags(wb, src, col, group);
+    let dates = if grouping.dates == PivotDateGroup::None && grouping.numbers.is_none() { src.date_cells(wb, col) } else { Vec::new() };
     for (i, r) in src.rows.iter().enumerate() {
         if let Some(v) = r.get(col) {
-            fi.intern(wb, v, group, fmt, dates.get(i).copied().unwrap_or(false), i);
+            fi.intern(wb, v, grouping, fmt, dates.get(i).copied().unwrap_or(false), i);
         }
         if fi.items.len() > 100_000 {
             break;
@@ -347,8 +401,8 @@ pub(super) fn build_tree(paths: &[&[u32]], depth: usize, fields: &[&PivotField],
             PivotSort::Asc => cmp_items(x, y),
             PivotSort::Desc => cmp_items(y, x),
             PivotSort::None => x.rank.unwrap_or(usize::MAX).cmp(&y.rank.unwrap_or(usize::MAX)).then_with(|| {
-                // Date groups are in date order, like the groups Excel's cache lists.
-                if field.date_group == PivotDateGroup::None { x.first.cmp(&y.first) } else { cmp_items(x, y) }
+                // Date and number groups are in grouping order, like the groups a cache lists.
+                if field.date_group == PivotDateGroup::None && field.number_group.is_none() { x.first.cmp(&y.first) } else { cmp_items(x, y) }
             }),
         },
         _ => Ordering::Equal,

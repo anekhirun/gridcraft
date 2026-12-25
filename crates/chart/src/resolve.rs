@@ -2,10 +2,10 @@
 
 use gridcraft_calc::evaluate;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, category_levels, number_to_text};
-use gridcraft_model::{Chart, ChartKind, Theme, Workbook, style::apply_tint};
+use gridcraft_model::{Chart, ChartKind, ErrorAmount, Theme, Workbook, style::apply_tint};
 use gridcraft_numfmt::{NumberFormat, format_value};
 
-use crate::{ChartData, Rgba, SeriesData, TrendlineData};
+use crate::{ChartData, ErrorBarData, Rgba, SeriesData, TrendlineData};
 
 /// Cap on points per series (keeps whole-column references from exploding).
 pub(crate) const MAX_POINTS: usize = 100_000;
@@ -13,6 +13,8 @@ pub(crate) const MAX_POINTS: usize = 100_000;
 pub(crate) const MAX_SERIES: usize = 255;
 /// Cap on trendlines per chart (not per series: each one is a fit over a series' points).
 pub(crate) const MAX_TRENDLINES: usize = 16;
+/// Automatic error bar colour (a dark grey, like the axis text).
+pub(crate) const ERROR_BAR_GREY: Rgba = [0x59, 0x59, 0x59, 0xFF];
 /// Budget for series x points in one chart. When a chart would hold more, every series (and the
 /// category list) keeps its first `MAX_TOTAL_POINTS / series` points; no series is dropped.
 pub(crate) const MAX_TOTAL_POINTS: usize = 2_000_000;
@@ -605,13 +607,47 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
     for (i, s) in chart.series.iter().take(MAX_SERIES).enumerate() {
         let values = nums(wb, sheet, &s.values, limit);
         let name = s.name.as_deref().map(|n| series_name(wb, sheet, n)).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Series{}", i + 1));
-        let color = s
+        let base_color = s
             .color
             .as_ref()
             .and_then(|c| c.resolve(&wb.theme))
             .map(|[r, g, b]| [r, g, b, 0xFF])
             .unwrap_or_else(|| chart_style_series_color(&wb.theme, chart.style, i, chart.series.len().min(MAX_SERIES)));
         let kind = chart.series_kind(i);
+        let series_fmt = chart.format.series.get(&i);
+        let grad_first = |g: &Option<gridcraft_model::ChartGradient>| -> Option<Rgba> {
+            g.as_ref().and_then(|g| g.sanitized()).and_then(|g| g.stops.first().map(|s| s.color)).map(|c| [c[0], c[1], c[2], c[3]])
+        };
+        let line_like = matches!(
+            kind,
+            ChartKind::Line
+                | ChartKind::LineMarkers
+                | ChartKind::LineStacked
+                | ChartKind::LineStacked100
+                | ChartKind::LineStacked100Markers
+                | ChartKind::ScatterLines
+                | ChartKind::Radar
+        );
+        let fill_color = series_fmt.and_then(|f| grad_first(&f.gradient)).or_else(|| series_fmt.and_then(|f| f.fill_color)).unwrap_or(base_color);
+        let line_color = series_fmt.and_then(|f| f.line_color).unwrap_or(base_color);
+        let color = if line_like { line_color } else { fill_color };
+        let point_colors = match series_fmt {
+            Some(f) if !f.points.is_empty() => {
+                let mut pts = vec![None; f.points.keys().max().map_or(0, |k| *k as usize + 1).min(limit)];
+                for (idx, p) in &f.points {
+                    let c = if line_like {
+                        p.line_color.or_else(|| grad_first(&p.gradient)).or(p.fill_color)
+                    } else {
+                        grad_first(&p.gradient).or(p.fill_color).or(p.line_color)
+                    };
+                    if let Some(slot) = pts.get_mut(*idx as usize) {
+                        *slot = c;
+                    }
+                }
+                pts
+            }
+            _ => Vec::new(),
+        };
         let x = match (&s.categories, numeric_x || matches!(kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble)) {
             // X values with text in them (labels) are ignored: the points are numbered 1..n.
             (Some(f), true) => {
@@ -640,6 +676,26 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
             })
             .collect::<Vec<_>>();
         trend_left = trend_left.saturating_sub(trendlines.len());
+        let error_bars = s
+            .error_bars
+            .iter()
+            .take(2)
+            .map(|e| {
+                let (plus, minus) = match &e.amount {
+                    ErrorAmount::Custom { plus, minus } => {
+                        let eval = |f: &Option<String>| f.as_deref().map(|f| nums(wb, sheet, f, limit)).unwrap_or_default();
+                        (eval(plus), eval(minus))
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                ErrorBarData {
+                    spec: e.clone(),
+                    color: e.color.as_ref().and_then(|c| c.resolve(&wb.theme)).map(|[r, g, b]| [r, g, b, 0xFF]).unwrap_or(ERROR_BAR_GREY),
+                    plus,
+                    minus,
+                }
+            })
+            .collect();
         series.push(SeriesData {
             name,
             values,
@@ -650,6 +706,11 @@ pub fn resolve(wb: &Workbook, sheet: usize, chart: &Chart) -> ChartData {
             secondary: s.secondary,
             smooth: s.smooth,
             trendlines,
+            error_bars,
+            dashed: series_fmt.is_some_and(|f| f.dashed),
+            no_line: series_fmt.is_some_and(|f| f.no_line),
+            line_width: series_fmt.and_then(|f| f.line_width),
+            point_colors,
             number_format: match &s.number_format {
                 Some(code) if s.values.trim_start().starts_with('{') => code.clone(),
                 _ => ref_format(wb, sheet, &s.values),
