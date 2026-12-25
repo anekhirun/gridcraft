@@ -227,6 +227,9 @@ fn map_craft_error(e: craft_xlsx::CellError) -> CellError {
 /// model (pass-through keeps the other controls).
 pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     if !cx.pkg.has(part) {
+        if cx.pkg.tolerant() {
+            cx.pkg.note_repair(part, "missing part");
+        }
         return Err(IoError::Format(format!("missing part {part}")));
     }
     let rels = cx.pkg.rels(part)?;
@@ -276,15 +279,37 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
             Ok(())
         });
         cx.pkg.put_craft(craft);
-        if let Some(e) = row_error {
-            return Err(e);
-        }
-        read.map_err(|e| match e {
-            craft_xlsx::Error::TooLarge(m) if m.contains("XML") || m.contains("node") || m.contains("nested") => {
-                IoError::Format(format!("sheet \"{name}\" is damaged ({m})"))
+        let read_result: Result<CraftSheetPart, IoError> = if let Some(e) = row_error {
+            Err(e)
+        } else {
+            read.map_err(|e| match e {
+                craft_xlsx::Error::TooLarge(m) if m.contains("XML") || m.contains("node") || m.contains("nested") => {
+                    IoError::Format(format!("sheet \"{name}\" is damaged ({m})"))
+                }
+                other => craft_error(other),
+            })
+        };
+        match read_result {
+            Ok(part) => part,
+            Err(e) if cx.pkg.tolerant() => {
+                cx.pkg.note_repair(part, &e.to_string());
+                // Retry with the streaming row reader, which keeps complete rows before the damage.
+                cx.cells = cells_before;
+                cx.report.warnings.truncate(warnings_before);
+                cx.legacy_formulas.truncate(legacy_before);
+                cx.warn(format!("sheet \"{name}\" could not be read normally ({e}); recovering its readable rows in repair mode"));
+                remaining_cells = MAX_CELLS.saturating_sub(cx.cells);
+                sheet = Sheet::new(name);
+                st = RowState::default();
+                let mut stream = cx.pkg.take_stream()?;
+                let recovered = read_sheet_streamed(&mut stream, cx, part, name, &mut sheet, &mut st, &mut remaining_cells);
+                cx.pkg.put_stream(stream);
+                let (part, cells) = recovered?;
+                total_cells = cells;
+                part
             }
-            other => craft_error(other),
-        })?
+            Err(e) => return Err(e),
+        }
     };
     if sheet_part.dropped_cells > 0 && sheet_part.dropped_cells.saturating_add(total_cells) > crate::xml::MAX_XML_NODES as u64 {
         cx.cells = cells_before;
@@ -476,14 +501,27 @@ fn read_sheet_streamed(
         };
         stream.parse_xml_streaming(part, xml::Streaming { split: &["row"], children: &[("c", usize::MAX)] }, &mut each)?
     };
-    let Some(parsed) = parsed else { return Err(IoError::Format(format!("missing part {part}"))) };
+    let Some(parsed) = parsed else {
+        if cx.pkg.tolerant() {
+            cx.pkg.note_repair(part, "missing part");
+        }
+        return Err(IoError::Format(format!("missing part {part}")));
+    };
     let (root, damaged) = match parsed {
-        Ok(streamed) => (streamed.root, None),
+        Ok(streamed) => {
+            if !streamed.repairs.is_empty() {
+                cx.pkg.note_repair(part, &streamed.repairs.join("; "));
+            }
+            (streamed.root, None)
+        }
         Err(failure) => {
             if let IoError::TooLarge(_) = &failure.error {
                 return Err(failure.error);
             }
             let damaged = failure.error.to_string();
+            if cx.pkg.tolerant() {
+                cx.pkg.note_repair(part, &damaged);
+            }
             cx.warn(format!("sheet \"{name}\" is damaged ({damaged}); kept {} rows", rows.rows));
             (El::default(), Some(damaged))
         }
@@ -1246,6 +1284,15 @@ fn read_craft_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &
     Ok(())
 }
 
+/// In repair mode, names the exact cell that was skipped so the user warning lists it, and the
+/// document counts as repaired/needing a recovery copy of its original.
+fn note_skipped_cell(cx: &mut Ctx<'_>, sheet_name: &str, pos: CellRef, what: &str) {
+    if cx.pkg.tolerant() {
+        cx.warn(format!("sheet \"{sheet_name}\" cell {} was skipped: {what}", pos.a1()));
+        cx.pkg.note_repair(&format!("cell {sheet_name}!{}", pos.a1()), what);
+    }
+}
+
 fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &craft_xlsx::Cell, pos: CellRef) {
     let style = cx.style((c.style != 0).then_some(c.style));
     // Text longer than Excel allows is kept whole, since cutting it would lose the user's data at
@@ -1261,6 +1308,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
             }
             // Past the table, or a string that lost text at the element cap and kept none.
             None => {
+                note_skipped_cell(cx, &sheet.name, pos, "missing shared string");
                 cx.warn("some cells refer to missing shared strings");
                 Value::Empty
             }
@@ -1278,12 +1326,14 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
         CraftValue::Date(d) => match parse_iso_datetime(d, cx.date_system) {
             Some(n) => Value::number(n),
             None => {
+                note_skipped_cell(cx, &sheet.name, pos, "damaged date value");
                 cx.warn("some date cells could not be read");
                 Value::Empty
             }
         },
         CraftValue::Number(n) => Value::Number(*n),
         CraftValue::Invalid(_) => {
+            note_skipped_cell(cx, &sheet.name, pos, "damaged numeric value");
             cx.warn("some numeric cells could not be read");
             Value::Empty
         }
@@ -1294,6 +1344,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
         }
         let picture = (vm as usize).checked_sub(1).and_then(|n| cx.cell_pictures.get(n)).cloned().flatten();
         if picture.is_none() {
+            note_skipped_cell(cx, &sheet.name, pos, "missing value metadata");
             cx.warn("some cells have unsupported or missing value metadata; kept their scalar fallback (cell pictures may be missing)");
         }
         picture

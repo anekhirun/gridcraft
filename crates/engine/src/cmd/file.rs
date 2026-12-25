@@ -14,10 +14,11 @@ pub use losses::{SaveLosses, save_losses, xlsx_save_losses};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "file.new", "New Workbook", ["File"], Some("Cmd+N"), "{sample?: \"budget\"|\"sales\"|\"grades\"}", always, new_workbook),
-        cmd!(noundo "file.open", "Open…", ["File"], Some("Cmd+O"), "{path} | {name, base64}, plus {password} for a password-protected workbook, {modifyPassword} for one with a password to modify (or {readOnly: true} to open it without; Save then asks for a new file), and {csvAsText?: bool} to keep every csv/tsv/txt field as text, with no number or date conversion (xlsx, xlsm, xls import, xlsb and ods data import, csv, tsv, txt, json)", always, open),
+        cmd!(noundo "file.open", "Open…", ["File"], Some("Cmd+O"), "{path} | {name, base64}, plus {password} for a password-protected workbook, {modifyPassword} for one with a password to modify (or {readOnly: true} to open it without; Save then asks for a new file), {csvAsText?: bool} to keep every csv/tsv/txt field as text, with no number or date conversion, and {tolerant?: bool} (or {repair: true}) to open a damaged .xlsx tolerantly, keeping readable cells and listing repaired or skipped parts in warnings (xlsx, xlsm, xls import, xlsb and ods data import, csv, tsv, txt, json)", always, open),
         cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?} (xlsx by default; .csv/.tsv/.json/.html/.pdf by extension) → {path, bytes, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported(s, "file.save", p, save)),
         cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path} (.xlsx, .csv, .tsv, .json, .html, or .pdf: a PDF of the active sheet) → {path, bytes, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported(s, "file.saveAs", p, save_as)),
         cmd!(query "file.saveBytes", "Encode Workbook", [], None, "{format?: xlsx|csv|tsv|json|html} → {base64, warnings?: what the format could not keep}", has_doc, |s, p| losses::reported_bytes(s, p, save_bytes)),
+        cmd!(noundo "file.recover", "Recover Unsaved Workbooks", ["File"], None, "{} → {enabled, documents: [{id, name, path, savedAt, status}], error} | {restore: id} → {index, title, warnings} | {discard: id} (desktop app only: copies of workbooks a run that ended without saving them left behind; restore opens one as a new unsaved workbook)", always, |s, p| s.recover(p)),
         cmd!(noundo "file.close", "Close", ["File"], Some("Cmd+W"), "{force?: bool, document?: bool} (closes the active window, or with `document` the workbook and all its windows; the workbook closes with its last window)", has_doc, close),
         cmd!(noundo "file.exportCsv", "Export as CSV", ["File", "Export"], None, "{path, sheet?, values?: bool} → {path, bytes}: writes the cells as displayed, like Excel's Save As CSV; `values: true` writes raw values instead (full-precision numbers, ISO 8601 dates and times, TRUE/FALSE)", has_doc, |s, p| export(s, p, "csv")),
         cmd!(noundo "file.exportHtml", "Save as Web Page", ["File", "Export"], None, "{path}", has_doc, |s, p| export(s, p, "html")),
@@ -103,6 +104,12 @@ pub struct PreparedOpen {
     content_is_xlsx: bool,
     /// Opened read-only, without its password to modify: the file it was read from.
     read_only_source: Option<String>,
+    /// Opened from a password-protected file: no recovery copy is kept.
+    from_encrypted: bool,
+    /// Opened in tolerant/repair mode and repaired or skipped at least one part.
+    repaired: bool,
+    /// The damaged file's path and bytes, kept in the recovery folder before any save can replace it.
+    repair_original: Option<(String, Vec<u8>)>,
 }
 
 /// `file.open`'s reading and preparing, for `{path}` or `{name, base64}`: it needs no session,
@@ -157,10 +164,18 @@ fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_co
         && bytes.is_empty()
         && std::path::Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
     let encrypted = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Encrypted;
-    let (mut wb, warnings) = if empty_placeholder {
-        (gridcraft_model::Workbook::new(), Vec::new())
+    let tolerant = bool_param(p, "tolerant").or_else(|| bool_param(p, "repair")).unwrap_or(false);
+    let (mut wb, warnings, repaired) = if empty_placeholder {
+        (gridcraft_model::Workbook::new(), Vec::new(), false)
     } else {
-        crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?
+        let password = str_param(p, "password");
+        let csv_as_text = bool_param(p, "csvAsText").unwrap_or(false);
+        if tolerant {
+            crate::io::open_bytes_repair(&name, &bytes, password, csv_as_text)?
+        } else {
+            let (wb, warnings) = crate::io::open_bytes_with(&name, &bytes, password, csv_as_text)?;
+            (wb, warnings, false)
+        }
     };
     // A password to modify: the right one or a read-only open, or the workbook doesn't open.
     let mut read_only = false;
@@ -217,21 +232,37 @@ fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_co
     // the first edit or manual recalculation.
     // A read-only open keeps where it came from, which Save must not replace.
     let read_only_source = str_param(p, "path").filter(|_| read_only).map(str::to_string);
-    Ok(PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source })
+    let repair_original = if repaired { path.clone().map(|original| (original, bytes)) } else { None };
+    Ok(PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source, from_encrypted: encrypted, repaired, repair_original })
 }
 
 /// Adds a prepared workbook to the session: the rest of `file.open`, and its result.
 fn finish_open(s: &mut Session, prepared: PreparedOpen) -> Result<Json> {
-    let PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source } = prepared;
+    let PreparedOpen { wb, calc, warnings, path, title, content_is_xlsx, read_only_source, from_encrypted, repaired, repair_original } = prepared;
+    let mut warnings = warnings;
+    // Keep a damaged workbook's original bytes before any later save can replace the user's file.
+    let backup_id = if let Some((original_path, bytes)) = repair_original {
+        let name = std::path::Path::new(&original_path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Book.xlsx");
+        let id = s.preserve_repair_source(name, Some(&original_path), &bytes);
+        if id.is_some() {
+            warnings.push(format!("The damaged original file '{name}' was kept in the recovery folder before any save can replace it."));
+        } else {
+            warnings.push(format!(
+                "The damaged original file '{name}' could not be kept in the recovery folder (recovery is off in this session); keep a copy before saving over it."
+            ));
+        }
+        id
+    } else {
+        None
+    };
     // Replace an untouched blank Book1 like Excel does.
-    if s.documents().len() == 1
-        && s.active().is_some_and(|d| d.path.is_none() && !d.is_dirty() && d.undo.is_empty() && d.wb.sheets.iter().all(|sh| sh.cells.is_empty()))
-    {
+    if s.only_untouched_blank() {
         s.close_document(0);
     }
     // Someone else may have made the file: its active content asks before it runs.
     let mut doc = DocState::with_calc(wb, calc, path, title, crate::Trust::FromFile);
     doc.read_only_source = read_only_source;
+    doc.from_encrypted = from_encrypted;
     if content_is_xlsx {
         doc.content_kind = Some(crate::io::FileKind::Xlsx);
     }
@@ -246,9 +277,14 @@ fn finish_open(s: &mut Session, prepared: PreparedOpen) -> Result<Json> {
         s.ui_requests.push(crate::UiRequest::Message(message));
     }
     let d = s.doc()?;
-    Ok(
-        json!({"index": i, "title": d.display_title(), "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "warnings": warnings}),
-    )
+    Ok(json!({
+        "index": i,
+        "title": d.display_title(),
+        "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+        "warnings": warnings,
+        "repaired": repaired,
+        "repairBackup": backup_id
+    }))
 }
 
 /// Whether two paths name one file, whatever their spelling (`./book.xlsx`, a symlink).
@@ -307,6 +343,8 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     if distinct_notice {
         s.ui_requests.push(crate::UiRequest::Message(DISTINCT_COUNT_NOTICE.into()));
     }
+    // Saving removes this workbook's crash-recovery copy now, not only at the next frame.
+    s.flush_recovery();
     Ok(json!({"path": path, "bytes": bytes.len()}))
 }
 
@@ -373,6 +411,7 @@ fn close(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let i = s.active_index();
     s.close_document(i);
+    s.flush_recovery();
     Ok(json!({"closed": true}))
 }
 

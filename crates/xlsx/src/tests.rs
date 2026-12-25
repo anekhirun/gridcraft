@@ -44,6 +44,7 @@ mod slicer_roundtrip;
 mod smooth_roundtrip;
 mod table_styles;
 mod tablefilter;
+mod tolerant;
 mod trendline_roundtrip;
 mod x14_cf;
 mod xls_dv_tests;

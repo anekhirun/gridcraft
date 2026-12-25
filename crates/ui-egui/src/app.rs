@@ -103,6 +103,7 @@ impl SheetApp {
             macros: macro_ui::MacroUi::default(),
             started: now_ms(),
             allow_close: false,
+            recovery_offered: false,
             window_controls: false,
             viewport_commands: Vec::new(),
             bring_forward: false,
@@ -178,6 +179,7 @@ impl SheetApp {
         // Files read asynchronously (web file picker, dropped files).
         self.poll_async_opens();
         self.autosave(ctx);
+        self.keep_recovery_copies(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_opening(ctx);
         self.update_title(ctx);

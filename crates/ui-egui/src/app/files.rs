@@ -26,6 +26,20 @@ impl SheetApp {
         self.after_engine();
     }
 
+    /// File › Open › Open and Repair…: opens a damaged workbook in tolerant/repair mode, keeping
+    /// every readable cell and showing a warning that lists repaired or skipped parts.
+    pub fn open_path_repair(&mut self, path: &str) {
+        match self.run("file.open", json!({"path": path, "repair": true})) {
+            Ok(r) => self.after_open(Some(path), &r),
+            Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => self.open_dialog("openPassword", json!({"path": path, "repair": true})),
+            Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
+                self.open_dialog("openPassword", json!({"path": path, "modify": true, "repair": true}))
+            }
+            Err(e) => self.message = Some(("GridCraft".into(), clean_error(&e))),
+        }
+        self.after_engine();
+    }
+
     /// What follows a successful `file.open`: the workbook shows (not the Backstage), the Recent
     /// list (for a file on disk) and the open warnings notice. Shared by File › Open, the
     /// password dialog and the control channel.
@@ -197,6 +211,22 @@ impl SheetApp {
         }
     }
 
+    /// Recovery copies of unsaved workbooks (the desktop app turns them on; see
+    /// `gridcraft_engine::recovery`): written from `logic`, so a hidden window still keeps them.
+    /// Once the copies an earlier run left are known, File › Open shows them, unless a file was
+    /// opened or work has already started (only an untouched blank Book1 is open).
+    pub(super) fn keep_recovery_copies(&mut self, ctx: &egui::Context) {
+        if let Some(wait) = self.session.recovery_tick() {
+            ctx.request_repaint_after(wait);
+        }
+        if !self.recovery_offered && self.session.recovery_ready() {
+            self.recovery_offered = true;
+            if !self.session.recovery_copies().is_empty() && self.session.only_untouched_blank() {
+                self.open_backstage(crate::backstage::Page::Open);
+            }
+        }
+    }
+
     /// Flip AutoSave (title-bar switch / Options ▸ Save). Persisted with the other UI
     /// preferences, so it stays as the user left it across restarts (#1901).
     pub fn toggle_autosave(&mut self) {
@@ -207,6 +237,55 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_copies_open_the_recovery_list_once_at_startup() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gridcraft-ui-recovery-{}-{nonce}", std::process::id()));
+        let id = "0123456789abcdef0123456789abcdef";
+        let record = root.join(id);
+        std::fs::create_dir_all(&record).unwrap();
+        let bytes = gridcraft_xlsx::write_xlsx(&gridcraft_engine::model::Workbook::new()).unwrap();
+        std::fs::write(record.join("copy.xlsx"), &bytes).unwrap();
+        std::fs::write(record.join("info.json"), br#"{"name":"Book1","path":null,"savedAt":1700000000,"status":"unsaved"}"#).unwrap();
+
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        session.enable_recovery(root.clone()).unwrap();
+        for _ in 0..200 {
+            session.recovery_tick();
+            if session.recovery_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(session.recovery_ready());
+        assert_eq!(session.recovery_copies().len(), 1);
+        let mut app = SheetApp::new(session, Default::default());
+        let ctx = egui::Context::default();
+        app.keep_recovery_copies(&ctx);
+        assert!(app.recovery_offered);
+        assert_eq!(app.backstage.as_ref().map(|b| b.page), Some(crate::backstage::Page::Open));
+        // The recovery list is only opened automatically once.
+        app.backstage = None;
+        app.keep_recovery_copies(&ctx);
+        assert!(app.backstage.is_none());
+
+        // Every new recovery UI string has a Thai translation (not left in English).
+        for key in [
+            "Recover Unsaved Workbooks",
+            "GridCraft kept these workbooks when it closed without saving them. Restore opens a copy; save it to keep it.",
+            "Discard this copy? This can't be undone.",
+            "Restore",
+            "Discard",
+        ] {
+            let shown = crate::i18n::Language::Th.tr(key);
+            assert_ne!(shown, key, "missing Thai translation for {key:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn google_sheets_warning_uses_the_regular_file_open_notice() {

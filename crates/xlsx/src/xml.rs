@@ -347,6 +347,8 @@ pub struct Streamed {
     pub root: El,
     pub dropped: u64,
     pub unlisted: u64,
+    /// Tolerant reads only: what had to be repaired (for example closed unclosed tags).
+    pub repairs: Vec<String>,
 }
 
 /// A streamed parse that failed part-way, with what it had dropped until then, so the caller can
@@ -408,12 +410,41 @@ pub fn parse_streaming(xml: &[u8], how: Streaming<'_>, cb: &mut dyn FnMut(El) ->
     parse_bufread(std::io::Cursor::new(data.as_ref()), how, cb)
 }
 
+/// Parses a part tolerantly: unclosed tags are closed and a fatal markup error keeps everything
+/// read before it. Returns the tree and any repairs made. A strict parse never repairs.
+pub fn parse_tolerant(xml: &[u8]) -> Result<(El, Vec<String>), IoError> {
+    let data = to_utf8(xml);
+    match parse_bufread_mode(std::io::Cursor::new(data.as_ref()), Streaming { split: &[], children: &[] }, &mut |_| Ok(()), true) {
+        Ok(s) => Ok((s.root, s.repairs)),
+        Err(f) => Err(f.error),
+    }
+}
+
 /// Parses XML from a buffered reader (a zip inflate stream). UTF-8, with an optional BOM.
 /// UTF-16 is not detected here: callers that see a UTF-16 BOM decode it first.
 pub(crate) fn parse_bufread<R: BufRead>(
+    read: R,
+    how: Streaming<'_>,
+    cb: &mut dyn FnMut(El) -> Result<(), IoError>,
+) -> Result<Streamed, StreamFailure> {
+    parse_bufread_mode(read, how, cb, false)
+}
+
+/// Tolerant variant used by the repair reader: a malformed event stops the event stream but the
+/// elements read before it are still finished and returned with the repair notes.
+pub(crate) fn parse_bufread_tolerant<R: BufRead>(
+    read: R,
+    how: Streaming<'_>,
+    cb: &mut dyn FnMut(El) -> Result<(), IoError>,
+) -> Result<Streamed, StreamFailure> {
+    parse_bufread_mode(read, how, cb, true)
+}
+
+fn parse_bufread_mode<R: BufRead>(
     mut read: R,
     how: Streaming<'_>,
     cb: &mut dyn FnMut(El) -> Result<(), IoError>,
+    tolerant: bool,
 ) -> Result<Streamed, StreamFailure> {
     let bom = match read.fill_buf() {
         Ok(buf) => buf.starts_with(&[0xEF, 0xBB, 0xBF]),
@@ -423,8 +454,8 @@ pub(crate) fn parse_bufread<R: BufRead>(
         read.consume(3);
     }
     let mut tally = Tally::default();
-    match stream(read, how, cb, &mut tally) {
-        Ok(root) => Ok(Streamed { root, dropped: tally.dropped, unlisted: tally.unlisted }),
+    match stream(read, how, cb, &mut tally, tolerant) {
+        Ok((root, repairs)) => Ok(Streamed { root, dropped: tally.dropped, unlisted: tally.unlisted, repairs }),
         Err(error) => Err(StreamFailure { error, dropped: tally.dropped, unlisted: tally.unlisted }),
     }
 }
@@ -451,7 +482,13 @@ fn is_streamed(how: Streaming<'_>, ancestors: usize, name: &str) -> bool {
     (1..=2).contains(&ancestors) && how.split.iter().any(|s| s.bytes().eq(name.bytes()))
 }
 
-fn stream<R: BufRead>(read: R, how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Result<(), IoError>, tally: &mut Tally) -> Result<El, IoError> {
+fn stream<R: BufRead>(
+    read: R,
+    how: Streaming<'_>,
+    cb: &mut dyn FnMut(El) -> Result<(), IoError>,
+    tally: &mut Tally,
+    tolerant: bool,
+) -> Result<(El, Vec<String>), IoError> {
     // UTF-8 only. `parse_streaming` decodes UTF-16 first; a zip stream skips a UTF-8 BOM in
     // `parse_bufread` and refuses a UTF-16 part before it gets here.
     let mut reader = Reader::from_reader(read);
@@ -466,6 +503,7 @@ fn stream<R: BufRead>(read: R, how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Res
     let mut stack: Vec<El> = Vec::new();
     let mut root: Option<El> = None;
     let mut buf = Vec::new();
+    let mut repairs: Vec<String> = Vec::new();
     // Attach a finished element to its parent (or emit it / make it the root).
     fn finish(
         stack: &mut [El],
@@ -615,7 +653,16 @@ fn stream<R: BufRead>(read: R, how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Res
         Some(count)
     }
     loop {
-        let ev = reader.read_event_into(&mut buf).map_err(|e| xml_event_error(&e, reader.buffer_position()))?;
+        let ev = match reader.read_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(e) => {
+                if tolerant {
+                    repairs.push(format!("{} (repaired by keeping the XML before the error)", xml_event_error(&e, reader.buffer_position())));
+                    break;
+                }
+                return Err(xml_event_error(&e, reader.buffer_position()));
+            }
+        };
         match ev {
             Event::Start(e) => {
                 if stack.len() >= MAX_DEPTH {
@@ -674,6 +721,9 @@ fn stream<R: BufRead>(read: R, how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Res
         buf.clear();
     }
     // Unclosed elements (truncated part): close them so we keep what we have.
+    if tolerant && !stack.is_empty() {
+        repairs.push(format!("{} unclosed element(s) were closed", stack.len()));
+    }
     while let Some(el) = stack.pop() {
         let opened = tally.kept_at_start.pop();
         if let Some((_, Some(true))) = opened {
@@ -681,7 +731,7 @@ fn stream<R: BufRead>(read: R, how: Streaming<'_>, cb: &mut dyn FnMut(El) -> Res
         }
         finish(&mut stack, &mut root, el, how, cb, tally, opened)?;
     }
-    root.ok_or_else(|| IoError::Xml("no root element".into()))
+    root.map(|root| (root, repairs)).ok_or_else(|| IoError::Xml("no root element".into()))
 }
 
 // ---------------------------------------------------------------- writing helpers

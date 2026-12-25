@@ -792,6 +792,38 @@ fn failed_save_leaves_no_temporary_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A failure after the temporary file was partly written leaves the previous workbook whole,
+/// removes the temp file, and the old workbook still opens with its original cell values.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn injected_write_failure_keeps_the_previous_workbook_openable() {
+    use gridcraft_core::{CellRef, Value};
+
+    let fixture = save_fixture("injected-failure");
+    let dest = fixture.path().join("Book1.xlsx");
+    let a1 = CellRef::parse("A1").unwrap();
+    let mut before = Workbook::new();
+    before.sheet_mut(0).unwrap().set_value(a1, Value::Number(7.0));
+    let old_bytes = save_bytes(&before, dest.to_str().unwrap()).unwrap();
+    write_file(dest.to_str().unwrap(), &old_bytes).unwrap();
+
+    let mut after = Workbook::new();
+    after.sheet_mut(0).unwrap().set_value(a1, Value::Number(99.0));
+    let new_bytes = save_bytes(&after, dest.to_str().unwrap()).unwrap();
+    inject_atomic_write_failure(Some(new_bytes.len() / 2));
+    let err = write_file(dest.to_str().unwrap(), &new_bytes).unwrap_err().to_string();
+    inject_atomic_write_failure(None);
+    assert!(err.contains("injected save failure"), "{err}");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), old_bytes, "the old workbook is untouched");
+    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1, "no temporary file is left");
+    let (opened, _) = open_bytes("Book1.xlsx", &std::fs::read(&dest).unwrap()).unwrap();
+    assert_eq!(opened.sheet(0).unwrap().value(a1), Value::Number(7.0));
+    // An ordinary save after the failure still replaces the file.
+    write_file(dest.to_str().unwrap(), &new_bytes).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), new_bytes);
+}
+
 /// A save replaces an existing workbook with exactly the new bytes, and a save into a folder
 /// that doesn't exist fails without creating anything. The flush to disk before the rename is
 /// not covered: a power loss can't be simulated in a unit test.

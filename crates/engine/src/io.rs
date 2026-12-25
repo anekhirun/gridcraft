@@ -81,10 +81,27 @@ pub fn open_bytes_with_password(name: &str, bytes: &[u8], password: Option<&str>
 /// the text it holds, with no number, date or boolean conversion (identifiers such as GTINs, SKUs
 /// and ZIP codes survive). It does not apply to other formats.
 pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
+    open_bytes_with_mode(name, bytes, password, csv_as_text, false).map(|(wb, warnings, _)| (wb, warnings))
+}
+
+/// Opens a workbook in the tolerant/repair mode for damaged package XML: readable cells and
+/// sheets are kept, skipped or repaired parts are listed in `warnings`, and the third result is
+/// true when damage was found and repair was needed (so callers can keep the original bytes).
+pub fn open_bytes_repair(name: &str, bytes: &[u8], password: Option<&str>, csv_as_text: bool) -> Result<(Workbook, Vec<String>, bool)> {
+    open_bytes_with_mode(name, bytes, password, csv_as_text, true)
+}
+
+fn open_bytes_with_mode(
+    name: &str,
+    bytes: &[u8],
+    password: Option<&str>,
+    csv_as_text: bool,
+    tolerant: bool,
+) -> Result<(Workbook, Vec<String>, bool)> {
     if gridcraft_xlsx::sniff(bytes) != gridcraft_xlsx::Format::Encrypted {
-        let (mut wb, warnings) = open_plain(name, bytes, csv_as_text)?;
+        let (mut wb, warnings, repaired) = open_plain_mode(name, bytes, csv_as_text, tolerant)?;
         fit_imported_rows(&mut wb);
-        return Ok((wb, warnings));
+        return Ok((wb, warnings, repaired));
     }
     // A scheme no password opens is said straight away, rather than after asking for one.
     let decrypt_error = |e: gridcraft_xlsx::DecryptError| EngineError::Other(decrypt_message(name, e));
@@ -96,10 +113,10 @@ pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>, csv_as_
     if gridcraft_xlsx::sniff(&plain) == gridcraft_xlsx::Format::Encrypted {
         return Err(EngineError::Other(format!("We can't open '{name}': the encrypted file is damaged (it holds another encrypted file).")));
     }
-    let (mut wb, mut warnings) = open_plain(name, &plain, csv_as_text)?;
+    let (mut wb, mut warnings, repaired) = open_plain_mode(name, &plain, csv_as_text, tolerant)?;
     fit_imported_rows(&mut wb);
     warnings.insert(0, DECRYPTED_NOTICE.into());
-    Ok((wb, warnings))
+    Ok((wb, warnings, repaired))
 }
 
 /// Excel auto-fits rows to their tallest font when opening a file: rows without a user-set
@@ -145,14 +162,14 @@ fn decrypt_message(name: &str, e: gridcraft_xlsx::DecryptError) -> String {
 /// Parses bytes that aren't encrypted, then takes the workbook's macros, and the button actions
 /// xlsx has no place for, out of their hidden names, and adopts the Python cells they hold (see
 /// [`adopt_python`]) within the limits of [`enforce_python_limits`].
-fn open_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
-    let (mut wb, mut warnings) = read_plain(name, bytes, csv_as_text)?;
+fn open_plain_mode(name: &str, bytes: &[u8], csv_as_text: bool, tolerant: bool) -> Result<(Workbook, Vec<String>, bool)> {
+    let (mut wb, mut warnings, repaired) = read_plain_mode(name, bytes, csv_as_text, tolerant)?;
     warnings.extend(crate::macros::load(&mut wb));
     crate::cmd::controls::load_action_names(&mut wb);
     warnings.extend(adopt_python(&mut wb));
     warnings.extend(enforce_python_limits(&mut wb));
     crate::cmd::data::migrate_loaded_autofilters(&mut wb);
-    Ok((wb, warnings))
+    Ok((wb, warnings, repaired))
 }
 
 /// The most result cells [`adopt_python`] rebuilds from a file's cached spills, over all its
@@ -314,13 +331,13 @@ fn drop_damaged_values(wb: &mut Workbook) -> Vec<String> {
 }
 
 /// Parses bytes that aren't encrypted, as they are.
-fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
+fn read_plain_mode(name: &str, bytes: &[u8], csv_as_text: bool, tolerant: bool) -> Result<(Workbook, Vec<String>, bool)> {
     let kind = FileKind::from_path(name);
     let sniffed = gridcraft_xlsx::sniff(bytes);
     if sniffed == gridcraft_xlsx::Format::Xls {
         let (wb, report) =
             gridcraft_xlsx::read_xls_with(bytes, XLSX_FUNCTIONS).map_err(|e| EngineError::Other(format!("We can't open '{name}': {e}")))?;
-        return Ok((wb, report.warnings));
+        return Ok((wb, report.warnings, false));
     }
     if sniffed == gridcraft_xlsx::Format::LegacyBinary {
         return Err(EngineError::Other(format!(
@@ -339,26 +356,32 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
     if let Some(import) = import {
         let read = if import == FileKind::Ods { gridcraft_xlsx::read_ods } else { gridcraft_xlsx::read_xlsb };
         let (wb, report) = read(bytes).map_err(|e| EngineError::Other(format!("We can't import '{name}': {e}")))?;
-        return Ok((wb, report.warnings));
+        return Ok((wb, report.warnings, false));
     }
     // Text named `.xlsx` is read as text.
     if sniffed == gridcraft_xlsx::Format::Xlsx || (kind == Some(FileKind::Xlsx) && sniffed != gridcraft_xlsx::Format::Csv) {
         // Google Sheets' export wrapper is read as the formula inside when GridCraft calculates it (#2871).
-        let (wb, report) = gridcraft_xlsx::read_xlsx_with(bytes, (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool))
-            .map_err(|e| {
-                EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
-                    // `oversized_part` flags anything over the kept-part cap. Shared strings stream
-                    // further, so a TooLarge from another limit must not be described as that cap.
-                    (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) if size > part_byte_cap(&part) => {
-                        part_too_large_message(name, &part, size)
-                    }
-                    _ => format!("We can't open '{name}': {e}"),
-                })
-            })?;
-        return Ok((wb, report.warnings));
+        let result = if tolerant {
+            gridcraft_xlsx::read_xlsx_tolerant_with(bytes, (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool))
+        } else {
+            gridcraft_xlsx::read_xlsx_with(bytes, (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool))
+        }
+        .map_err(|e| {
+            EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
+                // `oversized_part` flags anything over the kept-part cap. Shared strings stream
+                // further, so a TooLarge from another limit must not be described as that cap.
+                (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) if size > part_byte_cap(&part) => {
+                    part_too_large_message(name, &part, size)
+                }
+                _ => format!("We can't open '{name}': {e}"),
+            })
+        })?;
+        let (wb, report) = result;
+        let repaired = !report.repairs.is_empty();
+        return Ok((wb, report.warnings, repaired));
     }
     if let Some(read) = read_html_table(name, kind, bytes, csv_as_text) {
-        return read;
+        return read.map(|(wb, warnings)| (wb, warnings, false));
     }
     match kind {
         Some(FileKind::Json) => {
@@ -391,12 +414,12 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             }
             warnings.extend(drop_damaged_values(&mut wb));
             normalize_json_calculation_settings(name, &mut wb.calc, &mut warnings);
-            Ok((wb, warnings))
+            Ok((wb, warnings, false))
         }
         Some(FileKind::Sylk) => {
             let (mut wb, warnings) = sylk::read(name, bytes)?;
             rename_first_sheet(&mut wb, name);
-            Ok((wb, warnings))
+            Ok((wb, warnings, false))
         }
         Some(FileKind::Tsv) => {
             let opts = gridcraft_xlsx::CsvOptions { delimiter: b'\t', parse_values: !csv_as_text, ..Default::default() };
@@ -404,7 +427,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             // Tab is what makes it a .tsv/.txt; saved as .csv it gets the CSV default.
             wb.csv_delimiter = None;
             rename_first_sheet(&mut wb, name);
-            Ok((wb, report.warnings))
+            Ok((wb, report.warnings, false))
         }
         _ => {
             let opts = gridcraft_xlsx::CsvOptions { delimiter: 0, parse_values: !csv_as_text, ..Default::default() };
@@ -421,7 +444,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             if kind == Some(FileKind::Xlsx) {
                 warnings.insert(0, format!("'{name}' isn't a valid .xlsx package (it is not a ZIP file), so it was read as plain text."));
             }
-            Ok((wb, warnings))
+            Ok((wb, warnings, false))
         }
     }
 }
@@ -1171,6 +1194,17 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     atomic_write(&dir, &name, bytes, metadata).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// Tests make the next write to the temporary save file fail after this many bytes.
+    static ATOMIC_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn inject_atomic_write_failure(after: Option<usize>) {
+    ATOMIC_FAIL_AFTER.with(|cell| cell.set(after));
+}
+
 /// Each save owns an exclusively created, unpredictable temporary name. A stale temporary
 /// file never blocks a later save; creation, cleanup and rename stay on the pinned directory.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1245,10 +1279,33 @@ fn atomic_write(
         let _ = file.set_permissions(p);
     }
     // Flush before rename, preserving the unsupported-filesystem fallback.
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_all().or_else(|e| if full_sync_unsupported(&e) { Ok(()) } else { Err(e) }));
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let fail_after = ATOMIC_FAIL_AFTER.with(|cell| cell.get());
+    #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+    let fail_after: Option<usize> = None;
+    let written = if let Some(limit) = fail_after {
+        let mut result = Ok(());
+        let mut written = 0usize;
+        for chunk in bytes.chunks(4096) {
+            let room = limit.saturating_sub(written);
+            let take = chunk.len().min(room);
+            if take > 0 {
+                result = file.write_all(&chunk[..take]);
+                if result.is_err() {
+                    break;
+                }
+                written += take;
+            }
+            if take < chunk.len() {
+                result = Err(std::io::Error::other("injected save failure"));
+                break;
+            }
+        }
+        result.and_then(|()| file.flush())
+    } else {
+        file.write_all(bytes).and_then(|()| file.flush())
+    };
+    let result = written.and_then(|()| file.sync_all().or_else(|e| if full_sync_unsupported(&e) { Ok(()) } else { Err(e) }));
     // Close before rename, including on Windows; no other attempt ever owns this name.
     drop(file);
     let result = result.and_then(|()| dir.rename(&tmp, dir, name));

@@ -68,6 +68,8 @@ pub(crate) struct StreamZip<'a> {
     names: HashMap<String, usize>,
     /// Decompressed bytes of parts that were streamed and discarded.
     streamed: u64,
+    /// Tolerant/repair read: malformed streaming XML keeps what it read.
+    tolerant: bool,
 }
 
 pub struct Package<'a> {
@@ -80,6 +82,10 @@ pub struct Package<'a> {
     stream: Option<StreamZip<'a>>,
     /// The archive bytes, for questions only the zip directory can answer (a part's size).
     bytes: &'a [u8],
+    /// Tolerant/repair read: malformed XML keeps what was read and is listed in `repairs`.
+    tolerant: bool,
+    /// Parts repaired or skipped during a tolerant read.
+    repairs: Vec<String>,
 }
 
 /// A relationship.
@@ -120,6 +126,15 @@ pub(crate) fn craft_error(e: craft_xlsx::Error) -> IoError {
 
 impl<'a> Package<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Package<'a>, IoError> {
+        Self::open_mode(bytes, false)
+    }
+
+    /// Opens a package for a tolerant/repair read.
+    pub fn open_tolerant(bytes: &'a [u8]) -> Result<Package<'a>, IoError> {
+        Self::open_mode(bytes, true)
+    }
+
+    fn open_mode(bytes: &'a [u8], tolerant: bool) -> Result<Package<'a>, IoError> {
         let opc = craft_opc::LazyPackage::open(bytes, &LIMITS).map_err(error)?;
         let craft = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default()).map_err(craft_error)?;
         let stream = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| IoError::Zip(e.to_string()))?;
@@ -132,7 +147,30 @@ impl<'a> Package<'a> {
                 stream_names.entry(normalize(n.as_ref())).or_insert(i);
             }
         }
-        Ok(Package { opc, craft: Some(craft), stream: Some(StreamZip { archive: stream, names: stream_names, streamed: 0 }), bytes })
+        Ok(Package {
+            opc,
+            craft: Some(craft),
+            stream: Some(StreamZip { archive: stream, names: stream_names, streamed: 0, tolerant }),
+            bytes,
+            tolerant,
+            repairs: Vec::new(),
+        })
+    }
+
+    pub(crate) fn tolerant(&self) -> bool {
+        self.tolerant
+    }
+
+    /// The repairs noted while reading XML parts, taken by the caller that reports them.
+    pub(crate) fn take_repairs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.repairs)
+    }
+
+    pub(crate) fn note_repair(&mut self, part: &str, note: &str) {
+        let entry = if note.is_empty() { part.to_string() } else { format!("{part} ({note})") };
+        if !self.repairs.contains(&entry) {
+            self.repairs.push(entry);
+        }
     }
 
     pub(crate) fn craft_mut(&mut self) -> Result<&mut craft_xlsx::Package<'a>, IoError> {
@@ -159,8 +197,7 @@ impl<'a> Package<'a> {
         self.stream = Some(stream);
     }
 
-    /// Every part's (normalized) name, sorted.
-    #[cfg(test)]
+    /// Every part's (normalized) name.
     pub fn names(&self) -> Vec<String> {
         self.opc.names().into_iter().map(str::to_string).collect()
     }
@@ -206,7 +243,17 @@ impl<'a> Package<'a> {
     /// Reads and parses a part, returning the bytes it was parsed from (the caller that must not
     /// read the part again keeps them, e.g. for the data model's declaration).
     pub fn read_xml_with_source(&mut self, part: &str) -> Result<Option<(El, Vec<u8>)>, IoError> {
-        self.read(part)?.map(|bytes| xml::parse(&bytes).map(|xml| (xml, bytes)).map_err(|e| prefix(part, e))).transpose()
+        let Some(bytes) = self.read(part)? else { return Ok(None) };
+        if self.tolerant {
+            let (xml, repairs) = xml::parse_tolerant(&bytes).map_err(|e| prefix(part, e))?;
+            if !repairs.is_empty() {
+                self.note_repair(part, &repairs.join("; "));
+            }
+            Ok(Some((xml, bytes)))
+        } else {
+            let xml = xml::parse(&bytes).map_err(|e| prefix(part, e))?;
+            Ok(Some((xml, bytes)))
+        }
     }
 
     /// Parses a part from the inflate stream. Elements named by `how` are handed to `cb` and not
@@ -229,7 +276,15 @@ impl<'a> Package<'a> {
     /// Relationships of a part (`xl/workbook.xml` → `xl/_rels/workbook.xml.rels`). Missing or
     /// broken rels parts give an empty list.
     pub fn rels(&mut self, part: &str) -> Result<Vec<Rel>, IoError> {
-        let rels = self.opc.rels(part).map_err(error)?;
+        let rels = match self.opc.rels(part) {
+            Ok(rels) => rels,
+            Err(e) if self.tolerant => {
+                let note = error(e).to_string();
+                self.note_repair(&format!("{part} relationships"), &note);
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(error(e)),
+        };
         Ok(rels
             .list
             .into_iter()
@@ -287,10 +342,16 @@ impl<'a> StreamZip<'a> {
                     Ok(_) => {
                         let utf8 = xml::to_utf8(&buf).into_owned();
                         drop(buf);
-                        streamed_or_limit(xml::parse_bufread(Cursor::new(utf8), how, cb))
+                        if self.tolerant {
+                            streamed_or_limit(xml::parse_bufread_tolerant(Cursor::new(utf8), how, cb))
+                        } else {
+                            streamed_or_limit(xml::parse_bufread(Cursor::new(utf8), how, cb))
+                        }
                     }
                     Err(e) => Err(map_stream_io(part, e)),
                 }
+            } else if self.tolerant {
+                streamed_or_limit(xml::parse_bufread_tolerant(&mut limited, how, cb))
             } else {
                 streamed_or_limit(xml::parse_bufread(&mut limited, how, cb))
             };

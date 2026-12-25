@@ -1399,6 +1399,14 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "{count} engine commands are available. See docs/mcp.md and docs/control-protocol.md." => {
             "มีคำสั่งเครื่องยนต์ {count} คำสั่ง ดู docs/mcp.md และ docs/control-protocol.md"
         }
+        "Recover Unsaved Workbooks" => "กู้คืนสมุดงานที่ยังไม่ได้บันทึก",
+        "GridCraft kept these workbooks when it closed without saving them. Restore opens a copy; save it to keep it." => {
+            "GridCraft เก็บสมุดงานเหล่านี้ไว้เมื่อปิดโดยไม่ได้บันทึก กู้คืนจะเปิดสำเนาขึ้นมา บันทึกเพื่อเก็บไว้"
+        }
+        "Discard this copy? This can't be undone." => "ทิ้งสำเนานี้หรือไม่? การกระทำนี้ย้อนกลับไม่ได้",
+        "Restore" => "กู้คืน",
+        "Discard" => "ทิ้ง",
+        "Open and Repair…" => "เปิดและซ่อมแซม…",
         _ => return None,
     })
 }

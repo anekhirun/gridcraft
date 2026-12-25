@@ -177,11 +177,17 @@ impl Ctx<'_> {
         match read {
             Ok(Some(e)) => Ok(Some(e)),
             Ok(None) => {
+                if self.pkg.tolerant() {
+                    self.pkg.note_repair(part, "missing part");
+                }
                 self.warn(format!("missing part {part}"));
                 Ok(None)
             }
             Err(IoError::TooLarge(m)) => Err(IoError::TooLarge(m)),
             Err(e) => {
+                if self.pkg.tolerant() {
+                    self.pkg.note_repair(part, &e.to_string());
+                }
                 self.warn(format!("skipped {part}: {e}"));
                 Ok(None)
             }
@@ -272,12 +278,23 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
             Ok(())
         })?;
         let Some(parsed) = parsed else {
+            if cx.pkg.tolerant() {
+                cx.pkg.note_repair(&r.target, "missing part");
+            }
             cx.warn(format!("missing part {}", r.target));
             return Ok(());
         };
         let (dropped_elements, ignored) = match parsed {
-            Ok(s) => (s.dropped, s.unlisted),
+            Ok(s) => {
+                if !s.repairs.is_empty() {
+                    cx.pkg.note_repair(&r.target, &s.repairs.join("; "));
+                }
+                (s.dropped, s.unlisted)
+            }
             Err(f) => {
+                if cx.pkg.tolerant() {
+                    cx.pkg.note_repair(&r.target, &f.error.to_string());
+                }
                 cx.warn(format!("shared strings are damaged ({}); kept {} strings", f.error, sst.len()));
                 (f.dropped, f.unlisted)
             }
@@ -378,12 +395,64 @@ fn workbook_xml(pkg: &mut Package<'_>, part: &str) -> Result<(El, Vec<u8>, Optio
             }
         }
     };
-    let xml = xml::parse(&bytes).map_err(|e| crate::package::prefix(part, e))?;
+    let (xml, repairs) = if pkg.tolerant() {
+        xml::parse_tolerant(&bytes).map_err(|e| crate::package::prefix(part, e))?
+    } else {
+        (xml::parse(&bytes).map_err(|e| crate::package::prefix(part, e))?, Vec::new())
+    };
+    if !repairs.is_empty() {
+        pkg.note_repair(part, &repairs.join("; "));
+    }
     if xml.name != "workbook" {
         return Err(IoError::Format(format!("unexpected root element <{}> in workbook part", xml.name)));
     }
     let ref_syntax = crate::extlist::libreoffice_ref_syntax(&xml, &bytes);
     Ok((xml, bytes, ref_syntax))
+}
+
+/// A damaged workbook part can lose its `<sheets>` list. Rebuild it from the workbook's worksheet
+/// relationships, or from the package's worksheet parts when those are missing too, so the
+/// readable sheets still open in repair mode.
+fn ensure_tolerant_sheets(cx: &mut Ctx<'_>, wb_xml: &mut El, wb_rels: &mut Vec<Rel>) {
+    if wb_xml.child("sheets").is_some_and(|s| s.kids("sheet").next().is_some()) {
+        return;
+    }
+    let mut sheet_nodes = Vec::new();
+    let mut n = 0usize;
+    for rel in wb_rels.iter().filter(|r| r.kind == "worksheet" && !r.external) {
+        n += 1;
+        let stem = std::path::Path::new(&rel.target).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Sheet");
+        sheet_nodes.push(El {
+            name: "sheet".into(),
+            attrs: vec![("name".into(), stem.to_string()), ("sheetId".into(), n.to_string()), ("id".into(), rel.id.clone())],
+            ..Default::default()
+        });
+    }
+    if sheet_nodes.is_empty() {
+        let mut names = cx.pkg.names();
+        names.sort();
+        for part in names {
+            let lower = part.to_ascii_lowercase();
+            if !(lower.starts_with("xl/worksheets/") && lower.ends_with(".xml")) {
+                continue;
+            }
+            n += 1;
+            let id = format!("rIdRepair{n}");
+            let stem = std::path::Path::new(&part).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Sheet").to_string();
+            wb_rels.push(Rel { id: id.clone(), kind: "worksheet".into(), target: part, external: false });
+            sheet_nodes.push(El {
+                name: "sheet".into(),
+                attrs: vec![("name".into(), stem), ("sheetId".into(), n.to_string()), ("id".into(), id)],
+                ..Default::default()
+            });
+        }
+    }
+    if sheet_nodes.is_empty() {
+        return;
+    }
+    cx.warn(format!("the workbook's sheet list was damaged; recovered {} worksheet(s)", sheet_nodes.len()));
+    wb_xml.children.retain(|c| c.name != "sheets");
+    wb_xml.children.push(El { name: "sheets".into(), children: sheet_nodes, ..Default::default() });
 }
 
 /// Read workbook-level settings before processing the individual sheets.
@@ -445,9 +514,91 @@ fn remember_imported_chart_tab(wb: &Workbook, active_rel: Option<&str>) {
 }
 
 pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(Workbook, ReadReport), IoError> {
+    read_xlsx_mode(bytes, opts, false)
+}
+
+/// Opens the package and, in repair mode, records the XML damage audit before any part is read.
+fn open_read_package<'a>(bytes: &'a [u8], tolerant: bool) -> Result<Package<'a>, IoError> {
+    let mut pkg = if tolerant { Package::open_tolerant(bytes)? } else { Package::open(bytes)? };
+    if tolerant {
+        for (part, issue) in crate::repair::audit_parts(bytes) {
+            pkg.note_repair(&part, &issue);
+        }
+    }
+    Ok(pkg)
+}
+
+/// Root relationships in repair mode fall back to an empty list (and the default workbook part).
+fn read_root_rels(cx: &mut Ctx<'_>, tolerant: bool) -> Result<Vec<Rel>, IoError> {
+    match cx.pkg.rels("") {
+        Ok(rels) => Ok(rels),
+        Err(e) if tolerant => {
+            cx.warn(format!("package relationships could not be read ({e}); using xl/workbook.xml"));
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads the workbook part; in repair mode a damaged part falls back to an empty root so the
+/// sheet list can be rebuilt from relationships or package names.
+fn read_workbook_part(cx: &mut Ctx<'_>, wb_part: &str, tolerant: bool) -> Result<(El, Vec<u8>, Option<IndirectReferenceSyntax>), IoError> {
+    match workbook_xml(&mut cx.pkg, wb_part) {
+        Ok(found) => Ok(found),
+        Err(e) if tolerant => {
+            cx.warn(format!("workbook part {wb_part} could not be read ({e}); rebuilding the sheet list from the package"));
+            Ok((El { name: "workbook".into(), ..Default::default() }, Vec::new(), None))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads workbook relationships and, in repair mode, ensures the sheet list is recoverable.
+fn read_workbook_rels(cx: &mut Ctx<'_>, wb_part: &str, tolerant: bool, wb_xml: &mut El) -> Result<Vec<Rel>, IoError> {
+    let mut rels = cx.pkg.rels(wb_part)?;
+    if tolerant {
+        ensure_tolerant_sheets(cx, wb_xml, &mut rels);
+    }
+    Ok(rels)
+}
+
+/// Turns collected repairs into the one leading warning the user sees on a repaired open.
+fn finish_repair_report(cx: &mut Ctx<'_>, tolerant: bool) {
+    if !tolerant {
+        return;
+    }
+    let pkg_repairs = cx.pkg.take_repairs();
+    for repair in pkg_repairs {
+        cx.report.note_repair(repair);
+    }
+    if cx.report.repairs.is_empty() {
+        return;
+    }
+    let shown = cx.report.repairs.iter().take(8).cloned().collect::<Vec<_>>().join("; ");
+    let more = if cx.report.repairs.len() > 8 { format!(" (and {} more)", cx.report.repairs.len() - 8) } else { String::new() };
+    let details: Vec<&str> = cx
+        .report
+        .warnings
+        .iter()
+        .filter(|w| {
+            let lower = w.to_ascii_lowercase();
+            ["damaged", "could not be read", "skipped", "dropped", "missing", "malformed", "unclosed"].iter().any(|needle| lower.contains(needle))
+        })
+        .take(4)
+        .map(String::as_str)
+        .collect();
+    let mut summary = format!("Opened in repair mode; repaired or skipped: {shown}{more}.");
+    if !details.is_empty() {
+        summary.push_str(" Details: ");
+        summary.push_str(&details.join(" "));
+    }
+    cx.report.warn_first(summary);
+}
+
+pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, tolerant: bool) -> Result<(Workbook, ReadReport), IoError> {
     let functions = opts.functions;
     let known_function = opts.known_function;
-    let pkg = Package::open(bytes)?;
+    let pkg = open_read_package(bytes, tolerant)?;
     let mut cx = Ctx {
         pkg,
         report: ReadReport::default(),
@@ -480,15 +631,15 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         chart_parts: vec![],
         cells: 0,
     };
-    let root_rels = cx.pkg.rels("")?;
+    let root_rels = read_root_rels(&mut cx, tolerant)?;
     let wb_part = find_rel(&root_rels, "officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "xl/workbook.xml".into());
-    let (wb_xml, wb_bytes, libreoffice_ref_syntax) = workbook_xml(&mut cx.pkg, &wb_part)?;
+    let (mut wb_xml, wb_bytes, libreoffice_ref_syntax) = read_workbook_part(&mut cx, &wb_part, tolerant)?;
     // The data model's declaration is cut from the text just read: rereading the part here would
     // be charged to the package's byte budget again, and a spent budget would drop the
     // declaration of a model the save still keeps.
     let data_model = crate::extlist::data_model_ext(&wb_bytes);
     drop(wb_bytes);
-    let wb_rels = cx.pkg.rels(&wb_part)?;
+    let wb_rels = read_workbook_rels(&mut cx, &wb_part, tolerant, &mut wb_xml)?;
     crate::slicer::read_caches(&mut cx, &wb_rels)?;
     let mut kept = crate::passthrough::KeptReader::new(&mut cx);
     cx.cell_pictures = match crate::richdata::read(&mut cx, &wb_rels) {
@@ -722,12 +873,13 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
     wb.apply_name_call_case();
     // Legacy formulas read as dynamic-array formulas with Excel's implicit `@`.
     crate::array_formula::apply_legacy(&mut wb, legacy_formulas, functions);
-    wb.styles = cx.styles;
-    wb.phonetics = cx.phonetics;
     if let Some(warning) = cx.google_sheets_fallbacks.warning() {
         // The file-open notice displays the first ordinary reader warning.
         cx.report.warn_first(warning);
     }
+    finish_repair_report(&mut cx, tolerant);
+    wb.styles = cx.styles;
+    wb.phonetics = cx.phonetics;
     Ok((wb, cx.report))
 }
 

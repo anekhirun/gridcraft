@@ -33,6 +33,7 @@ mod pivot;
 mod pivot_model;
 mod python_part;
 mod read;
+mod repair;
 mod richdata;
 mod sheet_read;
 mod sheet_write;
@@ -103,6 +104,8 @@ pub struct ReadReport {
     /// A CSV read: the text has records past a sheet's last row, or fields past its last column,
     /// which were left out.
     pub truncated: bool,
+    /// Tolerant/repair reads only: the damaged or skipped parts that were repaired or left out.
+    pub repairs: Vec<String>,
 }
 
 impl ReadReport {
@@ -121,6 +124,13 @@ impl ReadReport {
         } else {
             self.warnings.insert(0, message);
             self.warnings.truncate(Self::WARNING_LIMIT);
+        }
+    }
+
+    pub(crate) fn note_repair(&mut self, part: impl Into<String>) {
+        let part = part.into();
+        if self.repairs.len() < Self::WARNING_LIMIT && !self.repairs.contains(&part) {
+            self.repairs.push(part);
         }
     }
 }
@@ -201,6 +211,19 @@ impl<'a, F: Fn(&str) -> bool> From<&'a F> for ReadOptions<'a> {
 /// [`read_xlsx`] with caller-supplied function facts and/or Google Sheets export unwrap predicate (#2871).
 pub fn read_xlsx_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Result<(Workbook, ReadReport), IoError> {
     read::read_xlsx(bytes, opts.into())
+}
+
+/// Opens a damaged `.xlsx` package tolerantly: keeps the readable sheets and cells, repairs
+/// truncated or malformed XML where possible, and reports every repaired or skipped part in
+/// [`ReadReport::repairs`] and the warnings. A normal file reads exactly as with [`read_xlsx`]
+/// and produces no repair entries.
+pub fn read_xlsx_tolerant(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
+    read::read_xlsx_mode(bytes, ReadOptions::default(), true)
+}
+
+/// [`read_xlsx_tolerant`] with caller-supplied function facts and/or the Sheets wrapper predicate.
+pub fn read_xlsx_tolerant_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Result<(Workbook, ReadReport), IoError> {
+    read::read_xlsx_mode(bytes, opts.into(), true)
 }
 
 /// The part of a zip package that declares more than [`MAX_PART`] unpacked bytes, with that size:
