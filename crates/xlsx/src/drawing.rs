@@ -262,6 +262,10 @@ fn read_object(at: &mut ObjectAt<'_, '_>, obj: &El, anchor: Anchor, sheet: &mut 
                 cx.slicer_anchors.push((name.to_string(), anchor));
                 return Ok(None);
             }
+            if let Some(name) = gd.child("timeline").and_then(|s| s.attr("name")) {
+                cx.timeline_anchors.push((name.to_string(), anchor));
+                return Ok(None);
+            }
             if let Some(rid) = gd.child("chart").and_then(|c| c.attr("id")) {
                 let Some(rel) = rels.iter().find(|r| r.id == rid) else {
                     cx.warn(format!("a chart without its chart part was skipped ({part}, object {n})"));
@@ -874,6 +878,8 @@ pub enum Obj<'a> {
     Shape(&'a Shape),
     /// A table slicer, positioned by its anchor and bound by its Excel slicer name.
     Slicer(String, &'a Anchor),
+    /// A PivotTable timeline, positioned by its anchor and bound by its timeline name.
+    Timeline(String, &'a Anchor),
 }
 
 impl Obj<'_> {
@@ -883,6 +889,7 @@ impl Obj<'_> {
             Obj::Chart(ch, _) => ch.id,
             Obj::Shape(sh) => sh.id,
             Obj::Slicer(..) => 0,
+            Obj::Timeline(..) => 0,
         }
     }
 
@@ -892,6 +899,7 @@ impl Obj<'_> {
             Obj::Chart(ch, _) => &ch.anchor,
             Obj::Shape(sh) => &sh.anchor,
             Obj::Slicer(_, a) => a,
+            Obj::Timeline(_, a) => a,
         }
     }
 }
@@ -1002,6 +1010,14 @@ fn object_el(o: &Obj<'_>, id: usize, theme: &Theme) -> Option<craft_xml::El> {
         Obj::Slicer(name, anchor) => {
             let xml = format!(
                 "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\"><mc:Choice Requires=\"a14\"><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{id}\" name=\"{name}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2010/slicer\"><sle:slicer xmlns:sle=\"http://schemas.microsoft.com/office/drawing/2010/slicer\" name=\"{name}\"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"0\" name=\"\"/><xdr:cNvSpPr><a:spLocks noTextEdit=\"1\"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill><a:prstClr val=\"white\"/></a:solidFill><a:ln w=\"1\"><a:solidFill><a:prstClr val=\"green\"/></a:solidFill></a:ln></xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"1100\"/><a:t>This shape represents a slicer. Slicers are supported in Excel 2010 or later.</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>",
+                xfrm(anchor, "a:xfrm"),
+                name = esc_attr(name),
+            );
+            parse_craft_fragment(&xml)
+        }
+        Obj::Timeline(name, anchor) => {
+            let xml = format!(
+                "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\"><mc:Choice Requires=\"a14\"><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{id}\" name=\"{name}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2010/timeline\"><tle:timeline xmlns:tle=\"http://schemas.microsoft.com/office/drawing/2010/timeline\" name=\"{name}\"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"0\" name=\"\"/><xdr:cNvSpPr><a:spLocks noTextEdit=\"1\"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill><a:prstClr val=\"white\"/></a:solidFill><a:ln w=\"1\"><a:solidFill><a:prstClr val=\"gray\"/></a:solidFill></a:ln></xdr:spPr><xdr:txBody><a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"1100\"/><a:t>Timeline</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>",
                 xfrm(anchor, "a:xfrm"),
                 name = esc_attr(name),
             );

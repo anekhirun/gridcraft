@@ -34,8 +34,8 @@ use gridcraft_core::date::{datetime_from_serial, iso_ymd, serial_from_iso_ymd};
 use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
-    PivotBaseItem, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotNumberGroup, PivotScopeItem, PivotShowAs,
-    PivotSort, PivotTable, PivotTopOf, PivotValue, PivotValueFilter, PivotValueRule, Workbook,
+    PivotBaseItem, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotNumberGroup, PivotScopeItem,
+    PivotShowAs, PivotSort, PivotTable, PivotTopOf, PivotValue, PivotValueFilter, PivotValueRule, Workbook,
 };
 
 use crate::IoError;
@@ -48,6 +48,10 @@ mod write;
 
 pub use read::{CachesIn, ExternalPivot, KeptSource, read_pivots};
 pub use write::PivotWriter;
+
+pub(crate) fn resolve_source_for_timeline(wb: &Workbook, text: &str, default_sheet: usize) -> Option<(usize, RangeRef)> {
+    write::resolve_source(wb, text, default_sheet, 0).map(|(si, r, _)| (si, r))
+}
 pub const CT_PIVOT_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml";
 pub const CT_PIVOT_CACHE_DEF: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml";
 pub const CT_PIVOT_CACHE_REC: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";

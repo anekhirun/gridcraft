@@ -10,7 +10,7 @@ use super::{
 /// is present but not one of the names (`null`, a number, an unknown word) is an error, as for
 /// the `object.*` commands, where the kind is required.
 fn kind_param(p: &Json, cmd: &str) -> Result<ObjKind> {
-    let err = || bad(cmd, "kind must be chart, image, shape, slicer or equation");
+    let err = || bad(cmd, "kind must be chart, image, shape, slicer, timeline, equation or control");
     match p.get("kind") {
         None => Ok(ObjKind::Shape),
         Some(Json::String(k)) => ObjKind::parse(k).ok_or_else(err),
@@ -83,6 +83,7 @@ pub(super) fn arrange(s: &mut Session, p: &Json, forward: bool) -> Result<Json> 
             ObjKind::Chart => sh.charts.iter().position(|c| c.id == id).map(|i| reorder(&mut sh.charts, i, forward, extreme)),
             ObjKind::Image => sh.images.iter().position(|c| c.id == id).map(|i| reorder(&mut sh.images, i, forward, extreme)),
             ObjKind::Slicer => sh.slicers.iter().position(|c| c.id == id).map(|i| reorder(&mut sh.slicers, i, forward, extreme)),
+            ObjKind::Timeline => sh.timelines.iter().position(|c| c.id == id).map(|i| reorder(&mut sh.timelines, i, forward, extreme)),
             ObjKind::Shape | ObjKind::Equation => {
                 sh.shapes.iter().position(|c| c.id == id && shape_is(kind, c)).map(|i| reorder(&mut sh.shapes, i, forward, extreme))
             }
@@ -107,6 +108,11 @@ pub(super) fn selection_pane(s: &mut Session, _: &Json) -> Result<Json> {
     for c in &sh.charts {
         v.push(json!({"kind": "chart", "id": c.id, "name": format!("Chart {}", c.id), "title": c.title, "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));
     }
+    // Timelines paint above the charts and under the slicers.
+    for c in &sh.timelines {
+        let name = if c.caption.is_empty() { &c.field } else { &c.caption };
+        v.push(json!({"kind": "timeline", "id": c.id, "name": name, "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));
+    }
     // Slicers paint above the other objects.
     for c in &sh.slicers {
         let name = if c.caption.is_empty() { &c.column } else { &c.caption };
@@ -127,6 +133,7 @@ fn anchors_of(sh: &mut Sheet, kind: ObjKind) -> Vec<(u32, &mut Anchor)> {
         ObjKind::Chart => sh.charts.iter_mut().map(|c| (c.id, &mut c.anchor)).collect(),
         ObjKind::Image => sh.images.iter_mut().map(|c| (c.id, &mut c.anchor)).collect(),
         ObjKind::Slicer => sh.slicers.iter_mut().map(|c| (c.id, &mut c.anchor)).collect(),
+        ObjKind::Timeline => sh.timelines.iter_mut().map(|c| (c.id, &mut c.anchor)).collect(),
         ObjKind::Control => sh.controls.iter_mut().map(|c| (c.id, &mut c.anchor)).collect(),
         ObjKind::Shape | ObjKind::Equation => sh.shapes.iter_mut().filter(|c| shape_is(kind, c)).map(|c| (c.id, &mut c.anchor)).collect(),
     }

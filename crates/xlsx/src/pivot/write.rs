@@ -77,15 +77,23 @@ struct CField {
     group: Option<Group>,
     /// A calculated field's formula (without `=`); such fields aren't database fields.
     formula: Option<String>,
+    /// Calculated items appended to the field's shared items (`<s f="1"/>`).
+    calc_items: Vec<String>,
 }
 
 impl CField {
     /// Item captions the PivotTable's `<item x>` indices refer to.
     fn item_labels(&self) -> Vec<String> {
-        match &self.group {
+        let mut labels = match &self.group {
             Some(g) => g.items.clone(),
             None => self.items.iter().map(label).collect(),
-        }
+        };
+        labels.extend(self.calc_items.iter().cloned());
+        labels
+    }
+    /// Number of source items before the calculated items appended to the field.
+    fn source_items(&self) -> usize {
+        self.item_labels().len().saturating_sub(self.calc_items.len())
     }
 }
 
@@ -96,6 +104,8 @@ struct Cache {
     axis_map: Vec<Option<usize>>,
     source_xml: String,
     records: Option<(u64, String)>,
+    /// Calculated items: (cache field, shared item index, name, formula).
+    calculated_items: Vec<(usize, usize, String, String)>,
 }
 
 /// PivotTables being written; the tables themselves are finished after the styles part (their
@@ -137,6 +147,14 @@ impl PivotWriter {
                 return self.next_id;
             }
         }
+    }
+
+    /// The cache id written for the PivotTable named `pivot` (for timeline caches).
+    pub fn cache_id_for(&self, wb: &Workbook, pivot: &str) -> Option<u32> {
+        self.pending
+            .iter()
+            .find(|p| wb.sheet(p.sheet).and_then(|s| s.pivots.get(p.idx)).is_some_and(|pt| pt.name.eq_ignore_ascii_case(pivot)))
+            .map(|p| p.cache_id)
     }
 
     /// Writes the caches of a sheet's PivotTables and adds the sheet's relationships to its
@@ -237,7 +255,7 @@ fn relative_part(part: &str) -> &str {
 }
 
 /// Resolves a pivot source to (sheet, range including the header row, worksheetSource XML).
-fn resolve_source(wb: &Workbook, text: &str, default_sheet: usize, depth: u32) -> Option<(usize, RangeRef, String)> {
+pub(crate) fn resolve_source(wb: &Workbook, text: &str, default_sheet: usize, depth: u32) -> Option<(usize, RangeRef, String)> {
     let t = text.trim().trim_start_matches('=').trim();
     if t.is_empty() || depth > 4 {
         return None;
@@ -333,6 +351,7 @@ fn cache_fields(sh: &gridcraft_model::Sheet, r: RangeRef) -> Vec<CField> {
             itemized: false,
             group: None,
             formula: None,
+            calc_items: vec![],
         });
     }
     fields
@@ -426,10 +445,58 @@ fn group_cache_fields(fields: &mut Vec<CField>, axis: &[&PivotField], date_syste
                 itemized: false,
                 group: Some(make(*by)),
                 formula: None,
+                calc_items: vec![],
             });
             prev = new;
         }
     }
+}
+
+/// Marks the source fields that carry calculated items so their source items are itemized.
+fn mark_calculated_fields(pt: &PivotTable, fields: &mut [CField], find: fn(&[CField], &str) -> Option<usize>) -> Vec<(usize, usize)> {
+    let calc_fields: Vec<(usize, usize)> = pt
+        .calculated_items
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, item)| {
+            let i = find(fields, &item.field)?;
+            (!fields.get(i).is_some_and(|f| f.group.is_some())).then_some((ci, i))
+        })
+        .collect();
+    for &(_, i) in &calc_fields {
+        if let Some(f) = fields.get_mut(i) {
+            f.itemized = true;
+        }
+    }
+    calc_fields
+}
+
+/// Appends calculated item names to their cache fields and returns the cache's calculated items.
+fn append_calculated_items(pt: &PivotTable, fields: &mut [CField], calc_fields: &[(usize, usize)]) -> Vec<(usize, usize, String, String)> {
+    let mut calculated_items = Vec::new();
+    for &(ci, field_idx) in calc_fields {
+        let Some(item) = pt.calculated_items.get(ci) else { continue };
+        let name = item.name.trim();
+        if name.is_empty() || fields.get(field_idx).is_some_and(|f| f.calc_items.iter().any(|n| same(n, name))) {
+            continue;
+        }
+        let Some(f) = fields.get(field_idx) else { continue };
+        let source = match &f.group {
+            Some(g) => g.items.len(),
+            None => f.items.len(),
+        };
+        let x = source + f.calc_items.len();
+        let formula = item.formula.trim();
+        let formula = formula.strip_prefix('=').unwrap_or(formula).trim();
+        if formula.is_empty() {
+            continue;
+        }
+        if let Some(f) = fields.get_mut(field_idx) {
+            f.calc_items.push(name.to_string());
+        }
+        calculated_items.push((field_idx, x, name.to_string(), formula.to_string()));
+    }
+    calculated_items
 }
 
 fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cache> {
@@ -503,6 +570,7 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
             f.itemized = true;
         }
     }
+    let calc_fields = mark_calculated_fields(pt, &mut fields, find);
     // Shared items, in order of first appearance.
     for &row in &rows {
         for f in fields.iter_mut().filter(|f| f.itemized) {
@@ -515,6 +583,8 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
             }
         }
     }
+    // Calculated items follow each field's source items in its shared items and `<items>`.
+    let calculated_items = append_calculated_items(pt, &mut fields, &calc_fields);
     // Records snapshot.
     let db_fields = fields.iter().filter(|f| f.col.is_some()).count() as u64;
     let records = if (rows.len() as u64).saturating_mul(db_fields) <= MAX_RECORD_CELLS {
@@ -557,9 +627,10 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
             itemized: false,
             group: None,
             formula: Some(f.to_string()),
+            calc_items: vec![],
         });
     }
-    Some(Cache { fields, axis_map, source_xml, records })
+    Some(Cache { fields, axis_map, source_xml, records, calculated_items })
 }
 
 fn group_items(sys: DateSystem, by: PivotDateGroup, start: f64, end: f64) -> Vec<String> {
@@ -648,7 +719,7 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
                 if !st.strings() && !st.blank {
                     s.push_str(" containsSemiMixedTypes=\"0\"");
                 }
-                if !st.strings() {
+                if !st.strings() && f.calc_items.is_empty() {
                     s.push_str(" containsString=\"0\"");
                 }
                 if st.blank {
@@ -669,9 +740,12 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
                 }
             }
             if f.itemized {
-                let _ = write!(s, " count=\"{}\">", f.items.len());
+                let _ = write!(s, " count=\"{}\">", f.items.len() + f.calc_items.len());
                 for v in &f.items {
                     s.push_str(&item_xml(v, sys, false));
+                }
+                for name in &f.calc_items {
+                    let _ = write!(s, "<s v=\"{}\" f=\"1\"/>", esc_attr(name));
                 }
                 s.push_str("</sharedItems>");
             } else {
@@ -707,7 +781,19 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
         }
         s.push_str("</cacheField>");
     }
-    s.push_str("</cacheFields></pivotCacheDefinition>");
+    s.push_str("</cacheFields>");
+    if !c.calculated_items.is_empty() {
+        let _ = write!(s, "<calculatedItems count=\"{}\">", c.calculated_items.len());
+        for (field_idx, x, _name, formula) in &c.calculated_items {
+            let _ = write!(
+                s,
+                "<calculatedItem field=\"{field_idx}\" formula=\"{}\"><pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"{field_idx}\" count=\"1\" selected=\"0\"><x v=\"{x}\"/></reference></references></pivotArea></calculatedItem>",
+                esc_attr(formula)
+            );
+        }
+        s.push_str("</calculatedItems>");
+    }
+    s.push_str("</pivotCacheDefinition>");
     s
 }
 
@@ -963,10 +1049,14 @@ fn write_pivot_fields(s: &mut String, pt: &PivotTable, c: &Cache, layout: &Pivot
             // Items in display order: the manual order (unlisted items after), else cache order.
             let order = written_order(&labels, af);
             let count = labels.len() + usize::from(subtotals);
+            let source_items = f.source_items();
             let _ = write!(s, "><items count=\"{count}\">");
             for x in order {
                 let Some(l) = labels.get(x) else { continue };
                 let _ = write!(s, "<item");
+                if x >= source_items {
+                    s.push_str(" f=\"1\"");
+                }
                 if let Some((_, n)) = captions.iter().find(|(il, _)| same(il, l)) {
                     let _ = write!(s, " n=\"{}\"", esc_attr(n));
                 }

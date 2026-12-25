@@ -1722,12 +1722,14 @@ pub enum ObjKind {
     Image,
     Shape,
     Slicer,
+    Timeline,
     Equation,
     Control,
 }
 
 impl ObjKind {
-    pub const ALL: [ObjKind; 6] = [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Equation, ObjKind::Control];
+    pub const ALL: [ObjKind; 7] =
+        [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Timeline, ObjKind::Equation, ObjKind::Control];
 
     /// The name used in command parameters.
     pub fn name(self) -> &'static str {
@@ -1736,6 +1738,7 @@ impl ObjKind {
             ObjKind::Image => "image",
             ObjKind::Shape => "shape",
             ObjKind::Slicer => "slicer",
+            ObjKind::Timeline => "timeline",
             ObjKind::Equation => "equation",
             ObjKind::Control => "control",
         }
@@ -1902,6 +1905,37 @@ pub struct AutoFilter {
     pub range: RangeRef,
     /// Column offset within `range` → criterion.
     pub criteria: Vec<(u32, FilterCriterion)>,
+}
+
+/// A selected date range of a timeline, inclusive, as workbook date serials.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimelineRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// A timeline: an on-sheet date-range filter bound to one date field of a PivotTable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timeline {
+    pub id: u32,
+    /// Name of the PivotTable this timeline filters.
+    pub pivot: String,
+    /// Source field (date column) of the PivotTable this timeline filters.
+    pub field: String,
+    /// Caption shown in the timeline header (defaults to the field name).
+    pub caption: String,
+    pub anchor: Anchor,
+    /// Selected date range; `None` means all dates (no filter from this timeline).
+    pub range: Option<TimelineRange>,
+    /// Time level of the timeline: 0 = years, 1 = quarters, 2 = months, 3 = days.
+    pub level: u8,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Timeline { id: 0, pivot: String::new(), field: String::new(), caption: String::new(), anchor: Anchor::default(), range: None, level: 3 }
+    }
 }
 
 /// A slicer: an on-sheet filter widget bound to one column of a table. Clicking its value tiles

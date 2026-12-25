@@ -163,6 +163,9 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
     if big_button(ui, Icon::Filter, "Slicer", "Insert a slicer to filter a table", false).clicked() {
         act(app, "insert.slicer", json!({}));
     }
+    if big_button(ui, Icon::Filter, "Timeline", "Insert a timeline to filter a PivotTable", false).clicked() {
+        act(app, "insert.timeline", json!({}));
+    }
     sep(ui);
     let sp = big_button(ui, Icon::Sparkline, "Sparklines", "Sparklines", true);
     anchor_keytip(app, ui, &sp, &["dialog:sparkline"]);

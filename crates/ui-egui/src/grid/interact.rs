@@ -134,6 +134,23 @@ pub(super) fn interact(
     if primary_clicked
         && !resp.drag_started()
         && let Some(p) = pos
+        && object_under(app, geo, sh, p).is_some_and(|(o, _, handle)| o.kind == ObjKind::Timeline && handle.is_none())
+        && let Some((id, act)) = crate::chartview::timeline_click(geo, sh, wb, wb.active_sheet(), p)
+    {
+        app.selected_object = Some(ObjRef::new(ObjKind::Timeline, id));
+        match act {
+            crate::chartview::TimelineAction::Clear => {
+                let _ = app.run("timeline.clear", json!({"timeline": id}));
+            }
+            crate::chartview::TimelineAction::Select { start, end } => {
+                let _ = app.run("timeline.setRange", json!({"timeline": id, "start": start, "end": end}));
+            }
+        }
+        return;
+    }
+    if primary_clicked
+        && !resp.drag_started()
+        && let Some(p) = pos
         && object_under(app, geo, sh, p).is_some_and(|(o, _, handle)| o.kind == ObjKind::Slicer && handle.is_none())
         && let Some((id, act)) = crate::chartview::slicer_click(geo, sh, wb, wb.active_sheet(), p)
     {

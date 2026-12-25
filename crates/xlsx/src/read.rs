@@ -47,6 +47,10 @@ pub struct Ctx<'a> {
     pub slicer_caches: std::collections::HashMap<String, (u32, u32)>,
     /// Slicer anchors found while reading the current sheet's drawing.
     pub slicer_anchors: Vec<(String, gridcraft_model::Anchor)>,
+    /// Timeline caches by cache name, read from the workbook.
+    pub timeline_caches: std::collections::HashMap<String, crate::timeline::TimelineCacheIn>,
+    /// Timeline anchors found while reading the current sheet's drawing.
+    pub timeline_anchors: Vec<(String, gridcraft_model::Anchor)>,
     /// File table id → model sheet table index for the current sheet.
     pub table_file_ids: Vec<(u32, usize)>,
     /// PivotCharts (by chart id) and their series' cached points, checked against the cells once
@@ -562,6 +566,12 @@ fn read_workbook_rels(cx: &mut Ctx<'_>, wb_part: &str, tolerant: bool, wb_xml: &
     Ok(rels)
 }
 
+fn read_sheet_timelines_into(cx: &mut Ctx<'_>, part: &str, name: &str, sheet: &mut Sheet) {
+    if let Err(e) = crate::timeline::read_sheet_timelines(cx, part, sheet) {
+        cx.warn(format!("Timelines on sheet \"{name}\" could not be read: {e}"));
+    }
+}
+
 /// Turns collected repairs into the one leading warning the user sees on a repaired open.
 fn finish_repair_report(cx: &mut Ctx<'_>, tolerant: bool) {
     if !tolerant {
@@ -618,6 +628,8 @@ pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, 
         cf_ext_ids: vec![],
         slicer_caches: Default::default(),
         slicer_anchors: vec![],
+        timeline_caches: Default::default(),
+        timeline_anchors: vec![],
         table_file_ids: vec![],
         pivot_charts: vec![],
         chart_budget: crate::chart::ChartReadBudget::new(),
@@ -641,6 +653,7 @@ pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, 
     drop(wb_bytes);
     let wb_rels = read_workbook_rels(&mut cx, &wb_part, tolerant, &mut wb_xml)?;
     crate::slicer::read_caches(&mut cx, &wb_rels)?;
+    crate::timeline::read_caches(&mut cx, &wb_rels)?;
     let mut kept = crate::passthrough::KeptReader::new(&mut cx);
     cx.cell_pictures = match crate::richdata::read(&mut cx, &wb_rels) {
         Ok(pictures) => pictures,
@@ -738,6 +751,7 @@ pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, 
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
             Err(e) => cx.warn(format!("PivotTables on sheet \"{name}\" could not be read: {e}")),
         }
+        read_sheet_timelines_into(&mut cx, &rel.target, &name, &mut sheet);
         sheet.preserved = kept.sheet(&mut cx, &rel.target, &name, &external_pivots, &read_controls);
         sheet.preserved = crate::extlist::keep_sheet(&mut cx, &name, sheet.preserved.take(), kept.keeps());
         sheet.file_id = se.attr_u32("sheetId").unwrap_or(0);

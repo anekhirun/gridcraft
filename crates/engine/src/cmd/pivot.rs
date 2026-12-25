@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::{
-    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotShowAs,
-    PivotSort, PivotTable, PivotValue, Sheet, StyleId, Workbook,
+    Anchor, Cell, Chart, ChartKind, LegendPos, NumFmt, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc,
+    PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, Sheet, StyleId, Workbook,
 };
 use serde_json::{Value as Json, json};
 
@@ -28,7 +28,7 @@ mod params;
 
 use charts::{insert_pivot_chart, recommended};
 use create::{insert_pivot, options, show_details, summarize_table};
-use fields::{add_field, calculated_field, fields, list, move_field, remove_field, value_settings};
+use fields::{add_field, calculated_field, calculated_item, fields, list, move_field, remove_field, value_settings};
 use layout::{change_source, collapse, delete, filter, grand_totals, group, layout, refresh, refresh_all, sort, value_filter};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -68,6 +68,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{pivot?, name, formula?: \"=Sales*0.1\" (fields bare or 'quoted'; evaluated on each cell's sums), delete?: bool, values?: bool (add a new field to Values, default true)} adds, changes or deletes a calculated field; without `name` opens the dialog → {name, formula, calculatedFields}",
             has_doc,
             calculated_field
+        ),
+        cmd!(
+            "pivot.calculatedItem",
+            "Calculated Item",
+            ["PivotTable Analyze", "Calculations"],
+            None,
+            "{pivot?, field, name, formula?: \"=East+West\" (items bare, quoted, or Field[Item]), delete?: bool} adds, changes or deletes a calculated item; without `name` opens the dialog → {field, name, formula, calculatedItems}",
+            has_doc,
+            calculated_item
         ),
         cmd!(
             "insert.pivotChart",
@@ -256,7 +265,7 @@ fn other(msg: impl Into<String>) -> EngineError {
 // ---------------------------------------------------------------- lookup
 
 /// (sheet, index) of the pivot a call targets.
-fn find_pivot(s: &Session, p: &Json) -> Result<(usize, usize)> {
+pub(crate) fn find_pivot(s: &Session, p: &Json) -> Result<(usize, usize)> {
     let d = s.doc()?;
     let active = d.wb.active_sheet();
     if let Some(v) = p.get("pivot").filter(|v| !v.is_null()) {

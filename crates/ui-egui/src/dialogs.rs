@@ -1080,6 +1080,13 @@ impl Dialog {
                 vec![Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
                 json!({"pivot": p("pivot"), "name": p("name"), "formula": p("formula")}),
             ),
+            "pivotCalculatedItem" => Dialog::form(
+                "pivotCalculatedItem",
+                "Insert Calculated Item",
+                "pivot.calculatedItem",
+                vec![Text { key: "field", label: "Field:" }, Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
+                json!({"pivot": p("pivot"), "field": p("field"), "name": p("name"), "formula": p("formula")}),
+            ),
             "goToSpecial" => Dialog::form(
                 "goToSpecial",
                 "Go To Special",

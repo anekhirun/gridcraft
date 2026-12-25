@@ -1349,6 +1349,125 @@ fn getpivotdata_index_is_saved_with_an_unrefreshed_pivot() {
 }
 
 #[test]
+fn calculated_item_sums_items_in_field() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    let r = s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "East+West", "formula": "=East+West"})).unwrap();
+    assert_eq!(r["name"], "East+West");
+    assert_eq!(r["field"], "Region");
+    assert_eq!(text(&s, "A3"), "Row Labels");
+    // East 415 + West 285.
+    let row = find_row(&s, "East+West").expect("calculated item row");
+    let range = pt(&s).last_range.unwrap();
+    assert_eq!(val(&s, &CellRef::new(row, range.start.col + 1).a1()), Value::Number(700.0));
+    // The calculated item is not counted again in the grand total.
+    let grand = find_row(&s, "Grand Total").expect("grand total row");
+    assert_eq!(val(&s, &CellRef::new(grand, range.start.col + 1).a1()), Value::Number(TOTAL));
+    // A field-qualified item reference, update and delete.
+    s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "East+West", "formula": "=Region[East]/2"})).unwrap();
+    let row = find_row(&s, "East+West").expect("calculated item row");
+    assert_eq!(val(&s, &CellRef::new(row, range.start.col + 1).a1()), Value::Number(207.5));
+    let at = range.start.a1();
+    s.execute("cell.set", json!({"cell": "J1", "input": format!(r#"=GETPIVOTDATA("Sales",{at},"Region","East+West")"#)})).unwrap();
+    assert_eq!(val(&s, "J1"), Value::Number(207.5));
+    let fields = s.execute("pivot.fields", json!({})).unwrap();
+    assert!(fields["calculatedItems"].as_array().is_some_and(|v| v.len() == 1));
+    s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "East+West", "delete": true})).unwrap();
+    assert!(find_row(&s, "East+West").is_none());
+    assert!(pt(&s).calculated_items.is_empty());
+}
+
+#[test]
+fn calculated_item_errors_and_column_axis() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "columns": ["Product"], "values": ["Sales"]})).unwrap();
+    let mut e = |p: Json| s.execute("pivot.calculatedItem", p).unwrap_err().to_string();
+    assert!(e(json!({"field": "Region", "name": "Bad", "formula": "=Bogus"})).contains("Bogus"));
+    assert!(e(json!({"field": "Region", "name": "Bad", "formula": "=A1*2"})).contains("cells"));
+    assert!(e(json!({"field": "Region", "name": "Bad", "formula": "=Region["})).contains("error"));
+    assert!(e(json!({"field": "Units", "name": "Bad", "formula": "=1"})).contains("rows or columns"));
+    assert!(e(json!({"field": "Region", "name": "East", "formula": "=West"})).contains("already"));
+    assert!(e(json!({"field": "Region", "name": "Gone", "delete": true})).contains("Gone"));
+    // A cycle is refused.
+    s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "X", "formula": "=East"})).unwrap();
+    s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "Y", "formula": "=X*2"})).unwrap();
+    let err = s.execute("pivot.calculatedItem", json!({"field": "Region", "name": "X", "formula": "=Y"})).unwrap_err().to_string();
+    assert!(err.contains("itself"), "{err}");
+    assert_eq!(pt(&s).calculated_items.len(), 2);
+    // Menu-style call opens the dialog.
+    s.ui_requests.clear();
+    s.execute("pivot.calculatedItem", json!({})).unwrap();
+    assert!(matches!(s.ui_requests.last(), Some(crate::UiRequest::Dialog(n, _)) if n == "pivotCalculatedItem"));
+    // A calculated item on a column field works too.
+    s.execute("pivot.calculatedItem", json!({"field": "Product", "name": "Fruit", "formula": "=Apples+Pears"})).unwrap();
+    let at = pt(&s).last_range.unwrap().start.a1();
+    s.execute("cell.set", json!({"cell": "K1", "input": format!(r#"=GETPIVOTDATA("Sales",{at},"Product","Fruit")"#)})).unwrap();
+    assert_eq!(val(&s, "K1"), Value::Number(690.0));
+}
+
+#[test]
+fn timeline_filters_pivot_by_date_range() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    let row = find_row(&s, "East").unwrap();
+    let range = pt(&s).last_range.unwrap();
+    let east = CellRef::new(row, range.start.col + 1).a1();
+    assert_eq!(val(&s, &east), Value::Number(415.0));
+    let r = s.execute("insert.timeline", json!({"pivot": "PivotTable1", "field": "Date", "at": "H3"})).unwrap();
+    let id = r["timeline"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().timelines.len(), 1);
+    // Jan through Mar: East 100 + 120 = 220, West 50, grand total 270.
+    s.execute("timeline.setRange", json!({"timeline": id, "start": "1/1/2026", "end": "3/31/2026"})).unwrap();
+    let east_row = find_row(&s, "East").unwrap();
+    let range = pt(&s).last_range.unwrap();
+    assert_eq!(val(&s, &CellRef::new(east_row, range.start.col + 1).a1()), Value::Number(220.0));
+    let west_row = find_row(&s, "West").unwrap();
+    assert_eq!(val(&s, &CellRef::new(west_row, range.start.col + 1).a1()), Value::Number(50.0));
+    let grand = find_row(&s, "Grand Total").unwrap();
+    assert_eq!(val(&s, &CellRef::new(grand, range.start.col + 1).a1()), Value::Number(270.0));
+    assert!(s.doc().unwrap().wb.active().unwrap().timelines[0].range.map(|r| (r.start, r.end)).is_some());
+    s.execute("timeline.clear", json!({"timeline": id})).unwrap();
+    let east_row = find_row(&s, "East").unwrap();
+    let range = pt(&s).last_range.unwrap();
+    assert_eq!(val(&s, &CellRef::new(east_row, range.start.col + 1).a1()), Value::Number(415.0));
+    // Undo restores the selected range.
+    s.execute("edit.undo", json!({})).unwrap();
+    let east_row = find_row(&s, "East").unwrap();
+    let range = pt(&s).last_range.unwrap();
+    assert_eq!(val(&s, &CellRef::new(east_row, range.start.col + 1).a1()), Value::Number(220.0));
+    s.execute("edit.undo", json!({})).unwrap();
+    let east_row = find_row(&s, "East").unwrap();
+    let range = pt(&s).last_range.unwrap();
+    assert_eq!(val(&s, &CellRef::new(east_row, range.start.col + 1).a1()), Value::Number(415.0));
+    s.execute("timeline.delete", json!({"timeline": id})).unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().timelines.is_empty());
+}
+
+#[test]
+fn timeline_insert_and_range_errors() {
+    let mut s = sales();
+    // No pivot: can't insert.
+    assert!(s.execute("insert.timeline", json!({})).is_err());
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    let mut e = |p: Json| s.execute("insert.timeline", p).unwrap_err().to_string();
+    assert!(e(json!({"field": "NoSuch"})).contains("NoSuch"));
+    assert!(e(json!({"field": "Region"})).contains("date"));
+}
+
+#[test]
+fn timeline_insert_and_range_errors_after_insert() {
+    let mut s = sales();
+    s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+    let r = s.execute("insert.timeline", json!({"field": "Date", "caption": "Order Date"})).unwrap();
+    let id = r["timeline"].as_u64().unwrap();
+    let err = s.execute("insert.timeline", json!({"field": "Date"})).unwrap_err().to_string();
+    assert!(err.contains("timeline"), "{err}");
+    let err = s.execute("timeline.setRange", json!({"timeline": id, "start": "12/31/2026", "end": "1/1/2026"})).unwrap_err().to_string();
+    assert!(err.contains("start") && err.contains("end"), "{err}");
+    assert!(s.execute("timeline.setRange", json!({"timeline": 999, "start": 1, "end": 2})).is_err());
+}
+
+#[test]
 fn getpivotdata_calculated_field() {
     let mut s = sales();
     s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();

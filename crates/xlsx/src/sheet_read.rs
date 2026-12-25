@@ -235,6 +235,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     let rels = cx.pkg.rels(part)?;
     let mut sheet = Sheet::new(name);
     cx.slicer_anchors.clear();
+    cx.timeline_anchors.clear();
     cx.table_file_ids.clear();
     let mut st = RowState::default();
     let entry = CraftSheetEntry {
@@ -1844,6 +1845,8 @@ mod tests {
             cf_ext_ids: vec![],
             slicer_caches: Default::default(),
             slicer_anchors: vec![],
+            timeline_caches: Default::default(),
+            timeline_anchors: vec![],
             table_file_ids: vec![],
             sheet_exts: vec![],
             sheet_exts_dropped: vec![],

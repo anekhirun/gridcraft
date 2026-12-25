@@ -1153,6 +1153,7 @@ impl Workbook {
                     .chain(s.shapes.iter().map(|o| o.id))
                     .chain(s.tables.iter().map(|o| o.id))
                     .chain(s.slicers.iter().map(|o| o.id))
+                    .chain(s.timelines.iter().map(|o| o.id))
                     .chain(s.controls.iter().map(|o| o.id))
                     .chain(s.groups.iter().flat_map(|g| g.object_ids()))
             })

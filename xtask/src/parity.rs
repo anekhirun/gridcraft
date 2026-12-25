@@ -30,7 +30,6 @@ pub const HEADLESS: &str = "\
 insert.smartArt|no|engine-gap|diagrams could be built by a command
 insert.screenshot|no|os|screen capture of other windows
 insert.map|no|os|online map service
-insert.timeline|no|engine-gap|a date filter for pivot tables could be a command
 insert.signatureLine|no|engine-gap|a signature line object could be inserted by a command
 insert.object|no|os|embedding another program's object
 data.fromWeb|no|os|fetching a web page

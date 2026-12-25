@@ -18,9 +18,10 @@ pub const MAX_CALC_FIELDS: usize = 256;
 /// Deepest chain of calculated fields using calculated fields.
 const MAX_DEPTH: usize = 64;
 const PREFIX: &str = "__pcf";
+const ITEM_PREFIX: &str = "__pci";
 
-fn placeholder(i: usize) -> String {
-    format!("{PREFIX}{i}")
+fn placeholder(prefix: &str, i: usize) -> String {
+    format!("{prefix}{i}")
 }
 
 /// A parsed formula: field names replaced by placeholder names `__pcf0`, `__pcf1`, … in the
@@ -30,11 +31,22 @@ pub struct Compiled {
     pub body: Expr,
     /// Canonical names of the fields used.
     pub refs: Vec<String>,
+    prefix: &'static str,
 }
 
 /// Parses a calculated-field formula. `field` maps a written name to the canonical name of a
 /// source or calculated field.
 pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<Compiled, String> {
+    compile_as(formula, field, PREFIX, "field", "A calculated field can't refer to cells or tables; use field names.")
+}
+
+/// Parses a calculated-item formula. `item` maps a written name to the canonical name of an
+/// item of the calculated item's field.
+pub fn compile_item(formula: &str, item: &dyn Fn(&str) -> Option<String>) -> Result<Compiled, String> {
+    compile_as(formula, item, ITEM_PREFIX, "item", "A calculated item can't refer to cells or tables; use item names.")
+}
+
+fn compile_as(formula: &str, lookup: &dyn Fn(&str) -> Option<String>, prefix: &'static str, noun: &str, cells_err: &str) -> Result<Compiled, String> {
     let text = formula.trim();
     let text = text.strip_prefix('=').unwrap_or(text).trim();
     if text.is_empty() {
@@ -52,7 +64,7 @@ pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<
             refs.push(name);
             refs.len() - 1
         });
-        placeholder(i)
+        placeholder(prefix, i)
     };
     let mut i = 0;
     while let Some(c) = at(i) {
@@ -84,7 +96,7 @@ pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<
                 i += 1;
                 loop {
                     match at(i) {
-                        None => return Err("The formula has an unterminated field name.".into()),
+                        None => return Err(format!("The formula has an unterminated {noun} name.")),
                         Some('\'') if at(i + 1) == Some('\'') => {
                             name.push('\'');
                             i += 2;
@@ -99,7 +111,7 @@ pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<
                         }
                     }
                 }
-                let canon = field(&name).ok_or_else(|| format!("There's no field named '{name}'."))?;
+                let canon = lookup(&name).ok_or_else(|| format!("There's no {noun} named '{name}'."))?;
                 out.push_str(&slot(canon, &mut refs));
             }
             c if c.is_ascii_digit() || (c == '.' && at(i + 1).is_some_and(|d| d.is_ascii_digit())) => {
@@ -132,7 +144,7 @@ pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<
                     j += 1;
                 }
                 let is_call = at(j) == Some('(');
-                match field(&word) {
+                match lookup(&word) {
                     Some(canon) if !is_call => out.push_str(&slot(canon, &mut refs)),
                     _ => out.push_str(&word),
                 }
@@ -150,20 +162,20 @@ pub fn compile(formula: &str, field: &dyn Fn(&str) -> Option<String>) -> Result<
             return;
         }
         match e {
-            Expr::Name(n) if n.starts_with(PREFIX) => {}
-            Expr::Name(n) => problem = Some(format!("There's no field named '{n}'.")),
-            Expr::Ref(_) | Expr::Struct(_) => problem = Some("A calculated field can't refer to cells or tables; use field names.".into()),
+            Expr::Name(n) if n.starts_with(prefix) => {}
+            Expr::Name(n) => problem = Some(format!("There's no {noun} named '{n}'.")),
+            Expr::Ref(_) | Expr::Struct(_) => problem = Some(cells_err.into()),
             // Evaluated once per group and per report, with only the first value kept: Excel does not
             // allow functions that need arrays in a calculated field, and these build one from scalars.
             Expr::Call(f, _) if matches!(f.as_str(), "SEQUENCE" | "RANDARRAY" | "MAKEARRAY" | "EXPAND" | "MUNIT") => {
-                problem = Some(format!("A calculated field can't use {f}: it builds an array."))
+                problem = Some(format!("A calculated {noun} can't use {f}: it builds an array."))
             }
             _ => {}
         }
     });
     match problem {
         Some(p) => Err(p),
-        None => Ok(Compiled { body, refs }),
+        None => Ok(Compiled { body, refs, prefix }),
     }
 }
 
@@ -185,7 +197,7 @@ pub fn eval(wb: &Workbook, c: &Compiled, args: &[Value]) -> Value {
     } else {
         let mut call = Vec::with_capacity(c.refs.len() * 2 + 1);
         for i in 0..c.refs.len() {
-            call.push(Expr::Name(placeholder(i)));
+            call.push(Expr::Name(placeholder(c.prefix, i)));
             call.push(literal(args.get(i).unwrap_or(&Value::Empty)));
         }
         call.push(c.body.clone());

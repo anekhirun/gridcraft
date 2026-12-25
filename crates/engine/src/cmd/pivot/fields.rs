@@ -1,8 +1,8 @@
 use super::create::pivot_json;
 use super::params::{area_param, func_param, position_param, show_as_param};
 use super::{
-    Json, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotTable, PivotValue, Result, Session, Workbook, bad, bool_param,
-    edit, find_pivot, json, ok, other, pv, str_param, u32_param,
+    Json, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotTable, PivotValue, Result, Session, Workbook, bad,
+    bool_param, edit, find_pivot, json, ok, other, pv, str_param, u32_param,
 };
 
 // ---------------------------------------------------------------- layout editing (pure)
@@ -428,6 +428,87 @@ pub(super) fn calculated_field(s: &mut Session, p: &Json) -> Result<Json> {
             "name": canon,
             "formula": formula,
             "calculatedFields": pt.calculated_fields.iter().map(|c| json!({"name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
+        }))
+    })
+}
+
+pub(super) fn calculated_item(s: &mut Session, p: &Json) -> Result<Json> {
+    const C: &str = "pivot.calculatedItem";
+    let field = str_param(p, "field").map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+    let Some(name) = str_param(p, "name").map(|n| n.trim().to_string()) else {
+        // Menu-style call: the Insert Calculated Item dialog.
+        let (si, pi) = find_pivot(s, p)?;
+        let d = s.doc()?;
+        let pt = d.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).ok_or_else(|| other("There's no such PivotTable."))?;
+        let field = field
+            .or_else(|| pt.rows.first().or(pt.columns.first()).map(|f| f.source_col.clone()))
+            .ok_or_else(|| other("The PivotTable has no row or column field for a calculated item."))?;
+        let n = (1..)
+            .map(|k| format!("Item{k}"))
+            .find(|n| !pt.calculated_items.iter().any(|c| c.field.eq_ignore_ascii_case(&field) && c.name.eq_ignore_ascii_case(n)))
+            .unwrap_or_else(|| "Item1".into());
+        let pivot = pt.name.clone();
+        s.ui_requests
+            .push(crate::UiRequest::Dialog("pivotCalculatedItem".into(), json!({"pivot": pivot, "field": field, "name": n, "formula": "=0"})));
+        return ok();
+    };
+    if name.is_empty() || name.chars().count() > 255 {
+        return Err(bad(C, "`name` must be 1 to 255 characters"));
+    }
+    let delete = bool_param(p, "delete").unwrap_or(false);
+    let formula = str_param(p, "formula").map(|f| {
+        let f = f.trim();
+        if f.starts_with('=') { f.to_string() } else { format!("={f}") }
+    });
+    if !delete && formula.is_none() {
+        return Err(bad(C, "missing `formula`"));
+    }
+    update(s, p, |pt, src, wb| {
+        let field = match field {
+            Some(f) => {
+                let stored = stored_name(pt, &f, "axes");
+                if !in_axes(pt, &stored) {
+                    return Err(other("A calculated item's field must be in the rows or columns area."));
+                }
+                stored
+            }
+            None => pt
+                .rows
+                .first()
+                .or(pt.columns.first())
+                .map(|f| f.source_col.clone())
+                .ok_or_else(|| other("The PivotTable has no row or column field."))?,
+        };
+        let existing = pt.calculated_items.iter().position(|c| c.field.eq_ignore_ascii_case(&field) && c.name.eq_ignore_ascii_case(&name));
+        if delete {
+            let i = existing.ok_or_else(|| bad(C, format!("no calculated item `{name}` in `{field}`")))?;
+            let gone = pt.calculated_items.remove(i);
+            return Ok(json!({"field": field, "name": gone.name, "deleted": true}));
+        }
+        let formula = formula.clone().unwrap_or_default();
+        if existing.is_none() {
+            if pt.calculated_items.len() >= pv::MAX_CALC_ITEMS {
+                return Err(other(format!("A PivotTable can have at most {} calculated items.", pv::MAX_CALC_ITEMS)));
+            }
+            let c = src.col(&field).ok_or_else(|| bad(C, format!("no field `{field}` in the source data")))?;
+            let axis = pt.rows.iter().chain(pt.columns.iter()).find(|f| f.source_col.eq_ignore_ascii_case(&field)).cloned().unwrap_or_default();
+            let labels = pv::distinct_labels(wb, src, c, axis.date_group, 100_000);
+            if labels.iter().any(|l| l.trim().eq_ignore_ascii_case(&name)) {
+                return Err(other("PivotTable field name already exists."));
+            }
+            pt.calculated_items.push(PivotCalcItem { field: field.clone(), name: name.clone(), formula: formula.clone() });
+        } else if let Some(c) = existing.and_then(|i| pt.calculated_items.get_mut(i)) {
+            c.formula = formula.clone();
+        }
+        let index = existing.unwrap_or_else(|| pt.calculated_items.len() - 1);
+        if let Err(e) = pv::validate_calculated_item(wb, pt, src, index) {
+            return Err(bad(C, e));
+        }
+        Ok(json!({
+            "field": field,
+            "name": name,
+            "formula": formula,
+            "calculatedItems": pt.calculated_items.iter().map(|c| json!({"field": c.field, "name": c.name, "formula": c.formula})).collect::<Vec<_>>(),
         }))
     })
 }

@@ -134,6 +134,13 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
             Some((sl, crate::slicer::slicer_name(&sl.table, &sl.column, sl.id), ci))
         })
         .collect();
+    // Timelines to persist: each bound to a PivotTable in the workbook.
+    let timeline_plan: Vec<(&gridcraft_model::Timeline, String)> = sheet
+        .timelines
+        .iter()
+        .filter(|tl| wb.sheets.iter().any(|sh| sh.pivots.iter().any(|p| p.name.eq_ignore_ascii_case(&tl.pivot))))
+        .map(|tl| (tl, crate::timeline::timeline_name(&tl.pivot, &tl.field, tl.id)))
+        .collect();
     let dynamic: BTreeMap<CellRef, RangeRef> = sheet
         .spill_ranges
         .iter()
@@ -205,7 +212,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
     push_fragment_kids(&mut part.root, &rules_frag);
 
     let kept = build_sheet_printing(sheet, &mut part.features.print, &mut rels, out);
-    part.features.drawing = write_sheet_drawing_rel(wb, si, sheet, &slicer_plan, &mut rels, out);
+    part.features.drawing = write_sheet_drawing_rel(wb, si, sheet, &slicer_plan, &timeline_plan, &mut rels, out);
     let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, si, &kept, &mut rels, out);
     part.features.legacy_drawing = legacy_rid;
 
@@ -261,8 +268,48 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
         Some(rels.add_uri(crate::slicer::REL_SLICER, &format!("../slicers/slicer{n}.xml")))
     };
 
+    let timeline_rid = if timeline_plan.is_empty() {
+        None
+    } else {
+        out.timelines += 1;
+        let n = out.timelines;
+        let views: Vec<crate::timeline::TimelineOut> = timeline_plan
+            .iter()
+            .map(|(tl, name)| crate::timeline::TimelineOut {
+                name: name.clone(),
+                cache: name.clone(),
+                caption: tl.caption.clone(),
+                level: u32::from(tl.level),
+            })
+            .collect();
+        out.part(
+            &format!("xl/timelines/timeline{n}.xml"),
+            Some(crate::timeline::CT_TIMELINE),
+            crate::timeline::timelines_part_xml(&views).into_bytes(),
+        );
+        for (tl, name) in &timeline_plan {
+            let source = wb
+                .sheets
+                .iter()
+                .flat_map(|s| s.pivots.iter())
+                .find(|p| p.name.eq_ignore_ascii_case(&tl.pivot))
+                .map(|p| p.source.clone())
+                .unwrap_or_default();
+            let bounds = crate::timeline::bounds_for(wb, &source, si, &tl.field, tl.range);
+            out.timeline_caches.push(crate::timeline::TimelineCacheOut {
+                pivot: tl.pivot.clone(),
+                cache: name.clone(),
+                field: tl.field.clone(),
+                range: tl.range,
+                bounds,
+                tab_id: sheet.file_id.max(si as u32 + 1),
+            });
+        }
+        Some(rels.add_uri(crate::timeline::REL_TIMELINE, &format!("../timelines/timeline{n}.xml")))
+    };
+
     let mut ext_xml = String::new();
-    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf, slicer_rid.as_deref());
+    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf, slicer_rid.as_deref(), timeline_rid.as_deref());
     push_fragment_kids(&mut part.root, &ext_xml);
 
     let mut xml = String::from_utf8(part.to_xml(&rows)).unwrap_or_default();
@@ -520,10 +567,10 @@ fn write_sparkline_group(s: &mut String, sheet: &Sheet, first: &Sparkline, membe
     s.push_str("</x14:sparklines></x14:sparklineGroup>");
 }
 
-fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicer_rid: Option<&str>) {
-    // Excel 2010 extensions: conditional formats, then sparklines, then table slicers.
+fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicer_rid: Option<&str>, timeline_rid: Option<&str>) {
+    // Excel 2010 extensions: conditional formats, then sparklines, then table slicers and timelines.
     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
-    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || slicer_rid.is_some() || has_kept_exts;
+    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || slicer_rid.is_some() || timeline_rid.is_some() || has_kept_exts;
     if has_exts {
         s.push_str("<extLst>");
     }
@@ -542,6 +589,9 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicer_ri
     }
     if let Some(rid) = slicer_rid {
         s.push_str(&crate::slicer::worksheet_ext(rid));
+    }
+    if let Some(rid) = timeline_rid {
+        s.push_str(&crate::timeline::worksheet_ext(rid));
     }
     if has_exts {
         // Only a sheet with kept extensions scans what was just written for their URIs.
@@ -605,10 +655,11 @@ fn write_sheet_drawing_rel(
     si: usize,
     sheet: &Sheet,
     slicer_plan: &[(&gridcraft_model::Slicer, String, u32)],
+    timeline_plan: &[(&gridcraft_model::Timeline, String)],
     rels: &mut Rels,
     out: &mut Out,
 ) -> Option<String> {
-    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() && slicer_plan.is_empty() {
+    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() && slicer_plan.is_empty() && timeline_plan.is_empty() {
         return None;
     }
     out.drawings += 1;
@@ -656,6 +707,9 @@ fn write_sheet_drawing_rel(
     }
     for (sl, name, _) in slicer_plan {
         objs.push(Obj::Slicer(name.clone(), &sl.anchor));
+    }
+    for (tl, name) in timeline_plan {
+        objs.push(Obj::Timeline(name.clone(), &tl.anchor));
     }
     out.part(&format!("xl/drawings/drawing{dn}.xml"), Some(CT_DRAWING), crate::drawing::write_drawing(sheet, &wb.theme, &objs).into_bytes());
     if !drels.is_empty() {

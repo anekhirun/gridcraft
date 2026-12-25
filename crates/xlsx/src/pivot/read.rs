@@ -1,8 +1,8 @@
 use super::{
     BASE_ITEM_NEXT, CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap,
-    IoError, MAX_FIELDS, PivotBaseItem, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotNumberGroup,
-    PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueFilter, PivotValueRule, RangeRef, VALUES_FIELD, abs_range,
-    func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd, show_as_from_xml, value_filter_from_xml,
+    IoError, MAX_FIELDS, PivotBaseItem, PivotCalcField, PivotCalcItem, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout,
+    PivotNumberGroup, PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue, PivotValueFilter, PivotValueRule, RangeRef, VALUES_FIELD,
+    abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd, show_as_from_xml, value_filter_from_xml,
 };
 
 /// Grouping of a cache field as read.
@@ -19,8 +19,10 @@ struct GroupIn {
 struct FieldIn {
     name: String,
     database: bool,
-    /// Shared item captions.
+    /// Shared item captions (source items only).
     items: Vec<String>,
+    /// Calculated item captions appended to the shared items (`<s f="1"/>`).
+    calc_items: Vec<String>,
     /// Grouping and group item captions; `date` and `number` both `None` = unsupported grouping.
     group: Option<GroupIn>,
     /// A calculated field's formula.
@@ -40,8 +42,16 @@ impl FieldIn {
 struct CacheIn {
     source: String,
     fields: Vec<FieldIn>,
+    calculated_items: Vec<CalcItemIn>,
     /// Set when the PivotTables on this cache are kept as they are, not modelled.
     kept: Option<KeptSource>,
+}
+
+#[derive(Clone, Debug)]
+struct CalcItemIn {
+    field: usize,
+    name: String,
+    formula: String,
 }
 
 /// Where the data of a PivotTable GridCraft keeps unchanged (doesn't model) comes from.
@@ -174,7 +184,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
             return None;
         };
         let kept = if model { KeptSource::DataModel } else { KeptSource::Connection };
-        return Some(CacheIn { source: String::new(), fields: vec![], kept: Some(kept) });
+        return Some(CacheIn { source: String::new(), fields: vec![], calculated_items: vec![], kept: Some(kept) });
     }
     if ty != "worksheet" {
         cx.warn(format!("PivotTables with a data source of type \"{ty}\" are not supported; kept as plain cells"));
@@ -188,7 +198,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
             cx.warn("a PivotTable's source is in another workbook that its cache doesn't name; kept as plain cells");
             return None;
         }
-        return Some(CacheIn { source: String::new(), fields: vec![], kept: Some(KeptSource::OtherWorkbook) });
+        return Some(CacheIn { source: String::new(), fields: vec![], calculated_items: vec![], kept: Some(KeptSource::OtherWorkbook) });
     }
     let source = match ws {
         Some(w) if w.attr("name").is_some_and(|n| !n.trim().is_empty()) => w.attr("name").unwrap_or("").trim().to_string(),
@@ -211,7 +221,19 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
     let mut truncated = false;
     if let Some(cf) = x.child("cacheFields") {
         for f in capped(cf.kids("cacheField"), &mut truncated) {
-            let items = f.child("sharedItems").map(|si| si.children.iter().map(|e| item_label_el(e, sys)).collect()).unwrap_or_default();
+            let mut items = Vec::new();
+            let mut calc_items = Vec::new();
+            if let Some(si) = f.child("sharedItems") {
+                for e in &si.children {
+                    if e.name == "s" && e.flag("f", false) {
+                        if let Some(v) = e.attr("v") {
+                            calc_items.push(v.to_string());
+                        }
+                    } else {
+                        items.push(item_label_el(e, sys));
+                    }
+                }
+            }
             let group = f.child("fieldGroup").map(|g| {
                 let base = g.attr_u32("base").map(|b| b as usize);
                 let range = g.child("rangePr");
@@ -236,9 +258,30 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
                 name: f.attr("name").unwrap_or("").to_string(),
                 database: f.flag("databaseField", true),
                 items,
+                calc_items,
                 group,
                 formula: f.attr("formula").map(str::to_string),
             });
+        }
+    }
+    let mut calculated_items = Vec::new();
+    if let Some(ci) = x.child("calculatedItems") {
+        for item in capped(ci.kids("calculatedItem"), &mut truncated) {
+            let area_ref = item.child("pivotArea").and_then(|a| a.child("references")).and_then(|r| r.kids("reference").next());
+            let field = item.attr_u32("field").or_else(|| area_ref.and_then(|r| r.attr_u32("field"))).map(|i| i as usize);
+            let Some(field_idx) = field.filter(|i| *i < fields.len()) else { continue };
+            let formula = item.attr("formula").unwrap_or("").trim();
+            if formula.is_empty() {
+                continue;
+            }
+            let formula = if formula.starts_with('=') { formula.to_string() } else { format!("={formula}") };
+            let x_idx = area_ref.and_then(|r| r.child("x")).and_then(|x| x.attr_u32("v")).map(|v| v as usize);
+            let f = &fields[field_idx];
+            let name = x_idx
+                .and_then(|x| x.checked_sub(f.items.len()).and_then(|k| f.calc_items.get(k).cloned()))
+                .or_else(|| f.calc_items.last().cloned())
+                .unwrap_or_else(|| format!("Item{}", calculated_items.len() + 1));
+            calculated_items.push(CalcItemIn { field: field_idx, name, formula });
         }
     }
     if truncated {
@@ -248,7 +291,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
         cx.warn("a PivotTable's cache has no fields; kept as plain cells");
         return None;
     }
-    Some(CacheIn { source, fields, kept: None })
+    Some(CacheIn { source, fields, calculated_items, kept: None })
 }
 
 /// Reads the PivotTables related to a worksheet part. Those whose source is in another workbook,
@@ -477,9 +520,6 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     pt.empty_caption = caption("missingCaption").filter(|_| x.flag("showMissing", true));
     pt.show_values_row = !x14_ext(x, EXT_X14_TABLE).is_some_and(|e| e.flag("hideValuesRow", false));
     pt.classic_layout = x.flag("gridDropZones", false);
-    if x.child("calculatedItems").is_some() {
-        cx.warn(format!("PivotTable \"{}\": calculated items are not supported", pt.name));
-    }
     let value_filters_in = read_value_filters_in(cx, x);
 
     let mut filters: Vec<PivotFilter> = Vec::new();
@@ -700,6 +740,13 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
         }
     }
 
+    // Calculated items from the cache, naming items from its shared items.
+    for ci in &cache.calculated_items {
+        let Some(field) = cache.fields.get(ci.field).map(|f| f.name.clone()) else { continue };
+        if !pt.calculated_items.iter().any(|c| c.field.eq_ignore_ascii_case(&field) && c.name.eq_ignore_ascii_case(&ci.name)) {
+            pt.calculated_items.push(PivotCalcItem { field, name: ci.name.clone(), formula: ci.formula.clone() });
+        }
+    }
     if truncated {
         cx.warn(format!("PivotTable \"{}\": field lists past {MAX_FIELDS} entries were dropped; the table is incomplete", pt.name));
     }

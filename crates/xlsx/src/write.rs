@@ -138,6 +138,10 @@ pub struct Out {
     pub table_id: u32,
     /// Number of slicer parts written (`xl/slicers/slicerN.xml`).
     pub slicers: u32,
+    /// Number of timeline parts written (`xl/timelines/timelineN.xml`).
+    pub timelines: u32,
+    /// Timeline cache parts collected while sheets are written.
+    pub timeline_caches: Vec<crate::timeline::TimelineCacheOut>,
     /// Table slicer caches collected while sheets are written; their parts and the workbook
     /// `extLst` that lists them are emitted after the sheet loop.
     pub slicer_caches: Vec<crate::slicer::CacheOut>,
@@ -339,6 +343,8 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         table_id: 0,
         slicers: 0,
         slicer_caches: vec![],
+        timelines: 0,
+        timeline_caches: vec![],
         dynamic_arrays: false,
         needs_calc: false,
         cell_pictures: Default::default(),
@@ -377,8 +383,23 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         slicer_ext = crate::slicer::workbook_ext(&rids);
     }
 
+    // Timeline caches: one part each, listed in the workbook extLst.
+    let mut timeline_ext = String::new();
+    if !out.timeline_caches.is_empty() {
+        let caches = std::mem::take(&mut out.timeline_caches);
+        let mut rids = Vec::with_capacity(caches.len());
+        for (i, c) in caches.iter().enumerate() {
+            let n = i + 1;
+            let cache_id = pivots.cache_id_for(wb, &c.pivot).unwrap_or(0);
+            let xml = crate::timeline::cache_part(c, cache_id, wb.date_system);
+            out.part(&format!("xl/timelineCaches/timelineCache{n}.xml"), Some(crate::timeline::CT_TIMELINE_CACHE), xml.into_bytes());
+            rids.push(wb_rels.add_uri(crate::timeline::REL_TIMELINE_CACHE, &format!("timelineCaches/timelineCache{n}.xml")));
+        }
+        timeline_ext = crate::timeline::workbook_ext(&rids);
+    }
+
     let w = write_workbook_xml(
-        WorkbookHeader { wb, active, slicer_ext: &slicer_ext },
+        WorkbookHeader { wb, active, slicer_ext: &slicer_ext, timeline_ext: &timeline_ext },
         &sheets_xml,
         &names,
         &kept,
@@ -525,6 +546,7 @@ struct WorkbookHeader<'a> {
     wb: &'a Workbook,
     active: usize,
     slicer_ext: &'a str,
+    timeline_ext: &'a str,
 }
 
 fn write_workbook_xml(
@@ -536,7 +558,7 @@ fn write_workbook_xml(
     wb_rels: &mut Rels,
     needs_calc: bool,
 ) -> String {
-    let WorkbookHeader { wb, active, slicer_ext } = header;
+    let WorkbookHeader { wb, active, slicer_ext, timeline_ext } = header;
     let mut w = format!("{XML_DECL}<workbook xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\">");
     // A workbook read from a file keeps its <fileVersion> as it was: Excel trusts the saved values
     // only when appName is "xl" (#799). One without names GridCraft (#1699), and Excel recalculates it.
@@ -569,6 +591,7 @@ fn write_workbook_xml(
     }
     let mut exts = crate::passthrough::workbook_elements(wb, "ext");
     exts.push_str(slicer_ext);
+    exts.push_str(timeline_ext);
     if let Some(syntax) = wb.calc.indirect_reference_syntax {
         exts.push_str(&crate::extlist::reference_syntax_extension(syntax));
     }

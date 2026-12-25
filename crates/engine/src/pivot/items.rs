@@ -21,6 +21,8 @@ pub(super) struct Item {
     pub(super) caption: Option<String>,
     /// Position in the field's manual item order.
     rank: Option<usize>,
+    /// A calculated item (its value comes from a formula over the field's other items).
+    pub(super) calculated: bool,
 }
 
 impl Item {
@@ -117,6 +119,7 @@ fn make_item(wb: &Workbook, v: &Value, grouping: Grouping, fmt: &str, date: bool
         formatted,
         caption: None,
         rank: None,
+        calculated: false,
     };
     match v {
         Value::Empty => ("b".into(), it(Value::text("(blank)"), "(blank)".into(), 5, 0.0, false)),
@@ -154,6 +157,37 @@ impl FieldItems {
         self.items.push(item);
         self.index.insert(key, i);
         i
+    }
+    /// Adds a calculated item at the end of the field (its formula is evaluated lazily).
+    pub(super) fn add_calculated(&mut self, name: &str) -> Option<u32> {
+        if self.items.iter().any(|it| it.calculated && it.label.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        let key = format!("c{}", name.to_lowercase());
+        if self.index.contains_key(&key) {
+            return None;
+        }
+        let i = self.items.len() as u32;
+        self.items.push(Item {
+            value: Value::text(name),
+            label: name.to_string(),
+            class: 1,
+            num: 0.0,
+            text: name.to_lowercase(),
+            first: usize::MAX,
+            formatted: false,
+            caption: None,
+            rank: None,
+            calculated: true,
+        });
+        self.index.insert(key, i);
+        Some(i)
+    }
+    pub(super) fn labels(&self) -> Vec<String> {
+        self.items.iter().map(|it| it.label.clone()).collect()
+    }
+    pub(super) fn calculated_indices(&self) -> Vec<u32> {
+        self.items.iter().enumerate().filter(|(_, it)| it.calculated).map(|(i, _)| i as u32).collect()
     }
     pub(super) fn get(&self, i: u32) -> Option<&Item> {
         self.items.get(i as usize)
@@ -416,7 +450,15 @@ pub(super) fn build_tree(paths: &[&[u32]], depth: usize, fields: &[&PivotField],
         (None, None) => Ordering::Equal,
     };
     nodes.sort_by(|(ka, a), (kb, b)| by_key(ka, kb).then_with(|| by_label(a, b)));
-    nodes.into_iter().map(|(_, n)| n).collect()
+    let mut out: Vec<Node> = nodes.into_iter().map(|(_, n)| n).collect();
+    // Calculated items have no source records of their own; they appear after the field's own
+    // items at every level of the axis.
+    if let Some(fi) = items.get(depth) {
+        for item in fi.calculated_indices() {
+            out.push(Node { item, children: vec![] });
+        }
+    }
+    out
 }
 
 pub(super) fn is_collapsed(field: &PivotField, label: &str) -> bool {

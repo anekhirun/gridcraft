@@ -6,7 +6,7 @@ use std::sync::Arc;
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
-use gridcraft_engine::model::{Anchor, ObjKind, ObjRef, ShapeKind, Sheet, Workbook};
+use gridcraft_engine::model::{Anchor, ObjKind, ObjRef, ShapeKind, Sheet, TimelineRange, Workbook};
 
 use crate::SheetApp;
 use crate::grid::Geo;
@@ -434,6 +434,7 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         done(start, r);
     }
     paint_slicers(p, geo, wb, si, sh);
+    paint_timelines(p, geo, wb, si, sh);
     // Form controls sit above every other object.
     let hover = p.ctx().input(|i| i.pointer.hover_pos()).map(|h| geo.mirror_pos(h)).filter(|h| geo.in_cells(*h));
     for c in &sh.controls {
@@ -558,6 +559,172 @@ pub fn slicer_click(geo: &Geo, sh: &Sheet, wb: &Workbook, si: usize, p: Pos2) ->
             }
         }
         return None; // inside this (topmost) slicer, but on its header/background → select/drag
+    }
+    None
+}
+
+/// Geometry of a timeline's parts within its screen rect.
+pub struct TimelineLayout {
+    pub header: Rect,
+    pub clear: Rect,
+    pub track: Rect,
+    pub selection: Option<Rect>,
+    pub start_handle: Rect,
+    pub end_handle: Rect,
+}
+
+pub fn timeline_layout(rect: Rect, z: f32, bounds: (f64, f64), range: Option<TimelineRange>) -> TimelineLayout {
+    let header_h = 26.0 * z;
+    let pad = 8.0 * z;
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
+    let cb = 16.0 * z;
+    let clear = Rect::from_min_size(pos2(header.right() - pad - cb, header.top() + (header_h - cb) / 2.0), vec2(cb, cb));
+    let track_w = (rect.width() - 2.0 * pad).max(1.0);
+    let track_h = 14.0 * z;
+    let track = Rect::from_min_size(pos2(rect.left() + pad, header.bottom() + 12.0 * z), vec2(track_w, track_h));
+    let (lo, hi) = if bounds.1 > bounds.0 { bounds } else { (bounds.0, bounds.0 + 1.0) };
+    let at = |v: f64| track.left() + (((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32) * track.width();
+    let (selection, start_x, end_x) = match range {
+        Some(r) => {
+            let a = at(r.start.min(r.end));
+            let b = at(r.start.max(r.end)).max(a + 3.0 * z);
+            (Some(Rect::from_min_max(pos2(a, track.top()), pos2(b.min(track.right()), track.bottom()))), a, b.min(track.right()))
+        }
+        None => (None, track.left(), track.right()),
+    };
+    let hs = 9.0 * z;
+    let handle = |x: f32| Rect::from_center_size(pos2(x, track.center().y), vec2(hs, hs.max(track.height() + 6.0 * z)));
+    TimelineLayout { header, clear, track, selection, start_handle: handle(start_x), end_handle: handle(end_x) }
+}
+
+fn paint_timelines(p: &Painter, geo: &Geo, wb: &Workbook, si: usize, sh: &Sheet) {
+    let tk = theme::Tokens::get(p.ctx());
+    let lang = crate::i18n::current(p.ctx());
+    for tl in &sh.timelines {
+        let r = anchor_rect(geo, sh, &tl.anchor);
+        if !r.intersects(p.clip_rect()) {
+            continue;
+        }
+        let bounds = gridcraft_engine::cmd::timeline::timeline_bounds(wb, si, tl).unwrap_or((0.0, 1.0));
+        let lay = timeline_layout(r, geo.z, bounds, tl.range);
+        let radius = 4.0 * geo.z;
+        p.rect_filled(r.translate(vec2(0.0, 1.5)), radius, Color32::from_black_alpha(18));
+        p.rect_filled(r, radius, tk.window);
+        p.rect_stroke(r, radius, Stroke::new(1.0, tk.separator), StrokeKind::Inside);
+        p.rect_filled(lay.header, radius, tk.accent_soft);
+        p.rect_filled(Rect::from_min_max(pos2(lay.header.left(), lay.header.bottom() - radius), lay.header.max), 0.0, tk.accent_soft);
+        let cap = if tl.caption.is_empty() { tl.field.clone() } else { tl.caption.clone() };
+        p.text(lay.header.left_center() + vec2(8.0 * geo.z, 0.0), Align2::LEFT_CENTER, cap, theme::ui_bold(12.5 * geo.z), tk.accent_dark);
+        let filtered = tl.range.is_some();
+        if let Some(icon) = crate::icons::from_name("filter") {
+            crate::icons::paint(p, lay.clear, icon, if filtered { tk.accent } else { tk.text_dim });
+        }
+        let mut status = lang.tr("All").to_string();
+        if let Some(r) = tl.range {
+            status = format!(
+                "{} – {}",
+                gridcraft_engine::cmd::timeline::format_date(wb, r.start.min(r.end)),
+                gridcraft_engine::cmd::timeline::format_date(wb, r.start.max(r.end))
+            );
+        }
+        p.text(lay.header.right_center() - vec2(24.0 * geo.z, 0.0), Align2::RIGHT_CENTER, status, theme::ui_font(11.0 * geo.z), tk.accent_dark);
+        p.rect_filled(lay.track, 3.0 * geo.z, tk.hover);
+        if let Some(sel) = lay.selection {
+            p.rect_filled(sel, 3.0 * geo.z, tk.accent);
+        }
+        if filtered {
+            for h in [lay.start_handle, lay.end_handle] {
+                p.rect_filled(h, 2.0 * geo.z, tk.accent_dark);
+            }
+        } else {
+            p.rect_filled(
+                Rect::from_center_size(pos2(lay.track.left(), lay.track.center().y), vec2(4.0 * geo.z, lay.track.height() + 4.0 * geo.z)),
+                2.0 * geo.z,
+                tk.accent,
+            );
+            p.rect_filled(
+                Rect::from_center_size(pos2(lay.track.right(), lay.track.center().y), vec2(4.0 * geo.z, lay.track.height() + 4.0 * geo.z)),
+                2.0 * geo.z,
+                tk.accent,
+            );
+        }
+        let under = lay.track.bottom() + 6.0 * geo.z;
+        let (lo, hi) = if bounds.1 > bounds.0 { bounds } else { (bounds.0, bounds.0 + 1.0) };
+        p.text(
+            pos2(lay.track.left(), under),
+            Align2::LEFT_TOP,
+            gridcraft_engine::cmd::timeline::format_date(wb, lo),
+            theme::ui_font(10.0 * geo.z),
+            tk.text_dim,
+        );
+        p.text(
+            pos2(lay.track.right(), under),
+            Align2::RIGHT_TOP,
+            gridcraft_engine::cmd::timeline::format_date(wb, hi),
+            theme::ui_font(10.0 * geo.z),
+            tk.text_dim,
+        );
+    }
+}
+
+/// What a click inside a timeline hit.
+pub enum TimelineAction {
+    Clear,
+    Select { start: f64, end: f64 },
+}
+
+/// A click on a timeline's track sets or resizes its date range; a click on the clear button
+/// clears the filter. A click elsewhere in a timeline returns `None` (select/drag).
+pub fn timeline_click(geo: &Geo, sh: &Sheet, wb: &Workbook, si: usize, p: Pos2) -> Option<(u32, TimelineAction)> {
+    if !geo.cells.contains(p) || objects_hidden(wb) {
+        return None;
+    }
+    const SECOND: f64 = 1.0 / 86_400.0;
+    for tl in sh.timelines.iter().rev() {
+        let r = anchor_rect(geo, sh, &tl.anchor);
+        if !r.contains(p) {
+            continue;
+        }
+        let bounds = gridcraft_engine::cmd::timeline::timeline_bounds(wb, si, tl).unwrap_or((0.0, 1.0));
+        let lay = timeline_layout(r, geo.z, bounds, tl.range);
+        if lay.clear.contains(p) {
+            return Some((tl.id, TimelineAction::Clear));
+        }
+        let hit =
+            Rect::from_min_max(pos2(lay.track.left(), lay.track.top() - 6.0 * geo.z), pos2(lay.track.right(), lay.track.bottom() + 6.0 * geo.z));
+        if hit.contains(p) {
+            let (lo, hi) = if bounds.1 > bounds.0 { bounds } else { (bounds.0, bounds.0 + 1.0) };
+            let t = ((p.x - lay.track.left()) / lay.track.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            let raw = lo + t * (hi - lo);
+            let day = raw.floor().clamp(lo.floor(), hi.floor());
+            let day_end = (day + 1.0 - SECOND).min(hi.max(day + 1.0 - SECOND));
+            let action = match tl.range {
+                Some(cur) => {
+                    let start = cur.start.min(cur.end);
+                    let end = cur.start.max(cur.end);
+                    if Rect::from_min_max(
+                        pos2(lay.start_handle.left() - 2.0 * geo.z, lay.start_handle.top()),
+                        pos2(lay.start_handle.right() + 2.0 * geo.z, lay.start_handle.bottom()),
+                    )
+                    .contains(p)
+                    {
+                        TimelineAction::Select { start: day.min(end.floor()).max(lo.floor()), end }
+                    } else if Rect::from_min_max(
+                        pos2(lay.end_handle.left() - 2.0 * geo.z, lay.end_handle.top()),
+                        pos2(lay.end_handle.right() + 2.0 * geo.z, lay.end_handle.bottom()),
+                    )
+                    .contains(p)
+                    {
+                        TimelineAction::Select { start, end: day_end.max(start) }
+                    } else {
+                        TimelineAction::Select { start: day, end: day_end }
+                    }
+                }
+                None => TimelineAction::Select { start: day, end: day_end },
+            };
+            return Some((tl.id, action));
+        }
+        return None;
     }
     None
 }
@@ -705,6 +872,12 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
             return Some((ObjRef::new(ObjKind::Slicer, sl.id), r));
         }
     }
+    for tl in sh.timelines.iter().rev() {
+        let r = anchor_rect(geo, sh, &tl.anchor);
+        if r.contains(p) {
+            return Some((ObjRef::new(ObjKind::Timeline, tl.id), r));
+        }
+    }
     for ch in sh.charts.iter().rev() {
         let r = anchor_rect(geo, sh, &ch.anchor);
         if r.expand(4.0).contains(p) {
@@ -831,5 +1004,71 @@ pub(crate) mod tests {
             out.textures_delta.clear();
         }
         assert!(checked);
+    }
+
+    #[test]
+    fn timeline_layout_marks_the_selected_range_and_clear_button() {
+        let r = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 64.0));
+        let none = timeline_layout(r, 1.0, (10.0, 20.0), None);
+        assert!(none.selection.is_none());
+        assert!(none.clear.right() <= r.right() && none.clear.left() > r.left());
+        let lay = timeline_layout(r, 1.0, (10.0, 20.0), Some(TimelineRange { start: 15.0, end: 18.0 }));
+        let sel = lay.selection.expect("selected range");
+        assert!(sel.left() > lay.track.left() && sel.right() < lay.track.right());
+        assert!(lay.start_handle.center().x <= sel.left() + 0.01);
+        assert!(lay.end_handle.center().x >= sel.right() - 0.01);
+    }
+
+    #[test]
+    fn timeline_click_selects_and_clears_a_range() {
+        use gridcraft_engine::Session;
+        use gridcraft_engine::model::TimelineRange;
+        use serde_json::json;
+
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute(
+            "range.setValues",
+            json!({"range": "A1", "values": [["Region","Date","Sales"],["East","1/1/2026",10],["West","1/2/2026",20],["East","1/3/2026",30]]}),
+        )
+        .unwrap();
+        s.execute("insert.pivotTable", json!({"rows": ["Region"], "values": ["Sales"]})).unwrap();
+        let id = s.execute("insert.timeline", json!({"field": "Date", "at": "E3"})).unwrap()["timeline"].as_u64().unwrap();
+        let (bounds, track_center, track_left, track_w, clear_center) = {
+            let d = s.doc().unwrap();
+            let wb = &d.wb;
+            let si = wb.active_sheet();
+            let sh = wb.sheet(si).unwrap();
+            let tl = &sh.timelines[0];
+            let geo = Geo::new(sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0)), vec2(0.0, 0.0));
+            let r = anchor_rect(&geo, sh, &tl.anchor);
+            let bounds = gridcraft_engine::cmd::timeline::timeline_bounds(wb, si, tl).unwrap();
+            let lay = timeline_layout(r, geo.z, bounds, None);
+            (bounds, lay.track.center(), lay.track.left(), lay.track.width(), lay.clear.center())
+        };
+        // The first day occupies the first third of the track.
+        let p = pos2(track_left + track_w * 0.08, track_center.y);
+        let (_, act) = {
+            let d = s.doc().unwrap();
+            let wb = &d.wb;
+            let si = wb.active_sheet();
+            let sh = wb.sheet(si).unwrap();
+            let geo = Geo::new(sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0)), vec2(0.0, 0.0));
+            timeline_click(&geo, sh, wb, si, p).unwrap()
+        };
+        let TimelineAction::Select { start, end } = act else { panic!("expected a day selection") };
+        assert!(start >= bounds.0 && start <= bounds.1 && end > start);
+        s.execute("timeline.setRange", json!({"timeline": id, "start": start, "end": end})).unwrap();
+        let filtered = s.doc().unwrap().wb.active().unwrap().timelines[0].range;
+        assert!(matches!(filtered, Some(TimelineRange { .. })), "the click selected a range and refreshed the report");
+        let (_, clear) = {
+            let d = s.doc().unwrap();
+            let wb = &d.wb;
+            let si = wb.active_sheet();
+            let sh = wb.sheet(si).unwrap();
+            let geo = Geo::new(sh, Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0)), vec2(0.0, 0.0));
+            timeline_click(&geo, sh, wb, si, clear_center).unwrap()
+        };
+        assert!(matches!(clear, TimelineAction::Clear));
     }
 }

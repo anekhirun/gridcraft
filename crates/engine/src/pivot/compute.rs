@@ -1,3 +1,4 @@
+use super::item_calc::ItemCalcSet;
 use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, is_collapsed, item_label};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
@@ -20,7 +21,7 @@ pub const NOT_A_VALUE_CELL: &str = "select a value cell in a PivotTable";
 pub fn detail_records(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize, row: u32, col: u32) -> Result<Option<(Source, Vec<usize>)>, String> {
     let src = read_source(wb, &pt.source, pivot_sheet)?;
     let mut probe = Probe { at: Some((row as usize, col as usize)), hit: None, paths: Some(Vec::new()), cells: None };
-    let out = compute_from(wb, pt, &src, Some(&mut probe))?;
+    let out = compute_from(wb, pt, &src, pivot_sheet, Some(&mut probe))?;
     // Checked first: in a stale report even a cell that computes as a label may show a value.
     check_current(wb, pt, pivot_sheet, &out)?;
     let Some((rp, cp)) = probe.hit else { return Ok(None) };
@@ -35,7 +36,7 @@ pub fn detail_records(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize, row: u
 pub fn detail_cells(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<HashSet<(u32, u32)>, String> {
     let src = read_source(wb, &pt.source, pivot_sheet)?;
     let mut probe = Probe { at: None, hit: None, paths: None, cells: Some(HashSet::new()) };
-    let out = compute_from(wb, pt, &src, Some(&mut probe))?;
+    let out = compute_from(wb, pt, &src, pivot_sheet, Some(&mut probe))?;
     check_current(wb, pt, pivot_sheet, &out)?;
     Ok(probe.cells.unwrap_or_default().into_iter().map(|(r, c)| (r as u32, c as u32)).collect())
 }
@@ -93,6 +94,8 @@ struct AggregateInput<'a> {
     keep: Option<&'a [bool]>,
     /// Collect each counted record's paths for a later value-filter pass.
     collect_paths: bool,
+    /// Active timelines on the pivot's sheet: (date field column, selected start, selected end).
+    timelines: &'a [(usize, f64, f64)],
 }
 
 #[derive(Default)]
@@ -120,6 +123,12 @@ fn aggregate_record(
 ) -> Result<(), String> {
     if input.keep.is_some_and(|keep| !keep.get(ri).copied().unwrap_or(true)) {
         return Ok(());
+    }
+    for &(column, start, end) in input.timelines {
+        match rec.get(column) {
+            Some(Value::Number(n)) if *n >= start && *n <= end => {}
+            _ => return Ok(()),
+        }
     }
     for (((c, _, group, _), fmt), selected) in input.filters.iter().zip(input.filter_fmts).zip(input.filter_sets) {
         if let Some(selected) = selected {
@@ -238,7 +247,21 @@ fn apply_value_filters(input: AggregateInput<'_>, filters: &[ValueFilterAt<'_>],
     let mut keep = vec![true; input.src.rows.len()];
     for at in filters {
         let data = aggregate_source(AggregateInput { keep: Some(&keep), collect_paths: true, ..input }, &mut None)?;
-        let lookup = ValueLookup { wb: input.wb, source: input.src, calc, vals: input.vals, extra: input.extra, aggs: &data.aggs, value_count };
+        let empty_calc = ItemCalcSet::default();
+        let lookup = ValueLookup {
+            wb: input.wb,
+            source: input.src,
+            calc,
+            vals: input.vals,
+            extra: input.extra,
+            aggs: &data.aggs,
+            value_count,
+            item_calc: &empty_calc,
+            row_fields: &[],
+            col_fields: &[],
+            row_items: &[],
+            col_items: &[],
+        };
         let Some(vi) = input.vals.iter().position(|(_, v)| v.name.eq_ignore_ascii_case(&at.filter.by)) else { continue };
         let path_of = |rp: &[u32], cp: &[u32]| -> Vec<u32> {
             match at.axis {
@@ -437,10 +460,19 @@ struct ValueLookup<'a> {
     extra: &'a [usize],
     aggs: &'a AggMap,
     value_count: usize,
+    item_calc: &'a ItemCalcSet,
+    row_fields: &'a [&'a PivotField],
+    col_fields: &'a [&'a PivotField],
+    row_items: &'a [FieldItems],
+    col_items: &'a [FieldItems],
 }
 
 impl ValueLookup<'_> {
     fn get(&self, row_path: &[u32], col_path: &[u32], value_index: usize) -> Option<Value> {
+        self.get_active(row_path, col_path, value_index, &mut Vec::new(), 0)
+    }
+
+    fn raw_get(&self, row_path: &[u32], col_path: &[u32], value_index: usize) -> Option<Value> {
         let (source, definition) = self.vals.get(value_index)?;
         let accumulators = self.aggs.get(&(row_path.to_vec(), col_path.to_vec()))?;
         match source {
@@ -457,6 +489,78 @@ impl ValueLookup<'_> {
                 Some(self.calc.value(self.wb, *index, &sum))
             }
         }
+    }
+
+    fn find_calc(&self, row_path: &[u32], col_path: &[u32]) -> Option<(Axis, usize, usize)> {
+        for (depth, &item) in row_path.iter().enumerate() {
+            if let Some((field, it)) = self.row_fields.get(depth).and_then(|f| self.row_items.get(depth).map(|fi| (*f, fi)))
+                && let Some(it) = it.get(item)
+                && it.calculated
+                && let Some(ci) = self.item_calc.index(&field.source_col, &it.label)
+            {
+                return Some((Axis::Rows, depth, ci));
+            }
+        }
+        for (depth, &item) in col_path.iter().enumerate() {
+            if let Some((field, it)) = self.col_fields.get(depth).and_then(|f| self.col_items.get(depth).map(|fi| (*f, fi)))
+                && let Some(it) = it.get(item)
+                && it.calculated
+                && let Some(ci) = self.item_calc.index(&field.source_col, &it.label)
+            {
+                return Some((Axis::Columns, depth, ci));
+            }
+        }
+        None
+    }
+
+    fn get_active(&self, row_path: &[u32], col_path: &[u32], value_index: usize, active: &mut Vec<usize>, depth: usize) -> Option<Value> {
+        if let Some((axis, at, ci)) = self.find_calc(row_path, col_path) {
+            return Some(self.eval_calc(axis, at, ci, row_path, col_path, value_index, active, depth));
+        }
+        self.raw_get(row_path, col_path, value_index)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_calc(
+        &self,
+        axis: Axis,
+        at: usize,
+        ci: usize,
+        row_path: &[u32],
+        col_path: &[u32],
+        value_index: usize,
+        active: &mut Vec<usize>,
+        depth: usize,
+    ) -> Value {
+        if depth > ItemCalcSet::depth() || active.contains(&ci) {
+            return Value::Error(CellError::Ref);
+        }
+        let Some(compiled) = self.item_calc.compiled(ci) else { return Value::Error(CellError::Name) };
+        active.push(ci);
+        let items = match axis {
+            Axis::Rows => self.row_items.get(at),
+            Axis::Columns => self.col_items.get(at),
+        };
+        let mut args = Vec::with_capacity(compiled.refs.len());
+        for name in &compiled.refs {
+            let Some(item) = items.and_then(|fi| fi.find(name)) else {
+                args.push(Value::Error(CellError::Ref));
+                continue;
+            };
+            let mut rp = row_path.to_vec();
+            let mut cp = col_path.to_vec();
+            if axis == Axis::Rows {
+                if let Some(slot) = rp.get_mut(at) {
+                    *slot = item;
+                }
+            } else if let Some(slot) = cp.get_mut(at) {
+                *slot = item;
+            }
+            args.push(self.get_active(&rp, &cp, value_index, active, depth + 1).unwrap_or(Value::Empty));
+        }
+        let value = crate::pivot_calc::eval(self.wb, compiled, &args);
+        active.pop();
+        value
     }
 }
 
@@ -684,7 +788,56 @@ fn data_columns(specs: &[ColSpec], has_column_fields: bool, on_rows: bool, value
     Ok(columns)
 }
 
-pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut probe: Option<&mut Probe>) -> Result<Output, String> {
+fn add_calculated_items(
+    pt: &PivotTable,
+    rows: &[(usize, &PivotField)],
+    cols: &[(usize, &PivotField)],
+    row_items: &mut [FieldItems],
+    col_items: &mut [FieldItems],
+) -> ItemCalcSet {
+    let item_calc = ItemCalcSet::new(pt, &|field| {
+        let find = |list: &[(usize, &PivotField)], items: &[FieldItems]| -> Option<Vec<String>> {
+            list.iter().zip(items).find(|((_, f), _)| f.source_col.eq_ignore_ascii_case(field)).map(|(_, fi)| fi.labels())
+        };
+        find(rows, row_items).or_else(|| find(cols, col_items)).unwrap_or_default()
+    });
+    for (field, fi) in rows.iter().map(|(_, f)| *f).zip(row_items.iter_mut()) {
+        for ci in item_calc.indices_for_field(&field.source_col) {
+            if let Some(item) = pt.calculated_items.get(ci) {
+                fi.add_calculated(&item.name);
+            }
+        }
+    }
+    for (field, fi) in cols.iter().map(|(_, f)| *f).zip(col_items.iter_mut()) {
+        for ci in item_calc.indices_for_field(&field.source_col) {
+            if let Some(item) = pt.calculated_items.get(ci) {
+                fi.add_calculated(&item.name);
+            }
+        }
+    }
+    item_calc
+}
+
+fn timeline_filters(wb: &Workbook, pt: &PivotTable, src: &Source, pivot_sheet: usize) -> Vec<(usize, f64, f64)> {
+    let Some(sh) = wb.sheet(pivot_sheet) else { return vec![] };
+    sh.timelines
+        .iter()
+        .filter(|t| t.pivot.eq_ignore_ascii_case(&pt.name))
+        .filter_map(|t| {
+            let range = t.range?;
+            let col = src.col(&t.field)?;
+            Some((col, range.start.min(range.end), range.start.max(range.end)))
+        })
+        .collect()
+}
+
+pub(super) fn compute_from(
+    wb: &Workbook,
+    pt: &PivotTable,
+    src: &Source,
+    pivot_sheet: usize,
+    mut probe: Option<&mut Probe>,
+) -> Result<Output, String> {
     let fmt_of = |c: usize| src.formats.get(c).cloned().unwrap_or_else(|| "General".into());
     let rows: Vec<(usize, &PivotField)> = pt.rows.iter().filter_map(|f| src.col(&f.source_col).map(|c| (c, f))).collect();
     let cols: Vec<(usize, &PivotField)> = pt.columns.iter().filter_map(|f| src.col(&f.source_col).map(|c| (c, f))).collect();
@@ -725,6 +878,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let col_fmts: Vec<String> = cols.iter().map(|(c, f)| field_fmt(*c, f)).collect();
     let row_dates: Vec<Vec<bool>> = rows.iter().map(|(c, f)| date_flags(wb, src, *c, f.date_group)).collect();
     let col_dates: Vec<Vec<bool>> = cols.iter().map(|(c, f)| date_flags(wb, src, *c, f.date_group)).collect();
+    let timelines = timeline_filters(wb, pt, src, pivot_sheet);
     let input = AggregateInput {
         wb,
         pt,
@@ -743,6 +897,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         empty,
         keep: None,
         collect_paths: false,
+        timelines: &timelines,
     };
     let row_axis: Vec<&PivotField> = rows.iter().map(|(_, f)| *f).collect();
     let col_axis: Vec<&PivotField> = cols.iter().map(|(_, f)| *f).collect();
@@ -751,6 +906,9 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     let aggregate = aggregate_source(AggregateInput { keep: keep.as_deref(), ..input }, &mut probe)?;
     let AggregateData { mut row_items, mut col_items, aggs, row_set, col_set, col_leaves: _, paths: _ } = aggregate;
 
+    // Calculated items compile against the fields' source item labels before the virtual items
+    // are added to the field caches.
+    let item_calc = add_calculated_items(pt, &rows, &cols, &mut row_items, &mut col_items);
     for (fi, (_, f)) in row_items.iter_mut().zip(rows.iter()) {
         fi.apply(f);
     }
@@ -758,27 +916,24 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         fi.apply(f);
     }
 
-    let get = |rp: &[u32], cp: &[u32], vi: usize| -> Option<Value> {
-        let (vs, v) = vals.get(vi)?;
-        let accs = aggs.get(&(rp.to_vec(), cp.to_vec()))?;
-        match vs {
-            ValSrc::Col(_) => accs.get(vi).map(|a| a.result(v.func)),
-            ValSrc::Calc(i) => {
-                let sum = |name: &str| -> Value {
-                    src.col(name)
-                        .and_then(|c| extra.iter().position(|x| *x == c))
-                        .and_then(|j| accs.get(k + j))
-                        .map(|a| a.result(PivotFunc::Sum))
-                        .unwrap_or(Value::Number(0.0))
-                };
-                Some(calc.value(wb, *i, &sum))
-            }
-        }
-    };
-
     // ---- axes
     let row_fields: Vec<&PivotField> = rows.iter().map(|(_, f)| *f).collect();
     let col_fields: Vec<&PivotField> = cols.iter().map(|(_, f)| *f).collect();
+    let lookup = ValueLookup {
+        wb,
+        source: src,
+        calc: &calc,
+        vals: &vals,
+        extra: &extra,
+        aggs: &aggs,
+        value_count: k,
+        item_calc: &item_calc,
+        row_fields: &row_fields,
+        col_fields: &col_fields,
+        row_items: &row_items,
+        col_items: &col_items,
+    };
+    let get = |rp: &[u32], cp: &[u32], vi: usize| -> Option<Value> { lookup.get(rp, cp, vi) };
     let row_paths: Vec<&[u32]> = row_set.iter().map(Vec::as_slice).collect();
     let col_paths: Vec<&[u32]> = col_set.iter().map(Vec::as_slice).collect();
     // The other-axis path a sort scope names: its items of the other axis's fields, outer first,
@@ -812,7 +967,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
 
     let val_names: Vec<String> = vals.iter().map(|(_, v)| v.name.clone()).collect();
     let grand_caption = pt.grand_total_caption.as_deref().unwrap_or("Grand Total");
-    let ctx = Ctx { pt, rows: row_fields.clone(), row_items, row_fmts: row_fmts.clone(), vpos, val_names: val_names.clone() };
+    let ctx = Ctx { pt, rows: row_fields.clone(), row_items: &row_items, row_fmts: row_fmts.clone(), vpos, val_names: val_names.clone() };
     let mut lines: Vec<Line> = Vec::new();
     if row_levels == 0 {
         lines.push(Line { kind: LineKind::Item(false), leaf: true, path: vec![], values: true, labels: vec![], vi: None });
@@ -945,7 +1100,6 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             }),
         })
         .collect();
-    let lookup = ValueLookup { wb, source: src, calc: &calc, vals: &vals, extra: &extra, aggs: &aggs, value_count: k };
     let mut chart_rows: Vec<u32> = Vec::new();
     let chart_cols: Vec<(u32, String)> = data_cols
         .iter()
@@ -1066,7 +1220,7 @@ fn fill_line_values(
             value_index: *vi,
             row_fields,
             col_fields,
-            row_items: &ctx.row_items,
+            row_items: ctx.row_items,
             col_items,
             row_siblings,
             col_siblings,
@@ -1075,7 +1229,7 @@ fn fill_line_values(
         if data.len() >= MAX_INDEXED_CELLS {
             return Err(format!("A PivotTable report can have at most {MAX_INDEXED_CELLS} value cells."));
         }
-        let mut items = item_refs(&ctx.rows, &ctx.row_items, rp);
+        let mut items = item_refs(&ctx.rows, ctx.row_items, rp);
         items.extend(item_refs(col_fields, col_items, cp));
         data.push(PivotDataCell {
             data_field: vdef.name.clone(),

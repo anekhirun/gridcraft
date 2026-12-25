@@ -291,6 +291,8 @@ fn is_modelled_part_key(key: &str) -> bool {
         "xl/featurepropertybag/",
         "xl/slicers/",
         "xl/slicercaches/",
+        "xl/timelines/",
+        "xl/timelinecaches/",
     ];
     EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
 }

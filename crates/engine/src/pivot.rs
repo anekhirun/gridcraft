@@ -21,6 +21,7 @@ use crate::pivot_calc::CalcSet;
 
 mod charts;
 mod compute;
+mod item_calc;
 mod items;
 mod output;
 mod value_filter;
@@ -29,6 +30,7 @@ use charts::rebind_charts;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
+use item_calc::ItemCalcSet;
 pub use items::{distinct_labels, func_caption, item_label};
 #[cfg(test)]
 use output::data_cols_exceed_sheet;
@@ -45,6 +47,26 @@ pub const MAX_VALUE_FIELDS: usize = 256;
 /// Most report value cells a report may have (every one is indexed for GETPIVOTDATA; bigger
 /// reports are rejected).
 pub const MAX_INDEXED_CELLS: usize = 1_000_000;
+/// Most calculated items a PivotTable may have.
+pub const MAX_CALC_ITEMS: usize = item_calc::MAX_CALC_ITEMS;
+
+/// Validates calculated item `index` of `pt` against its field's items, returning the compile or
+/// cycle error. `src` is the pivot's source list.
+pub fn validate_calculated_item(wb: &Workbook, pt: &PivotTable, src: &Source, index: usize) -> Result<(), String> {
+    let field = pt.calculated_items.get(index).ok_or("There's no such calculated item.")?;
+    let axis = pt.rows.iter().chain(pt.columns.iter()).find(|f| f.source_col.eq_ignore_ascii_case(&field.field)).cloned().unwrap_or_default();
+    let set = ItemCalcSet::new(pt, &|name| {
+        let Some(c) = src.col(name) else { return vec![] };
+        distinct_labels(wb, src, c, items::Grouping::of(&axis), 100_000)
+    });
+    if let Some(e) = set.error(index) {
+        return Err(e.to_string());
+    }
+    if set.is_cyclic(index) {
+        return Err(format!("`{}` refers to itself through its formula", field.name));
+    }
+    Ok(())
+}
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -261,7 +283,7 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
 /// Computes a PivotTable report from the workbook.
 pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Output, String> {
     let src = read_source(wb, &pt.source, pivot_sheet)?;
-    compute_from(wb, pt, &src, None)
+    compute_from(wb, pt, &src, pivot_sheet, None)
 }
 
 /// Recomputes a pivot and writes its report. With `replace` false, refuses when the target area

@@ -80,6 +80,15 @@ fn selection_pane_lists_and_stacks_slicers() {
     let mut s = s();
     let objs = every_kind(&mut s);
     let second = id_of(&s.execute("insert.slicer", json!({"column": "Qty", "at": "P2"})).unwrap(), "slicer");
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().timelines.push(gridcraft_model::Timeline {
+        id: 900,
+        pivot: "P".into(),
+        field: "Date".into(),
+        caption: "Date".into(),
+        anchor: Default::default(),
+        range: None,
+        level: 3,
+    });
     let list = s.execute("arrange.selectionPane", json!({})).unwrap();
     let items = list.as_array().unwrap();
     let kinds: Vec<&str> = items.iter().map(|o| o["kind"].as_str().unwrap()).collect();
