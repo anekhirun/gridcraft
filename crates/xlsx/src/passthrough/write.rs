@@ -149,6 +149,29 @@ fn rel_target(r: &PreservedRel, names: &NameMap) -> Option<String> {
     if r.external { Some(r.target.clone()) } else { names.get(&normalize(&r.target)).map(|n| format!("/{n}")) }
 }
 
+/// Whether the original `.rels` bytes still describe the current relationship graph: every
+/// internal target kept its source name and every external target is unchanged (a rebase changes
+/// it). Otherwise the caller regenerates the rels part.
+fn raw_rels_still_match(raw: &[u8], rels: &[PreservedRel], names: &NameMap) -> bool {
+    let Ok(root) = crate::xml::parse(raw) else { return false };
+    let mut before = Vec::new();
+    for r in root.kids("Relationship") {
+        let (Some(id), Some(ty), Some(target)) = (r.attr("Id"), r.attr("Type"), r.attr("Target")) else { return false };
+        let external = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+        before.push((id, ty, target, external));
+    }
+    if before.len() != rels.len() {
+        return false;
+    }
+    rels.iter().all(|r| {
+        let Some((_, ty, target, external)) = before.iter().find(|(id, ..)| *id == r.id) else { return false };
+        if *external != r.external || *ty != r.rel_type {
+            return false;
+        }
+        if r.external { *target == r.target } else { names.get(&normalize(&r.target)).is_some_and(|new| new.eq_ignore_ascii_case(&r.target)) }
+    })
+}
+
 /// A kept part's relationships, ids unchanged, targets renamed.
 pub(super) fn part_rels_xml(rels: &[PreservedRel], names: &NameMap) -> String {
     let mut s = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
@@ -202,7 +225,11 @@ fn write_parts_named(out: &mut Out, parts: &[PreservedPart], mut names: NameMap)
             out.kept.patches.list.push((new.clone(), p.data.clone(), dxfs, p.num_fmts.clone()));
         }
         if !p.rels.is_empty() {
-            out.part(&rels_part_name(&new), None, part_rels_xml(&p.rels, &names).into_bytes());
+            let data = match &p.rels_raw {
+                Some(raw) if raw_rels_still_match(raw, &p.rels, &names) => raw.to_vec(),
+                _ => part_rels_xml(&p.rels, &names).into_bytes(),
+            };
+            out.part(&rels_part_name(&new), None, data);
         }
     }
     names
@@ -633,6 +660,17 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> Workb
         sheets,
         active_chart_tab,
     }
+}
+
+/// Writes the kept digital signatures of the VBA project just written as `project`.
+pub fn write_vba_signatures(wb: &Workbook, project: &str, out: &mut Out) {
+    let Some(p) = wb.preserved.as_deref().filter(|p| !p.vba_rels.is_empty()) else { return };
+    let names = write_parts(out, &p.vba_parts);
+    let data = match &p.vba_rels_raw {
+        Some(raw) if raw_rels_still_match(raw, &p.vba_rels, &names) => raw.to_vec(),
+        _ => part_rels_xml(&p.vba_rels, &names).into_bytes(),
+    };
+    out.part(&rels_part_name(project), None, data);
 }
 
 /// The workbook's kept elements of `slot` that refer to no part (`fileVersion`, `ext`).

@@ -103,6 +103,9 @@ pub struct PreservedPart {
     /// Custom number formats its XML refers to by `numFmtId` (code by id in the source file),
     /// renumbered on save like [`Self::dxfs`] (kept PivotTables and pivot caches).
     pub num_fmts: Vec<(u32, String)>,
+    /// The part's original relationships part bytes, written back unchanged when every
+    /// relationship still targets the same part name (opaque `.rels` parts stay byte-identical).
+    pub rels_raw: Option<Arc<[u8]>>,
 }
 
 /// A raw XML element of an owning part that refers to kept parts, re-emitted on save with its
@@ -204,6 +207,13 @@ pub struct Preserved {
     pub vml: Option<PreservedPart>,
     /// Chart sheets, in file order (workbook owner only).
     pub sheets: Vec<PreservedSheet>,
+    /// The VBA project part's relationships to its signatures (workbook owner only). Kept apart
+    /// from `rels` and `parts`, because they are written only beside the project itself.
+    pub vba_rels: Vec<PreservedRel>,
+    /// Every kept part reachable from `vba_rels`.
+    pub vba_parts: Vec<PreservedPart>,
+    /// The VBA project relationships part's original bytes, when it was read.
+    pub vba_rels_raw: Option<Arc<[u8]>>,
     /// The original parts of the sheet's embedded charts (sheet owner only).
     pub charts: Vec<PreservedChart>,
     /// A native JSON file held chart sheets that could not be read, so none were kept. Set only
@@ -219,6 +229,9 @@ impl Preserved {
             && self.elements.is_empty()
             && self.vml.is_none()
             && self.sheets.is_empty()
+            && self.vba_rels.is_empty()
+            && self.vba_parts.is_empty()
+            && self.vba_rels_raw.is_none()
             && self.charts.is_empty()
     }
     /// Total bytes held.
@@ -226,6 +239,7 @@ impl Preserved {
         self.parts
             .iter()
             .chain(self.vml.iter())
+            .chain(self.vba_parts.iter())
             .chain(self.charts.iter().flat_map(|c| c.parts.iter()))
             .fold(0usize, |n, p| n.saturating_add(p.data.len()))
     }

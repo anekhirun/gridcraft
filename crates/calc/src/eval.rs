@@ -4,6 +4,7 @@
 //! `ROW`, `OFFSET`, `INDEX`, `:` and friends can work on references) or a lambda. Cell reads go
 //! through [`Host`], which lets the recalculation engine evaluate dirty precedents on demand.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use gridcraft_core::{Array, CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, compare};
@@ -357,6 +358,8 @@ pub struct Evaluator<'h> {
     depth: usize,
     /// Mark unavailable inputs before ordinary error handling so a formula can catch them.
     track_unavailable: bool,
+    /// Whether a reference into a linked workbook was read.
+    linked: Cell<bool>,
     /// LAMBDA calls in progress.
     calls: usize,
     /// `stack_position()` at the outermost `eval`.
@@ -432,6 +435,7 @@ impl Ctx for FnCtx<'_, '_> {
             env,
             depth: self.ev.depth,
             track_unavailable: false,
+            linked: Cell::new(false),
             calls: self.ev.calls,
             stack_top: self.ev.stack_top,
             fuel: self.ev.fuel,
@@ -441,6 +445,9 @@ impl Ctx for FnCtx<'_, '_> {
         };
         ev.active_criteria.push((area.sheet, at));
         let v = matches!(ev.value(&shifted).scalar().to_bool(), Ok(true));
+        if ev.reads_linked_workbook() {
+            self.ev.linked.set(true);
+        }
         // The child's spend counts against this cell's budget.
         self.ev.fuel = ev.fuel;
         self.ev.work = ev.work;
@@ -485,6 +492,7 @@ impl<'h> Evaluator<'h> {
             env: Vec::new(),
             depth: 0,
             track_unavailable: false,
+            linked: Cell::new(false),
             calls: 0,
             stack_top: 0,
             fuel: LAMBDA_FUEL,
@@ -496,6 +504,11 @@ impl<'h> Evaluator<'h> {
 
     pub(crate) fn track_unavailable(&mut self) {
         self.track_unavailable = true;
+    }
+
+    /// Whether evaluating read a reference into a linked workbook, which is never opened.
+    pub fn reads_linked_workbook(&self) -> bool {
+        self.linked.get()
     }
 
     /// Gives this evaluation `work` units instead of [`EVAL_WORK`] (never more than that).
@@ -582,6 +595,9 @@ impl<'h> Evaluator<'h> {
     }
 
     pub fn reference_areas(&self, r: &Reference) -> Result<Vec<Area>, CellError> {
+        if r.is_external() {
+            self.linked.set(true);
+        }
         let range = r.range();
         let sheets = self.resolve_sheet(&r.sheet).map_err(|error| {
             let external = gridcraft_formula::is_external_workbook_qualifier;
@@ -796,7 +812,13 @@ impl<'h> Evaluator<'h> {
             None => match n.rsplit_once('!') {
                 Some((s, b)) => match self.host.workbook().sheet_index(s) {
                     Some(i) => (self.host.name_position(b, i), b),
-                    None => return err(self.missing_name_error(n, missing)),
+                    None => {
+                        // A name qualified with a linked workbook (`'[1]Sheet1'!Rate`).
+                        if s.contains('[') {
+                            self.linked.set(true);
+                        }
+                        return err(self.missing_name_error(n, missing));
+                    }
                 },
                 None => (self.host.name_position(n, self.sheet), n),
             },

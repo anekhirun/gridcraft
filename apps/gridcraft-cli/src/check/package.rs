@@ -260,6 +260,108 @@ pub fn validate_package(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(issues)
 }
 
+/// Whether a normalized part name is one GridCraft models or rewrites (not an opaque part).
+fn is_modelled_part_key(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "[content_types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/styles.xml",
+        "xl/sharedstrings.xml",
+        "xl/metadata.xml",
+        "xl/calcchain.xml",
+        "xl/connections.xml",
+        "xl/xmlmaps.xml",
+        "docprops/core.xml",
+        "docprops/app.xml",
+    ];
+    const PREFIXES: &[&str] = &[
+        "xl/worksheets/",
+        "xl/theme/",
+        "xl/tables/",
+        "xl/drawings/",
+        "xl/charts/",
+        "xl/media/",
+        "xl/comments",
+        "xl/threadedcomments/",
+        "xl/persons/",
+        "xl/richdata/",
+        "xl/python.xml",
+        "xl/featurepropertybag/",
+        "xl/slicers/",
+        "xl/slicercaches/",
+    ];
+    EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// The part a `.rels` file describes: `customxml/_rels/item1.xml.rels` → `customxml/item1.xml`.
+fn rels_owner_key(key: &str) -> Option<String> {
+    let (dir, file) = key.rsplit_once('/')?;
+    let file = file.strip_suffix(".rels")?;
+    let parent = dir.strip_suffix("_rels")?.trim_end_matches('/');
+    if file.is_empty() {
+        return None;
+    }
+    Some(if parent.is_empty() { file.to_string() } else { format!("{parent}/{file}") })
+}
+
+fn opaque_parts(bytes: &[u8]) -> HashMap<String, (String, Vec<u8>)> {
+    let mut out = HashMap::new();
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else { return out };
+    for (i, name) in zip_names(&mut zip) {
+        let key = part_key(&name);
+        if key == "[content_types].xml" {
+            continue;
+        }
+        if key.ends_with(".rels") {
+            // Compare an opaque part's relationships part too: its raw bytes must survive when
+            // the part and its targets keep their names.
+            let Some(owner) = rels_owner_key(&key) else { continue };
+            if owner.is_empty() || is_modelled_part_key(&owner) {
+                continue;
+            }
+        } else if is_modelled_part_key(&key) {
+            continue;
+        }
+        if let Ok(data) = read_zip_part(&mut zip, i, &name) {
+            out.insert(key, (name, data));
+        }
+    }
+    out
+}
+
+/// Compares every opaque (unmodelled) part of the source with the written package: a part that
+/// isn't byte-identical or is missing is a difference. Raw part bytes survive pass-through.
+pub(super) fn raw_parts_report(source: &[u8], output: &[u8]) -> RawParts {
+    let mut report = RawParts::default();
+    let before = opaque_parts(source);
+    let after = opaque_parts(output);
+    let mut names: Vec<&String> = before.keys().collect();
+    names.sort();
+    for key in names {
+        let (name, data) = &before[key];
+        report.checked += 1;
+        match after.get(key) {
+            Some((_, out)) if out == data => report.identical += 1,
+            Some(_) => {
+                report.differing += 1;
+                if report.examples.len() < 20 {
+                    report.examples.push(format!("{name}: opaque part bytes changed"));
+                }
+            }
+            None => {
+                report.differing += 1;
+                report.missing += 1;
+                if report.examples.len() < 20 {
+                    report.examples.push(format!("{name}: opaque part missing from output"));
+                }
+            }
+        }
+    }
+    report
+}
+
 /// Every relationship kind (last segment of the type, the same in the transitional and strict
 /// namespaces) in the package's relationship parts, keyed in lower case. Relationships that carry
 /// nothing are left out, as a save may rightly drop them: a link to a place in the workbook

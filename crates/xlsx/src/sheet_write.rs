@@ -14,7 +14,7 @@ use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_model::{
     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, Formula, LineInfo, NoteBox, NoteCorner, Orientation,
     PageOrder, Sheet, Sparkline, SparklineAxis, SparklineEmpty, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook,
-    default_icon_thresholds, icon_count,
+    default_icon_thresholds,
 };
 
 use crate::drawing::{Obj, image_content_type, image_ext};
@@ -27,9 +27,7 @@ use crate::write::{
 };
 use crate::xml::{encode_xstring, esc, esc_attr, num};
 
-/// The worksheet extension holding Excel 2010 conditional formats.
-const EXT_X14_CF: &str = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}";
-
+/// Kept extensions of the worksheet `<extLst>` after the conditional formats.
 mod parts;
 mod rules;
 
@@ -38,7 +36,7 @@ use parts::{
     autofilter_xml, comments_xml, protected_ranges_xml, remap_query_fields, table_columns, table_filter, table_name, table_xml, thread_ids,
     threaded_xml, vml_xml,
 };
-use rules::{cf_rule_xml, solid_bar_x14, validation_xml, x14_cf_rule_xml};
+use rules::{cf_rule_xml, validation_xml, x14_cf_rule_xml};
 
 fn sqref(ranges: &[RangeRef]) -> String {
     ranges.iter().map(|r| r.a1()).collect::<Vec<_>>().join(" ")
@@ -126,6 +124,16 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
             }
         }
     }
+    // Table slicers to persist: each bound to a table on this sheet with a known column.
+    let slicer_plan: Vec<(&gridcraft_model::Slicer, String, u32)> = sheet
+        .slicers
+        .iter()
+        .filter_map(|sl| {
+            let (t, _) = tables.iter().find(|(t, _)| t.name.eq_ignore_ascii_case(&sl.table))?;
+            let ci = t.column_index(&sl.column)? as u32;
+            Some((sl, crate::slicer::slicer_name(&sl.table, &sl.column, sl.id), ci))
+        })
+        .collect();
     let dynamic: BTreeMap<CellRef, RangeRef> = sheet
         .spill_ranges
         .iter()
@@ -193,11 +201,11 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
 
     let rows = build_craft_rows(SheetCellData { workbook: wb, index: si, sheet, overrides: &overrides, extra: &extra, dynamic: &dynamic }, &sid, out);
 
-    let (rules_frag, x14_cf) = build_sheet_rules(sheet, &mut part.features, &mut rels, out);
+    let (rules_frag, x14_cf, cf_patches) = build_sheet_rules(sheet, &mut part.features, &mut rels, out);
     push_fragment_kids(&mut part.root, &rules_frag);
 
     let kept = build_sheet_printing(sheet, &mut part.features.print, &mut rels, out);
-    part.features.drawing = write_sheet_drawing_rel(wb, si, sheet, &mut rels, out);
+    part.features.drawing = write_sheet_drawing_rel(wb, si, sheet, &slicer_plan, &mut rels, out);
     let (legacy_rid, notes_frag) = write_sheet_notes_frag(sheet, si, &kept, &mut rels, out);
     part.features.legacy_drawing = legacy_rid;
 
@@ -208,7 +216,15 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
             out.table_id += 1;
             let n = out.tables;
             let name = table_name(&t.name, &mut used_names, out.table_id);
-            let filter = table_filter(sheet, t);
+            let mut filter = table_filter(sheet, t);
+            // Fold each slicer's selection into the table column's own filter, so it persists as a
+            // real table-column filter on reload.
+            for (sl, _, ci) in slicer_plan.iter().filter(|(sl, _, _)| sl.table.eq_ignore_ascii_case(&t.name)) {
+                filter.retain(|(o, _)| o != ci);
+                if let Some(values) = &sl.selected {
+                    filter.push((*ci, FilterCriterion::Values { values: values.clone(), blanks: false, identities: vec![] }));
+                }
+            }
             let xml = table_xml(t, cols, &name, out.table_id, &filter, out);
             out.part(&format!("xl/tables/table{n}.xml"), Some(CT_TABLE), xml.into_bytes());
             if let Some(query) = &t.query_table {
@@ -219,14 +235,47 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
                 out.part(&format!("xl/tables/_rels/table{n}.xml.rels"), None, table_rels.xml().into_bytes());
             }
             part.features.table_parts.push(rels.add("table", &format!("../tables/table{n}.xml")));
+            // One slicer cache per slicer on this table, bound to the written table id + column.
+            for (sl, slname, ci) in slicer_plan.iter().filter(|(sl, _, _)| sl.table.eq_ignore_ascii_case(&t.name)) {
+                let source = cols.get(*ci as usize).cloned().unwrap_or_else(|| sl.column.clone());
+                out.slicer_caches.push(crate::slicer::CacheOut { name: slname.clone(), source, table_id: out.table_id, column: ci + 1 });
+            }
         }
     }
+    // Slicer part: all of this sheet's table slicers, referenced from the worksheet extLst.
+    let slicer_rid = if slicer_plan.is_empty() {
+        None
+    } else {
+        out.slicers += 1;
+        let n = out.slicers;
+        let slicers_out: Vec<crate::slicer::SlicerOut> = slicer_plan
+            .iter()
+            .map(|(sl, name, _)| crate::slicer::SlicerOut {
+                name: name.clone(),
+                cache: name.clone(),
+                caption: sl.caption.clone(),
+                columns: sl.columns,
+            })
+            .collect();
+        out.part(&format!("xl/slicers/slicer{n}.xml"), Some(crate::slicer::CT_SLICER), crate::slicer::slicers_part(&slicers_out).into_bytes());
+        Some(rels.add_uri(crate::slicer::REL_SLICER, &format!("../slicers/slicer{n}.xml")))
+    };
 
     let mut ext_xml = String::new();
-    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf);
+    write_sheet_extensions(&mut ext_xml, sheet, &x14_cf, slicer_rid.as_deref());
     push_fragment_kids(&mut part.root, &ext_xml);
 
     let mut xml = String::from_utf8(part.to_xml(&rows)).unwrap_or_default();
+    // The craft layer preserves only a rule's own extLst; put a data bar's / icon set's nested id
+    // extension back before its closing element where Excel expects it.
+    for patch in cf_patches {
+        let needle = format!("priority=\"{}\"", patch.priority);
+        if let Some(p) = xml.find(&needle)
+            && let Some(end) = xml[p..].find(patch.close_tag)
+        {
+            xml.insert_str(p + end, &patch.ext);
+        }
+    }
     if !notes_frag.is_empty() {
         let after_data = xml
             .find("</sheetData>")
@@ -434,21 +483,28 @@ fn write_sparkline_group(s: &mut String, sheet: &Sheet, first: &Sparkline, membe
     s.push_str("</x14:sparklines></x14:sparklineGroup>");
 }
 
-fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str) {
-    // Excel 2010 extensions: conditional formats, then sparklines.
+fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str, slicer_rid: Option<&str>) {
+    // Excel 2010 extensions: conditional formats, then sparklines, then table slicers.
     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
-    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || has_kept_exts;
+    let has_exts = !x14_cf.is_empty() || !sheet.sparklines.is_empty() || slicer_rid.is_some() || has_kept_exts;
     if has_exts {
         s.push_str("<extLst>");
     }
     let exts_start = s.len();
     if !x14_cf.is_empty() {
-        let _ = write!(s, "<ext uri=\"{EXT_X14_CF}\" xmlns:x14=\"{X14_NS}\"><x14:conditionalFormattings>{x14_cf}</x14:conditionalFormattings></ext>");
+        let _ = write!(
+            s,
+            "<ext uri=\"{}\" xmlns:x14=\"{X14_NS}\"><x14:conditionalFormattings>{x14_cf}</x14:conditionalFormattings></ext>",
+            rules::URI_X14_CF
+        );
     }
     if !sheet.sparklines.is_empty() {
-        let _ = write!(s, "<ext uri=\"{{05C60535-1F16-4fd2-B633-F4F36F0B64E0}}\" xmlns:x14=\"{X14_NS}\"><x14:sparklineGroups xmlns:xm=\"{XM_NS}\">");
+        let _ = write!(s, "<ext uri=\"{}\" xmlns:x14=\"{X14_NS}\"><x14:sparklineGroups xmlns:xm=\"{XM_NS}\">", rules::URI_SPARKLINES);
         write_sparkline_groups(s, sheet);
         s.push_str("</x14:sparklineGroups></ext>");
+    }
+    if let Some(rid) = slicer_rid {
+        s.push_str(&crate::slicer::worksheet_ext(rid));
     }
     if has_exts {
         // Only a sheet with kept extensions scans what was just written for their URIs.
@@ -507,8 +563,15 @@ fn write_sheet_notes_frag(
     (legacy_rid, kept.elements(&controls))
 }
 
-fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut Rels, out: &mut Out) -> Option<String> {
-    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() {
+fn write_sheet_drawing_rel(
+    wb: &Workbook,
+    si: usize,
+    sheet: &Sheet,
+    slicer_plan: &[(&gridcraft_model::Slicer, String, u32)],
+    rels: &mut Rels,
+    out: &mut Out,
+) -> Option<String> {
+    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() && slicer_plan.is_empty() {
         return None;
     }
     out.drawings += 1;
@@ -553,6 +616,9 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
     }
     for sh in &sheet.shapes {
         objs.push(Obj::Shape(sh));
+    }
+    for (sl, name, _) in slicer_plan {
+        objs.push(Obj::Slicer(name.clone(), &sl.anchor));
     }
     out.part(&format!("xl/drawings/drawing{dn}.xml"), Some(CT_DRAWING), crate::drawing::write_drawing(sheet, &wb.theme, &objs).into_bytes());
     if !drels.is_empty() {
@@ -629,7 +695,13 @@ fn build_sheet_printing<'a>(sheet: &'a Sheet, print: &mut CraftPrint, rels: &mut
     kept
 }
 
-fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rels, out: &mut Out) -> (String, String) {
+pub(super) struct CfPatch {
+    pub(super) priority: u32,
+    pub(super) close_tag: &'static str,
+    pub(super) ext: String,
+}
+
+fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rels, out: &mut Out) -> (String, String, Vec<CfPatch>) {
     let mut frag = String::new();
     if let Some(p) = &sheet.protection {
         frag.push_str("<sheetProtection sheet=\"1\"");
@@ -682,6 +754,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
         }
     }
     let mut x14_cf = String::new();
+    let mut cf_patches: Vec<CfPatch> = Vec::new();
     for (i, cf) in sheet.cond_formats.iter().enumerate() {
         if cf.ranges.is_empty() {
             continue;
@@ -690,12 +763,28 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
         let x14 = match x14_cf_rule_xml(cf, &sheet.name, priority, out) {
             Some(rule) => Some(rule),
             None => {
-                let xml =
-                    format!("<conditionalFormatting sqref=\"{}\">{}</conditionalFormatting>", sqref(&cf.ranges), cf_rule_xml(cf, priority, out));
-                if let Some(el) = parse_craft_fragment(&xml) {
-                    features.conditional_formats.push(CraftCf::read(&el));
+                let r = cf_rule_xml(cf, priority, out);
+                if let Some(classic) = r.classic {
+                    let close_tag = if classic.contains("</dataBar>") {
+                        "</dataBar>"
+                    } else if classic.contains("</iconSet>") {
+                        "</iconSet>"
+                    } else {
+                        ""
+                    };
+                    if !close_tag.is_empty()
+                        && let Some(start) = classic.find("<extLst>")
+                        && let Some(end) = classic[start..].find("</extLst>")
+                    {
+                        let ext = classic[start..start + end + "</extLst>".len()].to_string();
+                        cf_patches.push(CfPatch { priority, close_tag, ext });
+                    }
+                    let xml = format!("<conditionalFormatting sqref=\"{}\">{classic}</conditionalFormatting>", sqref(&cf.ranges));
+                    if let Some(el) = parse_craft_fragment(&xml) {
+                        features.conditional_formats.push(CraftCf::read(&el));
+                    }
                 }
-                solid_bar_x14(cf, priority)
+                r.x14
             }
         };
         if let Some(rule) = x14 {
@@ -742,7 +831,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
             ..Default::default()
         });
     }
-    (frag, x14_cf)
+    (frag, x14_cf, cf_patches)
 }
 
 struct SheetCellData<'a> {

@@ -205,6 +205,10 @@ pub(crate) fn keep_workbook(cx: &mut Ctx<'_>, data_model: Option<&str>, ext_lst:
     let mut lost = vec![];
     for ext in list.kids("ext") {
         let u = uri(ext);
+        // Table slicer caches are modelled with their slicer parts and written back from the model.
+        if u.eq_ignore_ascii_case(crate::slicer::EXT_WORKBOOK_SLICER_CACHES) {
+            continue;
+        }
         if kept.iter().any(|k| k.eq_ignore_ascii_case(u)) {
             continue;
         }
@@ -493,6 +497,10 @@ fn declares_prefix(xml: &str, prefix: &str) -> bool {
 /// [`keep_sheet`] attaches it, or counts it as dropped. Modelled extensions are left to the
 /// sheet reader.
 pub(crate) fn read_sheet_ext(cx: &mut Ctx<'_>, ext: &El) {
+    // Table slicer lists are modelled through the sheet's slicer part and rewritten by the writer.
+    if uri(ext).eq_ignore_ascii_case(crate::slicer::EXT_WORKSHEET_SLICERS) {
+        return;
+    }
     if ext.children.iter().any(|c| SHEET_MODELLED.contains(&c.name.as_str())) {
         // The sheet reader keeps its modelled children; any other child of this extension is lost.
         if ext.children.iter().any(|c| !SHEET_MODELLED.contains(&c.name.as_str())) {

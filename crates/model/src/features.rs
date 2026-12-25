@@ -152,6 +152,14 @@ pub enum CfOperator {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CfValueKind {
+    /// A data bar's Automatic minimum: the bar starts at 0, or at the lowest value when that is
+    /// negative — the default of Excel's Data Bars gallery. Excel tells it apart from
+    /// [`CfValueKind::Min`] (Lowest Value) only in the x14 extension (`autoMin`), so a rule with
+    /// one always needs an extension on save.
+    AutoMin,
+    /// A data bar's Automatic maximum: the highest value. Like [`CfValueKind::AutoMin`], only
+    /// the x14 extension (`autoMax`) tells it apart from [`CfValueKind::Max`] (Highest Value).
+    AutoMax,
     Min,
     Max,
     Number(f64),
@@ -235,6 +243,23 @@ pub enum CfRule {
         color: Color,
         gradient: bool,
         show_value: bool,
+        /// Border around each bar (`x14:border`); `None` = no border.
+        #[serde(default)]
+        border: Option<Color>,
+        /// Fill of negative bars (`x14:negativeFillColor`); `None` = same as `color`.
+        #[serde(default)]
+        negative_fill: Option<Color>,
+        /// Border of negative bars (`x14:negativeBorderColor`); `None` = no border.
+        #[serde(default)]
+        negative_border: Option<Color>,
+        /// Colour of the axis between negative and positive bars (`x14:axisColor`); `None` =
+        /// automatic.
+        #[serde(default)]
+        axis: Option<Color>,
+        /// Bar length limits `(minLength, maxLength)` in percent 0–100 (`x14:minLength` /
+        /// `x14:maxLength`); `None` = Excel's default 10/90 (readers and writers own the default).
+        #[serde(default)]
+        limits: Option<(u8, u8)>,
     },
     /// Icon set name (`3Arrows`, `3TrafficLights1`, `4Rating`, `5Quarters`…).
     IconSet {
@@ -242,7 +267,19 @@ pub enum CfRule {
         thresholds: Vec<CfValueKind>,
         reverse: bool,
         show_value: bool,
+        /// Custom icon per position (`x14:cfIcon`), e.g. a triangle in an arrows set;
+        /// `None` = the set's own icons.
+        #[serde(default)]
+        icons: Option<Vec<IconChoice>>,
     },
+}
+
+/// One icon of an x14 icon set's custom per-position choice: icon `id` (0-based) picked from
+/// icon set `set` (which may differ from the rule's set).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IconChoice {
+    pub set: String,
+    pub id: u8,
 }
 
 impl CfRule {
@@ -1008,6 +1045,65 @@ pub struct Shape {
     /// An equation's layout, rebuilt from `text` and never saved.
     #[serde(skip)]
     pub math: EquationCache,
+}
+
+/// Pictures, charts and shapes that a file grouped together (a DrawingML `grpSp`). Each member
+/// keeps its own place on the sheet; the group only records which objects belong together, so
+/// saving as XLSX writes them back as one group. A member that is no longer on the sheet is left
+/// out when the group is written.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectGroup {
+    /// The group's name in the file (`cNvPr name`), kept for saving.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The members, front-to-back order as the file listed them.
+    pub members: Vec<GroupMember>,
+}
+
+/// One member of an [`ObjectGroup`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GroupMember {
+    /// A chart, picture or shape on the same sheet, by its object id.
+    Object(u32),
+    /// A group inside the group.
+    Group(ObjectGroup),
+}
+
+impl ObjectGroup {
+    /// The ids of the objects in the group, nested groups included, in the order listed.
+    pub fn object_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack: Vec<&GroupMember> = self.members.iter().rev().collect();
+        while let Some(m) = stack.pop() {
+            match m {
+                GroupMember::Object(id) => out.push(*id),
+                GroupMember::Group(g) => stack.extend(g.members.iter().rev()),
+            }
+        }
+        out
+    }
+
+    /// Changes each member id through `map`; an id `map` returns `None` for is dropped.
+    pub fn remap_ids(&mut self, map: &mut dyn FnMut(u32) -> Option<u32>) {
+        let mut stack: Vec<&mut ObjectGroup> = vec![self];
+        while let Some(g) = stack.pop() {
+            g.members.retain_mut(|m| match m {
+                GroupMember::Object(id) => match map(*id) {
+                    Some(new) => {
+                        *id = new;
+                        true
+                    }
+                    None => false,
+                },
+                GroupMember::Group(_) => true,
+            });
+            for m in &mut g.members {
+                if let GroupMember::Group(inner) = m {
+                    stack.push(inner);
+                }
+            }
+        }
+    }
 }
 
 /// The laid-out form of an equation's LaTeX source. It is derived data: rebuilt by

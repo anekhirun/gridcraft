@@ -42,6 +42,13 @@ pub struct Ctx<'a> {
     pub cell_pictures: Vec<Option<Arc<CellPicture>>>,
     /// x14 conditional-format ids of the current sheet's data bars, with the index of the rule in `cond_formats`.
     pub cf_ext_ids: Vec<(String, usize)>,
+    /// Table slicer caches by cache name → (file table id, 1-based table column). Read from the
+    /// workbook so sheets can rebuild their [`gridcraft_model::Slicer`]s.
+    pub slicer_caches: std::collections::HashMap<String, (u32, u32)>,
+    /// Slicer anchors found while reading the current sheet's drawing.
+    pub slicer_anchors: Vec<(String, gridcraft_model::Anchor)>,
+    /// File table id → model sheet table index for the current sheet.
+    pub table_file_ids: Vec<(u32, usize)>,
     /// PivotCharts (by chart id) and their series' cached points, checked against the cells once
     /// every sheet is read.
     pub pivot_charts: Vec<(u32, Vec<crate::chart::PivotSeriesCache>)>,
@@ -458,6 +465,9 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         num_fmts: Default::default(),
         cell_pictures: vec![],
         cf_ext_ids: vec![],
+        slicer_caches: Default::default(),
+        slicer_anchors: vec![],
+        table_file_ids: vec![],
         pivot_charts: vec![],
         chart_budget: crate::chart::ChartReadBudget::new(),
         sheet_exts: vec![],
@@ -479,6 +489,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
     let data_model = crate::extlist::data_model_ext(&wb_bytes);
     drop(wb_bytes);
     let wb_rels = cx.pkg.rels(&wb_part)?;
+    crate::slicer::read_caches(&mut cx, &wb_rels)?;
     let mut kept = crate::passthrough::KeptReader::new(&mut cx);
     cx.cell_pictures = match crate::richdata::read(&mut cx, &wb_rels) {
         Ok(pictures) => pictures,
@@ -701,6 +712,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
     // A model part too large to keep makes saving refuse: losing it silently is never acceptable.
     wb.dropped_model = kept.dropped_model();
     crate::document_properties::promote(&mut wb, custom_properties);
+    kept.vba_signatures(&mut cx, &wb_rels, &mut wb);
     let active_rel = sheet_els.get(active_tab).and_then(|sheet| sheet.attr("id"));
     remember_imported_chart_tab(&wb, active_rel.filter(|_| matches!(file_to_model.get(active_tab), Some(None))));
     if let Some(w) = cx.python.warning() {

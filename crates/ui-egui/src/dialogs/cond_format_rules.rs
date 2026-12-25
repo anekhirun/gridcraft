@@ -166,6 +166,8 @@ pub(super) fn new_formatting_rule(ui: &mut egui::Ui, d: &mut Dialog, confirm: &m
 
 fn cf_stop_json(kind: CfValueKind, color: &CellColor, theme: &Theme) -> Json {
     let (ty, value) = match kind {
+        CfValueKind::AutoMin => ("min", Json::Null),
+        CfValueKind::AutoMax => ("max", Json::Null),
         CfValueKind::Min => ("min", Json::Null),
         CfValueKind::Max => ("max", Json::Null),
         CfValueKind::Number(n) => ("num", json!(n)),

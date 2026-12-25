@@ -36,6 +36,7 @@ mod read;
 mod richdata;
 mod sheet_read;
 mod sheet_write;
+mod slicer;
 mod styles;
 mod table_styles;
 mod tables;
@@ -58,7 +59,7 @@ pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_
 pub use fmla::GOOGLE_SHEETS_ADVISORY_PREFIX;
 pub use ods::read_ods;
 pub use package::{MAX_PART, MAX_STREAM_PART, WORKSHEET_BUFFER_LIMIT};
-pub use passthrough::{native_chart_sheet_omissions, native_workbook, rebase_links};
+pub use passthrough::{OpaqueContentType, OpaquePart, OpaqueRegistry, native_chart_sheet_omissions, native_workbook, rebase_links};
 pub use pivot_model::{
     ModelPivotColumn, ModelPivotDataType, ModelPivotFieldRef, ModelPivotFilter, ModelPivotLayout, ModelPivotMeasure, ModelPivotPartInfo,
     ModelPivotRelationship, ModelPivotScalar, ModelPivotSpec, ModelPivotTable, ModelPivotValue, attach_model_pivot, read_kept_model_pivots,
@@ -249,6 +250,26 @@ impl XlsxKind {
     pub fn is_macro_enabled(self) -> bool {
         matches!(self, XlsxKind::MacroWorkbook | XlsxKind::MacroTemplate)
     }
+
+    /// The kind a workbook part's content type declares, or `None` for another content type.
+    /// Media types are case-insensitive (RFC 2045), so a package spelling `macroEnabled`
+    /// differently is the same kind.
+    pub fn from_content_type(content_type: &str) -> Option<XlsxKind> {
+        [XlsxKind::Workbook, XlsxKind::MacroWorkbook, XlsxKind::Template, XlsxKind::MacroTemplate]
+            .into_iter()
+            .find(|kind| kind.main_content_type().eq_ignore_ascii_case(content_type))
+    }
+}
+
+/// The kind of SpreadsheetML package `bytes` holds, from the content type its package gives the
+/// workbook part. `None` when the bytes aren't a readable package, or the workbook part isn't one
+/// of the four kinds.
+pub fn package_kind(bytes: &[u8]) -> Option<XlsxKind> {
+    let mut pkg = package::Package::open(bytes).ok()?;
+    let root_rels = pkg.rels("").ok()?;
+    let part = read::find_rel(&root_rels, "officeDocument").map_or_else(|| "xl/workbook.xml".to_string(), |r| r.target.clone());
+    let types = pkg.read_limited("[Content_Types].xml", passthrough::MAX_META).ok().flatten()?;
+    XlsxKind::from_content_type(craft_opc::ContentTypes::parse(&types).of(&part)?)
 }
 
 /// Writes a workbook as an `.xlsx` package, or as an `.xlsm` one when it holds a VBA project,

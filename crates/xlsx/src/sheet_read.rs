@@ -231,6 +231,8 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     }
     let rels = cx.pkg.rels(part)?;
     let mut sheet = Sheet::new(name);
+    cx.slicer_anchors.clear();
+    cx.table_file_ids.clear();
     let mut st = RowState::default();
     let entry = CraftSheetEntry {
         name: name.to_string(),
@@ -307,6 +309,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     let root = from_craft_el(&sheet_part.root);
     let read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
     read_sheet_notes_and_tables(cx, &sheet_part, &rels, &mut sheet)?;
+    read_sheet_slicers(cx, &rels, &mut sheet)?;
     if st.may_keep_google_sheets_fallbacks
         && let Some(known) = cx.known_function
     {
@@ -609,9 +612,7 @@ fn apply_craft_sheet_part(
     let mut fit_to_page = false;
     let mut cf_kept_cells = 0u64;
     cx.cf_ext_ids.clear();
-    for cf in &sp.features.conditional_formats {
-        read_cf(cx, &from_craft_el(&cf.to_el()), sheet, &mut cf_kept_cells);
-    }
+    read_sheet_cfs(cx, sp, sheet, &mut cf_kept_cells);
     if let Some(vals) = &sp.features.validations {
         for v in &vals.items {
             if let Some(val) = read_validation(&from_craft_el(&v.to_el())) {
@@ -692,12 +693,76 @@ fn apply_craft_sheet_part(
     Ok(())
 }
 
+/// Reads a sheet's `<conditionalFormatting>` blocks: the raw tree when it kept them (so an x14 id
+/// extension nested inside a data bar or icon set survives), else the lifted craft features.
+fn read_sheet_cfs(cx: &mut Ctx<'_>, sp: &CraftSheetPart, sheet: &mut Sheet, kept_cells: &mut u64) {
+    let raw_cfs: Vec<&craft_xml::El> = sp
+        .root
+        .children
+        .iter()
+        .filter_map(|n| match n {
+            craft_xml::Node::El(el) if el.name == "conditionalFormatting" => Some(el),
+            _ => None,
+        })
+        .collect();
+    if !raw_cfs.is_empty() {
+        for cf in raw_cfs {
+            read_cf(cx, &from_craft_el(cf), sheet, kept_cells);
+        }
+    } else {
+        for cf in &sp.features.conditional_formats {
+            read_cf(cx, &from_craft_el(&cf.to_el()), sheet, kept_cells);
+        }
+    }
+}
+
+fn read_sheet_slicers(cx: &mut Ctx<'_>, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
+    let Some(rel) = rels.iter().find(|r| r.kind == "slicer") else { return Ok(()) };
+    let target = rel.target.clone();
+    let Some(x) = cx.optional_xml(&target)? else { return Ok(()) };
+    for sl in crate::slicer::read_slicers_part(&x) {
+        let Some(&(file_tid, col1)) = cx.slicer_caches.get(&sl.cache) else { continue };
+        let Some(&(_, ti)) = cx.table_file_ids.iter().find(|(fid, _)| *fid == file_tid) else { continue };
+        let off = col1.saturating_sub(1);
+        let (table_name, column, selected, anchor) = {
+            let Some(table) = sheet.tables.get(ti) else { continue };
+            let Some(column) = table.columns.get(off as usize).map(|c| c.name.clone()) else { continue };
+            let selected = table.filter.iter().find(|(o, _)| *o == off).and_then(|(_, c)| match c {
+                FilterCriterion::Values { values, .. } => Some(values.clone()),
+                _ => None,
+            });
+            let anchor = cx.slicer_anchors.iter().find(|(n, _)| *n == sl.name).map(|(_, a)| *a).unwrap_or(gridcraft_model::Anchor {
+                cell: table.range.start,
+                dx: 4.0,
+                dy: 4.0,
+                width: 168.0,
+                height: 200.0,
+                mode: gridcraft_model::AnchorMode::MoveOnly,
+            });
+            (table.name.clone(), column, selected, anchor)
+        };
+        let caption = if sl.caption.is_empty() { column.clone() } else { sl.caption };
+        sheet.slicers.push(gridcraft_model::Slicer {
+            id: cx.next_object_id(),
+            table: table_name,
+            column,
+            caption,
+            anchor,
+            selected,
+            columns: sl.columns,
+        });
+    }
+    Ok(())
+}
+
 fn read_sheet_notes_and_tables(cx: &mut Ctx<'_>, sp: &CraftSheetPart, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
     let tables = cx.pkg.craft_mut()?.tables(sp).map_err(craft_error)?;
     for (part, t) in tables {
+        let file_id = t.id.unwrap_or(0);
         let mut model = parts::from_craft_table(cx, &t);
         parts::read_query_table(cx, &part, &t, &mut model);
         model.id = cx.next_object_id();
+        cx.table_file_ids.push((file_id, sheet.tables.len()));
         sheet.tables.push(model);
     }
     if let Some(comments) = cx.pkg.craft_mut()?.comments(sp).map_err(craft_error)? {
@@ -1699,6 +1764,9 @@ mod tests {
             num_fmts: Default::default(),
             cell_pictures: vec![],
             cf_ext_ids: vec![],
+            slicer_caches: Default::default(),
+            slicer_anchors: vec![],
+            table_file_ids: vec![],
             sheet_exts: vec![],
             sheet_exts_dropped: vec![],
             known_function: None,

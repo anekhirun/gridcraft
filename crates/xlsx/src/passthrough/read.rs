@@ -7,6 +7,8 @@ struct RawRelationships {
     rels: Vec<PreservedRel>,
     custom_roots: PropertyRoots,
     leaf: bool,
+    /// The original `.rels` part bytes, kept so unchanged kept parts can write them verbatim.
+    raw: Option<Arc<[u8]>>,
 }
 
 fn strict_relationships() -> craft_xml::Options<'static> {
@@ -24,7 +26,7 @@ fn is_custom_property_type(ty: Option<&str>) -> bool {
 
 fn incomplete_roots(has_custom_root: bool) -> RawRelationships {
     let custom_roots = if has_custom_root { PropertyRoots::IncompleteWithEvidence } else { PropertyRoots::Unknown };
-    RawRelationships { rels: vec![], custom_roots, leaf: false }
+    RawRelationships { rels: vec![], custom_roots, leaf: false, raw: None }
 }
 
 /// A part's relationships with full type URIs. `Ok(vec![])` when it has none; an error when the
@@ -39,9 +41,11 @@ fn raw_rels(cx: &mut Ctx<'_>, part: &str) -> Result<Vec<PreservedRel>, String> {
 fn raw_rels_with_intent(cx: &mut Ctx<'_>, part: &str, certify_leaf: bool) -> Result<RawRelationships, String> {
     let name = rels_part_name(part);
     let bytes = match cx.pkg.read_limited(&name, MAX_META) {
-        Ok(Some(b)) => b,
+        Ok(Some(b)) => Arc::<[u8]>::from(b),
         Ok(None) if part.is_empty() => return Ok(incomplete_roots(false)),
-        Ok(None) => return Ok(RawRelationships { rels: vec![], custom_roots: PropertyRoots::Complete(0), leaf: certify_leaf }),
+        Ok(None) => {
+            return Ok(RawRelationships { rels: vec![], custom_roots: PropertyRoots::Complete(0), leaf: certify_leaf, raw: None });
+        }
         Err(e) => return Err(e.to_string()),
     };
     let root = match xml::parse(&bytes) {
@@ -91,7 +95,7 @@ fn raw_rels_with_intent(cx: &mut Ctx<'_>, part: &str, certify_leaf: bool) -> Res
         (false, 0) => PropertyRoots::Unknown,
         (false, _) => PropertyRoots::IncompleteWithEvidence,
     };
-    Ok(RawRelationships { rels: out, custom_roots, leaf: certify_leaf && complete && original_rels == 0 })
+    Ok(RawRelationships { rels: out, custom_roots, leaf: certify_leaf && complete && original_rels == 0, raw: Some(bytes) })
 }
 
 // ---------------------------------------------------------------- reading
@@ -230,7 +234,8 @@ impl KeptReader {
             if bytes > self.budget {
                 return Err(format!("it is too large: {name} needs {bytes} bytes and only {} are left", self.budget));
             }
-            let rels = raw_rels(cx, &name)?;
+            let source = raw_rels_with_intent(cx, &name, false)?;
+            let (rels, rels_raw) = (source.rels, source.raw);
             for r in rels.iter().filter(|r| !r.external) {
                 if blocked(r) {
                     return Err(format!("it refers to {}", kind(&r.rel_type)));
@@ -242,7 +247,7 @@ impl KeptReader {
             } else {
                 (vec![], vec![])
             };
-            parts.push(PreservedPart { name, content_type, data: Arc::from(data), rels, dxfs, num_fmts });
+            parts.push(PreservedPart { name, content_type, data: Arc::from(data), rels, dxfs, num_fmts, rels_raw });
         }
         self.budget = self.budget.saturating_sub(bytes);
         self.parts_left = self.parts_left.saturating_sub(parts.len());
@@ -417,6 +422,42 @@ impl KeptReader {
         // calcFeatures and the self-contained extensions (x14/x15 workbookPr, Mac entries).
         crate::extlist::keep_workbook(cx, data_model, wb_xml.child("extLst"), has_reference_syntax, &mut p);
         ((!p.is_empty()).then(|| Arc::new(p)), custom_properties)
+    }
+
+    /// Keeps the digital signatures of the VBA project, when one was read into `wb`. Each one
+    /// stands on its own: the project and its other signatures stay when one can't be kept.
+    /// Nothing about them differs in a Strict package, so they are kept there like the project.
+    pub fn vba_signatures(&mut self, cx: &mut Ctx<'_>, wb_rels: &[package::Rel], wb: &mut Workbook) {
+        let project = crate::read::find_rel(wb_rels, "vbaProject").filter(|_| wb.vba_project.is_some()).map(|r| r.target.clone());
+        let Some(project) = project else { return };
+        let source = match raw_rels_with_intent(cx, &project, false) {
+            Ok(source) => source,
+            Err(why) => {
+                cx.warn(format!("the relationships of the macros (VBA project) could not be read, so any digital signature is lost on save: {why}"));
+                return;
+            }
+        };
+        let rels = source.rels;
+        let mut signed = Preserved::default();
+        let mut seen = HashSet::new();
+        let mut others = 0usize;
+        for r in &rels {
+            if r.external || !is_kind(r, VBA_SIGNATURES) {
+                others += 1;
+            } else if let Err(why) = self.keep(cx, &mut signed, std::slice::from_ref(r), &mut seen) {
+                cx.warn(format!("a digital signature of the macros (VBA project) is lost on save: {why}"));
+            }
+        }
+        if others > 0 {
+            cx.warn(format!("{others} relationship(s) of the macros (VBA project) other than digital signatures are lost on save"));
+        }
+        if !signed.rels.is_empty() {
+            let mut p = wb.preserved.as_deref().cloned().unwrap_or_default();
+            p.vba_rels = signed.rels;
+            p.vba_parts = signed.parts;
+            p.vba_rels_raw = source.raw;
+            wb.preserved = Some(Arc::new(p));
+        }
     }
 
     /// Keeps the original chart part, and the parts behind it, of each chart read into `sheet`

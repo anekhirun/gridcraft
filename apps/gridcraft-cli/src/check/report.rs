@@ -17,6 +17,10 @@ struct Totals {
     bool_as_number: usize,
     round_trip_failed: usize,
     round_trip_differing: usize,
+    raw_parts_checked: usize,
+    raw_parts_identical: usize,
+    raw_parts_differing: usize,
+    raw_parts_missing: usize,
     categories: BTreeMap<&'static str, usize>,
     functions: BTreeMap<String, FnStat>,
     signatures: BTreeMap<String, usize>,
@@ -43,6 +47,10 @@ fn totals(reports: &[FileReport]) -> Totals {
         if !r.round_trip.is_clean() {
             t.round_trip_differing += 1;
         }
+        t.raw_parts_checked += r.round_trip.raw_parts.checked;
+        t.raw_parts_identical += r.round_trip.raw_parts.identical;
+        t.raw_parts_differing += r.round_trip.raw_parts.differing;
+        t.raw_parts_missing += r.round_trip.raw_parts.missing;
         for c in r.round_trip.differing() {
             *t.categories.entry(c).or_default() += 1;
         }
@@ -102,6 +110,11 @@ pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
                     "signatures": c.signatures,
                 },
                 "roundTrip": {"error": r.round_trip.error, "differing": r.round_trip.differing(), "categories": categories},
+                "rawParts": {
+                    "checked": r.round_trip.raw_parts.checked, "identical": r.round_trip.raw_parts.identical,
+                    "differing": r.round_trip.raw_parts.differing, "missing": r.round_trip.raw_parts.missing,
+                    "examples": r.round_trip.raw_parts.examples,
+                },
             })
         })
         .collect();
@@ -113,7 +126,14 @@ pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
         "totals": {
             "files": t.files, "opened": t.opened, "failedToOpen": t.failed, "formulaCells": t.formula_cells, "checked": t.checked,
             "matched": t.matched, "mismatched": t.mismatched, "noOracle": t.no_oracle, "volatile": t.volatile, "boolAsNumber": t.bool_as_number,
-            "roundTripFailed": t.round_trip_failed, "roundTripDiffering": t.round_trip_differing, "categoriesDiffering": t.categories,
+            "roundTripFailed": t.round_trip_failed, "roundTripDiffering": t.round_trip_differing,
+            "rawPartsChecked": t.raw_parts_checked, "rawPartsIdentical": t.raw_parts_identical,
+            "rawPartsDiffering": t.raw_parts_differing, "rawPartsMissing": t.raw_parts_missing,
+            "rawParts": {
+                "checked": t.raw_parts_checked, "identical": t.raw_parts_identical,
+                "differing": t.raw_parts_differing, "missing": t.raw_parts_missing,
+            },
+            "categoriesDiffering": t.categories,
         },
         "functions": functions_json(&t.functions),
         "signatures": t.signatures,
@@ -185,6 +205,13 @@ fn print_file_reports(io: &mut Io, reports: &[FileReport]) -> Result<(), CliErro
             }
             if cat.diffs > cat.examples.len() {
                 outln!(io, "    … {} more", cat.diffs - cat.examples.len());
+            }
+        }
+        let rp = &rt.raw_parts;
+        if rp.checked > 0 || !rp.is_clean() {
+            outln!(io, "  raw parts: {} checked, {} identical, {} differing", rp.checked, rp.identical, rp.differing);
+            for e in &rp.examples {
+                outln!(io, "    {}", one_line(e));
             }
         }
     }
@@ -276,6 +303,14 @@ fn print_totals(io: &mut Io, t: &Totals) -> Result<(), CliError> {
         t.opened,
         if t.round_trip_failed > 0 { format!(" ({} failed)", t.round_trip_failed) } else { String::new() },
         if cats.is_empty() { String::new() } else { format!("; categories (files): {}", cats.join(", ")) }
+    );
+    outln!(
+        io,
+        "raw parts: {} checked, {} identical, {} differing{}",
+        t.raw_parts_checked,
+        t.raw_parts_identical,
+        t.raw_parts_differing,
+        if t.raw_parts_missing > 0 { format!(" ({} missing)", t.raw_parts_missing) } else { String::new() }
     );
     Ok(())
 }

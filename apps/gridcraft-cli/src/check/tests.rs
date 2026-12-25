@@ -282,7 +282,18 @@ fn diff_detects_changed_cond_format_rule() {
     use gridcraft_engine::model::{CfRule, CfValueKind, Color, CondFormat};
     let bar = |gradient: bool, priority: u32| CondFormat {
         ranges: vec![gridcraft_engine::core::RangeRef::parse("A1").unwrap()],
-        rule: CfRule::DataBar { min: CfValueKind::Min, max: CfValueKind::Max, color: Color::Rgb(0x638EC6), gradient, show_value: true },
+        rule: CfRule::DataBar {
+            min: CfValueKind::Min,
+            max: CfValueKind::Max,
+            color: Color::Rgb(0x638EC6),
+            gradient,
+            show_value: true,
+            border: None,
+            negative_fill: None,
+            negative_border: None,
+            axis: None,
+            limits: None,
+        },
         priority,
         stop_if_true: false,
     };
@@ -438,6 +449,20 @@ fn json_lists_warning_messages() {
 }
 
 #[test]
+fn raw_parts_fixtures_are_preserved() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/xlsx/tests/fixtures");
+    for (name, min_parts) in [("roundtrip_opaque.xlsx", 5), ("roundtrip_vba.xlsm", 3)] {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let r = check_bytes(name, &bytes, &Options::default());
+        assert!(r.error.is_none(), "{name}: {:?}", r.error);
+        assert_eq!(r.calc.mismatched, 0, "{name}");
+        assert!(r.round_trip.is_clean(), "{name}: {:?}", r.round_trip);
+        assert_eq!(r.round_trip.raw_parts.differing, 0, "{name}");
+        assert!(r.round_trip.raw_parts.checked >= min_parts, "{name}: checked {}", r.round_trip.raw_parts.checked);
+    }
+}
+
+#[test]
 fn unopenable_files_are_reported() {
     let r = check_bytes("broken.xlsx", b"PK\x03\x04 not really", &Options::default());
     assert!(r.error.is_some());
@@ -454,7 +479,8 @@ fn json_schema_keys() {
     assert_eq!(keys(&v), set(&["schema", "tolerance", "files", "totals", "functions", "signatures"]));
     assert_eq!(v["schema"], SCHEMA);
     let f = &v["files"][0];
-    assert_eq!(keys(f), set(&["path", "opened", "error", "warnings", "calc", "roundTrip"]));
+    assert_eq!(keys(f), set(&["path", "opened", "error", "warnings", "calc", "roundTrip", "rawParts"]));
+    assert_eq!(keys(&f["rawParts"]), set(&["checked", "identical", "differing", "missing", "examples"]));
     assert_eq!(
         keys(&f["calc"]),
         set(&[
@@ -511,9 +537,15 @@ fn json_schema_keys() {
             "boolAsNumber",
             "roundTripFailed",
             "roundTripDiffering",
+            "rawPartsChecked",
+            "rawPartsIdentical",
+            "rawPartsDiffering",
+            "rawPartsMissing",
+            "rawParts",
             "categoriesDiffering"
         ])
     );
+    assert_eq!(keys(&v["totals"]["rawParts"]), set(&["checked", "identical", "differing", "missing"]));
     assert_eq!(keys(&v["functions"][0]), set(&["name", "checked", "mismatched", "primary"]));
 }
 

@@ -1,15 +1,16 @@
 use super::calc::formula_text;
-use super::package::{REBUILT_KINDS, relationship_kinds, validate_package};
-use super::{BTreeSet, Category, Cell, CellError, CellRef, Diffs, Options, RoundTrip, Sheet, Value, Workbook, number_text, quote_sheet};
+use super::package::{REBUILT_KINDS, raw_parts_report, relationship_kinds, validate_package};
+use super::{BTreeSet, Category, Cell, CellError, CellRef, Diffs, Options, RawParts, RoundTrip, Sheet, Value, Workbook, number_text, quote_sheet};
 
 // ---------------------------------------------------------------- round trip
 
 /// Writes `wb` with GridCraft's XLSX writer, validates the package against itself and against
 /// `source` (the file `wb` was read from), reads it back and compares.
 pub fn round_trip(wb: &Workbook, source: &[u8], opts: &Options) -> RoundTrip {
-    let bytes = match gridcraft_engine::io::save_bytes(wb, "roundtrip.xlsx") {
+    let name = if wb.vba_project.is_some() { "roundtrip.xlsm" } else { "roundtrip.xlsx" };
+    let bytes = match gridcraft_engine::io::save_bytes(wb, name) {
         Ok(b) => b,
-        Err(e) => return RoundTrip { error: Some(format!("write failed: {e}")), categories: vec![] },
+        Err(e) => return RoundTrip { error: Some(format!("write failed: {e}")), categories: vec![], raw_parts: RawParts::default() },
     };
     let mut package = Diffs::new("package", opts.max_report);
     match validate_package(&bytes) {
@@ -23,14 +24,15 @@ pub fn round_trip(wb: &Workbook, source: &[u8], opts: &Options) -> RoundTrip {
             }
         }
     }
-    let mut back = match gridcraft_engine::io::open_bytes("roundtrip.xlsx", &bytes) {
+    let raw_parts = raw_parts_report(source, &bytes);
+    let mut back = match gridcraft_engine::io::open_bytes(name, &bytes) {
         Ok((b, _)) => b,
-        Err(e) => return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()] },
+        Err(e) => return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()], raw_parts },
     };
     back.region = opts.region;
     let mut categories = diff_workbooks(wb, &back, opts);
     categories.push(package.done());
-    RoundTrip { error: None, categories }
+    RoundTrip { error: None, categories, raw_parts }
 }
 
 pub(super) fn value_show(v: &Value) -> String {

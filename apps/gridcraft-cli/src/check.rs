@@ -134,11 +134,29 @@ pub struct Category {
     pub examples: Vec<String>,
 }
 
+/// Comparison of the unmodelled (opaque) parts of the source and written package: checked parts
+/// in the source, how many were copied byte-identically and how many differ or went missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawParts {
+    pub checked: usize,
+    pub identical: usize,
+    pub differing: usize,
+    pub missing: usize,
+    pub examples: Vec<String>,
+}
+
+impl RawParts {
+    pub fn is_clean(&self) -> bool {
+        self.differing == 0 && self.missing == 0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoundTrip {
     /// Writing or reading back failed (the categories are then empty).
     pub error: Option<String>,
     pub categories: Vec<Category>,
+    pub raw_parts: RawParts,
 }
 
 impl RoundTrip {
@@ -146,7 +164,7 @@ impl RoundTrip {
         self.categories.iter().filter(|c| c.diffs > 0).map(|c| c.name).collect()
     }
     fn is_clean(&self) -> bool {
-        self.error.is_none() && self.categories.iter().all(|c| c.diffs == 0)
+        self.error.is_none() && self.raw_parts.is_clean() && self.categories.iter().all(|c| c.diffs == 0)
     }
 }
 

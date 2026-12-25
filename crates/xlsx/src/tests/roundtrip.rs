@@ -178,12 +178,18 @@ fn sample() -> Workbook {
             color: Color::Rgb(0x638EC6),
             gradient: true,
             show_value: false,
+            border: None,
+            negative_fill: None,
+            negative_border: None,
+            axis: None,
+            limits: None,
         },
         CfRule::IconSet {
             set: "3Arrows".into(),
             thresholds: vec![CfValueKind::Percent(0.0), CfValueKind::Percent(33.0), CfValueKind::Percent(67.0)],
             reverse: true,
             show_value: false,
+            icons: None,
         },
     ];
     for (i, rule) in cfs.into_iter().enumerate() {
@@ -1184,7 +1190,7 @@ fn icon_sets_always_write_one_cfvo_per_icon() {
     {
         s.cond_formats.push(CondFormat {
             ranges: vec![rr(&format!("A{}", i + 1))],
-            rule: CfRule::IconSet { set: set.into(), thresholds, reverse: false, show_value: true },
+            rule: CfRule::IconSet { set: set.into(), thresholds, reverse: false, show_value: true, icons: None },
             priority: i as u32 + 1,
             stop_if_true: false,
         });
@@ -1236,8 +1242,8 @@ fn x14_conditional_formats_are_read() {
     let (wb, rep) = read_xlsx(&super::minimal(X14_CF_SHEET, &[], "", "")).unwrap();
     let mut cfs = wb.sheet(0).unwrap().cond_formats.clone();
     cfs.sort_by_key(|cf| cf.priority);
-    assert_eq!(cfs.iter().map(|cf| cf.priority).collect::<Vec<_>>(), [1, 2, 3], "{cfs:?}");
-    let [expr, bar, cell] = &cfs[..] else { panic!("{cfs:?}") };
+    assert_eq!(cfs.iter().map(|cf| cf.priority).collect::<Vec<_>>(), [1, 2, 3, 4], "{cfs:?}");
+    let [expr, bar, cell, icons] = &cfs[..] else { panic!("{cfs:?}") };
     assert_eq!(expr.ranges, [rr("A1:A10"), rr("C1")]);
     assert!(expr.stop_if_true);
     match &expr.rule {
@@ -1247,8 +1253,13 @@ fn x14_conditional_formats_are_read() {
         }
         r => panic!("{r:?}"),
     }
-    assert!(matches!(bar.rule, CfRule::DataBar { gradient: false, .. }), "{bar:?}");
+    assert!(
+        matches!(bar.rule, CfRule::DataBar { min: CfValueKind::AutoMin, max: CfValueKind::AutoMax, gradient: false, limits: Some((0, 100)), .. }),
+        "{bar:?}"
+    );
     assert_eq!(bar.ranges, [rr("B1:B5")]);
+    assert!(matches!(&icons.rule, CfRule::IconSet { set, thresholds, .. } if set == "3Stars" && thresholds.len() == 3), "{icons:?}");
+    assert_eq!(icons.ranges, [rr("D1:D3")]);
     match &cell.rule {
         CfRule::CellIs { op, a, b, style } => {
             assert_eq!((*op, a.as_str(), b.as_deref()), (CfOperator::Between, "Lists!$A$1", Some("Lists!$A$2")));
@@ -1260,10 +1271,8 @@ fn x14_conditional_formats_are_read() {
         }
         r => panic!("{r:?}"),
     }
-    // Unsupported x14 kinds still warn, by name; nothing else does.
-    assert!(rep.warnings.iter().any(|w| w.contains("\"dataBar\"")), "{:?}", rep.warnings);
-    assert!(rep.warnings.iter().any(|w| w.contains("\"iconSet\"")), "{:?}", rep.warnings);
-    assert_eq!(rep.warnings.iter().filter(|w| w.contains("conditional format")).count(), 2, "{:?}", rep.warnings);
+    // The extensions are modelled now; no warning is expected.
+    assert!(!rep.warnings.iter().any(|w| w.contains("conditional format")), "{:?}", rep.warnings);
 }
 
 /// A rule referring to another sheet is written in the x14 extension (as the LibreOffice-saved
@@ -2196,8 +2205,18 @@ fn solid_data_bar_survives_with_sparklines_and_gradient_neighbours() {
     let mut wb = Workbook::new();
     let s = wb.sheet_mut(0).unwrap();
     s.set_value(at("A1"), Value::Number(1.0));
-    let bar =
-        |gradient: bool, max: CfValueKind| CfRule::DataBar { min: CfValueKind::Min, max, color: Color::Rgb(0x638EC6), gradient, show_value: true };
+    let bar = |gradient: bool, max: CfValueKind| CfRule::DataBar {
+        min: CfValueKind::Min,
+        max,
+        color: Color::Rgb(0x638EC6),
+        gradient,
+        show_value: true,
+        border: None,
+        negative_fill: None,
+        negative_border: None,
+        axis: None,
+        limits: None,
+    };
     let rules = [(true, "A1", CfValueKind::Max), (false, "B1", CfValueKind::Formula("$C$1".into())), (false, "D1:D3", CfValueKind::Number(9.0))];
     for (i, (gradient, range, max)) in rules.into_iter().enumerate() {
         s.cond_formats.push(CondFormat { ranges: vec![rr(range)], rule: bar(gradient, max), priority: i as u32 + 1, stop_if_true: false });
@@ -2218,7 +2237,7 @@ fn solid_data_bar_survives_with_sparklines_and_gradient_neighbours() {
     assert_eq!(xml.matches("<ext uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\"").count(), 1, "{xml}");
     assert_eq!(xml.matches("<x14:cfRule type=\"dataBar\"").count(), 2, "{xml}");
     // As drawn here: negatives in the bar's colour, no axis (Excel's x14 defaults differ), and read back without a warning.
-    assert_eq!(xml.matches("<x14:dataBar gradient=\"0\" negativeBarColorSameAsPositive=\"1\" axisPosition=\"none\">").count(), 2, "{xml}");
+    assert_eq!(xml.matches("<x14:dataBar gradient=\"0\" axisPosition=\"none\">").count(), 2, "{xml}");
     let (back, rep) = read_xlsx(&bytes).unwrap();
     assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
     let b = &back.sheets[0];

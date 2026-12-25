@@ -72,7 +72,7 @@ pub use rebase::{SheetKept, rebase_links};
 pub(crate) use write::sheet_names_in;
 pub use write::{
     KeptOut, SheetIds, WorkbookKept, finish_style_ids, kept_chart, native_chart_sheet_omissions, native_workbook, workbook_elements,
-    write_kept_chart, write_package_rels, write_workbook,
+    write_kept_chart, write_package_rels, write_vba_signatures, write_workbook,
 };
 
 /// Most bytes kept for one workbook.
@@ -89,7 +89,7 @@ pub(crate) const MAX_KEPT_PARTS: usize = gridcraft_model::preserved::MAX_PRESERV
 /// Most relationships read from one rels part.
 const MAX_RELS: usize = gridcraft_model::preserved::MAX_PRESERVED_RELS;
 /// Largest relationships, content-types or VML part read here.
-const MAX_META: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_META: u64 = 16 * 1024 * 1024;
 /// Longest chain of relationships followed from an owner.
 const MAX_CHAIN: usize = gridcraft_model::preserved::MAX_PRESERVED_CHAIN;
 /// Largest kept XML fragment of a sheet.
@@ -131,10 +131,146 @@ fn kept_parts() -> usize {
 const NS_REL_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 const CT_VML: &str = "application/vnd.openxmlformats-officedocument.vmlDrawing";
 
-/// Relationship kinds (last segment of the type) kept from the package root.
-const PACKAGE_ROOTS: &[&str] = &["custom-properties", "extensibility", "webextensiontaskpanes"];
+/// One entry of the package's `[Content_Types].xml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpaqueContentType {
+    /// `Default/@Extension` or `Override/@PartName`.
+    pub key: String,
+    pub content_type: String,
+    pub is_override: bool,
+}
+
+/// One unmodelled (opaque) package part with its content type and relationships graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpaquePart {
+    /// Part name without a leading slash (`customXml/item1.xml`).
+    pub path: String,
+    pub content_type: String,
+    pub data: Arc<[u8]>,
+    pub rels: Vec<PreservedRel>,
+}
+
+/// Registry of opaque package parts read from a zip package: path, content type, raw bytes and
+/// relationship graph. The xlsx pass-through writer copies these bytes unchanged and re-emits
+/// their content types and relationships, so a read/write round trip preserves them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpaqueRegistry {
+    pub content_types: Vec<OpaqueContentType>,
+    pub parts: Vec<OpaquePart>,
+}
+
+fn is_modelled_part(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "[content_types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/styles.xml",
+        "xl/sharedstrings.xml",
+        "xl/metadata.xml",
+        "xl/calcchain.xml",
+        "xl/connections.xml",
+        "xl/xmlmaps.xml",
+        "docprops/core.xml",
+        "docprops/app.xml",
+    ];
+    const PREFIXES: &[&str] = &[
+        "xl/worksheets/",
+        "xl/theme/",
+        "xl/tables/",
+        "xl/drawings/",
+        "xl/charts/",
+        "xl/media/",
+        "xl/comments",
+        "xl/threadedcomments/",
+        "xl/persons/",
+        "xl/richdata/",
+        "xl/python.xml",
+        "xl/featurepropertybag/",
+        "xl/slicers/",
+        "xl/slicercaches/",
+    ];
+    EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+impl OpaqueRegistry {
+    /// Reads `[Content_Types].xml` entries and every unmodelled part of `bytes` with its raw
+    /// bytes, content type and relationships. Modelled worksheet/workbook/style parts are not
+    /// part of the opaque registry.
+    pub fn from_package(bytes: &[u8]) -> Result<OpaqueRegistry, IoError> {
+        let mut pkg = package::Package::open(bytes)?;
+        let mut content_types = Vec::new();
+        let (mut defaults, mut overrides) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        if let Some(bytes) = pkg.read_limited("[Content_Types].xml", MAX_META).ok().flatten()
+            && let Ok(root) = xml::parse(&bytes)
+        {
+            for d in root.kids("Default") {
+                if let (Some(ext), Some(ct)) = (d.attr("Extension"), d.attr("ContentType")) {
+                    defaults.insert(ext.to_ascii_lowercase(), ct.to_string());
+                    content_types.push(OpaqueContentType { key: ext.to_string(), content_type: ct.to_string(), is_override: false });
+                }
+            }
+            for o in root.kids("Override") {
+                if let (Some(part), Some(ct)) = (o.attr("PartName"), o.attr("ContentType")) {
+                    overrides.insert(normalize(part), ct.to_string());
+                    content_types.push(OpaqueContentType { key: normalize(part), content_type: ct.to_string(), is_override: true });
+                }
+            }
+        }
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| IoError::Zip(e.to_string()))?;
+        let mut names = Vec::new();
+        for i in 0..archive.len().min(crate::package::MAX_ENTRIES) {
+            let Ok(f) = archive.by_index_raw(i) else { continue };
+            if f.is_dir() {
+                continue;
+            }
+            names.push(f.name().map(|n| n.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(f.name_raw()).into_owned()));
+        }
+        let mut parts = Vec::new();
+        for original in names {
+            let path = original.trim_start_matches('/').to_string();
+            let key = normalize(&path);
+            if key == "[content_types].xml" || key.ends_with(".rels") || is_modelled_part(&key) {
+                continue;
+            }
+            let Some(data) = pkg.read_limited(&path, MAX_KEPT_PART).ok().flatten() else { continue };
+            let content_type =
+                overrides.get(&key).cloned().or_else(|| key.rsplit_once('.').and_then(|(_, ext)| defaults.get(ext).cloned())).unwrap_or_default();
+            let mut rels = Vec::new();
+            let rels_name = rels_part_name(&path);
+            if let Some(bytes) = pkg.read_limited(&rels_name, MAX_META).ok().flatten()
+                && let Ok(root) = xml::parse(&bytes)
+            {
+                let (dir, _) = package::split_dir(&path);
+                for r in root.kids("Relationship") {
+                    let (Some(id), Some(target)) = (r.attr("Id"), r.attr("Target")) else { continue };
+                    let external = r.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+                    rels.push(PreservedRel {
+                        id: id.to_string(),
+                        rel_type: r.attr("Type").unwrap_or("").to_string(),
+                        target: if external { target.to_string() } else { package::resolve(dir, target) },
+                        external,
+                    });
+                }
+            }
+            parts.push(OpaquePart { path, content_type, data: Arc::from(data), rels });
+        }
+        Ok(OpaqueRegistry { content_types, parts })
+    }
+
+    /// The registry part at `path`, if held.
+    pub fn part(&self, path: &str) -> Option<&OpaquePart> {
+        let key = normalize(path);
+        self.parts.iter().find(|p| normalize(&p.path) == key)
+    }
+}
+
+/// Relation kinds kept from the package root.
+const PACKAGE_ROOTS: &[&str] = &["custom-properties", "extensibility", "webextensiontaskpanes", "origin"];
 /// Relationship kinds kept from the workbook without a workbook element.
 const WORKBOOK_ROOTS: &[&str] = &["customXml", "connections", "xmlMaps", "powerPivotData"];
+/// Relationship kinds kept from the VBA project part: its digital signatures.
+const VBA_SIGNATURES: &[&str] = &["vbaProjectSignature", "vbaProjectSignatureAgile", "vbaProjectSignatureV3"];
 /// Relationship kinds kept from a sheet without a sheet element.
 const SHEET_ROOTS: &[&str] = &["queryTable", "tableSingleCells"];
 /// Sheet relationship kinds that mean the sheet XML may hold elements worth keeping.
@@ -181,6 +317,8 @@ const OWN_DIRS: &[&str] = &[
     "xl/pivotcache/",
     "xl/pivottables/",
     "xl/model/",
+    "xl/vbaprojectsignature",
+    "_xmlsignatures/",
 ];
 
 fn kind(rel_type: &str) -> &str {

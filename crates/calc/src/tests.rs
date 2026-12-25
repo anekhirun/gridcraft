@@ -4,6 +4,7 @@ use gridcraft_model::{Cell, Formula, Workbook};
 use crate::Calc;
 
 mod iterative_names;
+mod linked_workbook;
 mod name_forms;
 mod names;
 mod reference_order;
