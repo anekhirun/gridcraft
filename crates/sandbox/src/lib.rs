@@ -14,19 +14,26 @@
 //!    the calls that escape or inspect a sandbox or that change a file where Landlock has no right
 //!    for it); on macOS it runs itself again under
 //!    `sandbox-exec` with a deny-by-default profile built from the same policy ([`CONFINED_FLAG`]);
+//!    on Windows a trusted launcher starts a confined child in an AppContainer with a restricted
+//!    token and Job Object limits (process count, memory, CPU time, kill-on-close), granting the
+//!    policy's paths explicitly;
 //! 3. checks that the confinement holds: reading the canary, changing its permissions, truncating
 //!    it, writing next to it, a TCP connection and starting a process must each be denied;
-//! 4. only then replaces itself with the program.
+//! 4. only then replaces itself with the program (or, on Windows, starts the program under the same
+//!    confinement and waits for it).
 //!
 //! When any step fails, the program never runs: the launcher writes one line,
 //! `gridcraft-sandbox: refused: <reason>`, to its standard error and exits with
-//! [`REFUSED_EXIT_CODE`]. Other platforms (Windows, FreeBSD, the web) have no confinement here:
-//! [`support`] says so and [`launch_command`] refuses, so callers show `#BLOCKED!`.
+//! [`REFUSED_EXIT_CODE`]. Other platforms (Windows without AppContainer, FreeBSD, the web) have no
+//! confinement here: [`support`] says so and [`launch_command`] refuses, so callers show
+//! `#BLOCKED!`.
 //!
-//! The crate has no `unsafe` code: the system calls sit behind the `landlock`, `seccompiler` and
-//! `nix` crates, and behind `/usr/bin/sandbox-exec` on macOS.
+//! On Linux and macOS the crate has no raw system calls: they sit behind the `landlock`,
+//! `seccompiler` and `nix` crates, and behind `/usr/bin/sandbox-exec`. On Windows all Win32 calls
+//! are confined to `src/windows.rs`, every block has a `// SAFETY:` comment, and no other module
+//! may use them.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod canary;
 #[cfg(target_os = "linux")]
@@ -35,6 +42,8 @@ mod linux;
 mod macos;
 mod policy;
 mod probe;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -115,8 +124,30 @@ pub fn launch_command_with(exe: &Path, policy: &Policy, canary: &Canary, program
 /// becomes the program.
 pub fn handle_args(args: &[OsString]) -> Option<i32> {
     let (first, rest) = args.split_first()?;
-    if first == OsStr::new(LAUNCH_FLAG) || first == OsStr::new(CONFINED_FLAG) {
-        let Err(e) = if first == OsStr::new(LAUNCH_FLAG) { launch(rest) } else { confined_again(rest) };
+    #[cfg(target_os = "windows")]
+    if first == OsStr::new(windows::CHECK_FLAG) {
+        return Some(windows::check_child(rest));
+    }
+    if first == OsStr::new(LAUNCH_FLAG) {
+        #[cfg(target_os = "windows")]
+        {
+            return Some(match windows::launch(rest) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("gridcraft-sandbox: refused: {e}");
+                    REFUSED_EXIT_CODE
+                }
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let Err(e) = launch(rest);
+            eprintln!("gridcraft-sandbox: refused: {e}");
+            return Some(REFUSED_EXIT_CODE);
+        }
+    }
+    if first == OsStr::new(CONFINED_FLAG) {
+        let Err(e) = confined_again(rest);
         eprintln!("gridcraft-sandbox: refused: {e}");
         return Some(REFUSED_EXIT_CODE);
     }
@@ -131,6 +162,7 @@ pub fn handle_args(args: &[OsString]) -> Option<i32> {
 
 /// The launcher: check what it inherited, confine, check the confinement, become the program.
 /// Returns only on failure.
+#[cfg(not(target_os = "windows"))]
 fn launch(args: &[OsString]) -> Result<std::convert::Infallible> {
     // Arguments that can't be a launch are refused with nothing done. Reading them leaves nothing open.
     let (checked, _) = policy::Checked::from_args(args)?;
@@ -156,7 +188,7 @@ fn confined_again(args: &[OsString]) -> Result<std::convert::Infallible> {
 fn confined(target: u32, args: &[OsString]) -> Result<std::convert::Infallible> {
     let (checked, canary) = policy::Checked::from_args(args)?;
     let exe = std::env::current_exe()?;
-    for check in probe::enforcement(&canary, &exe, target) {
+    for check in probe::enforcement_for(&checked, &canary, &exe, target) {
         if let Outcome::Allowed(detail) = check.outcome {
             return Err(SandboxError::NotEnforced(format!("{}: {detail}", check.name)));
         }
@@ -168,11 +200,13 @@ fn confined(target: u32, args: &[OsString]) -> Result<std::convert::Infallible> 
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use unsupported as platform;
+#[cfg(target_os = "windows")]
+use windows as platform;
 
 /// Platforms without confinement: every launch is refused.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod unsupported {
     use super::{Command, OsString, Path, Result, SandboxError, Support, policy::Checked};
 
@@ -232,7 +266,7 @@ fn descriptors_above_stdio() -> Result<Vec<i32>> {
     Ok(above_stdio)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn close_inherited_descriptors() -> Result<()> {
     Ok(())
 }

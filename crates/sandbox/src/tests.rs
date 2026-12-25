@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::policy::{Checked, MAX_PATH_BYTES, MAX_PATHS};
 use crate::{Canary, PROBE_CHILD_FLAG, Policy, SandboxError, handle_args};
@@ -46,7 +47,8 @@ fn what_a_policy_refuses() {
     assert!(check(Policy::new().read("relative/path")).contains("absolute"));
     assert!(check(Policy::new().read("")).contains("absolute"));
     assert!(check(Policy::new().read(dir.join("missing"))).contains("missing"));
-    assert!(check(Policy::new().read(PathBuf::from(format!("/{}", "a".repeat(MAX_PATH_BYTES))))).contains("longer"));
+    let long = dir.join("a".repeat(MAX_PATH_BYTES));
+    assert!(check(Policy::new().read(long)).contains("longer"));
     let mut many = Policy::new();
     for _ in 0..=MAX_PATHS {
         many = many.read(&dir);
@@ -54,7 +56,11 @@ fn what_a_policy_refuses() {
     assert!(check(many).contains("more than"));
     // The canary must stay outside every allowed path, or the check would read it.
     let around = canary.file().parent().unwrap().to_path_buf();
-    assert!(check(Policy::new().read(around)).contains("canary"));
+    assert!(check(Policy::new().read(&around)).contains("canary"));
+    assert!(check(Policy::new().writable_temp(&around)).contains("writable path"));
+    assert!(check(Policy::new().max_memory(0)).contains("greater than zero"));
+    assert!(check(Policy::new().max_processes(0)).contains("greater than zero"));
+    assert!(check(Policy::new().timeout(Duration::ZERO)).contains("greater than zero"));
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt as _;
@@ -69,7 +75,9 @@ fn the_launcher_reads_its_arguments_back() {
     let (canary, dir) = scratch();
     let exe = std::env::current_exe().unwrap();
     let program = dir.join("data.txt");
-    let checked = Policy::new().read(&dir).checked(&exe, &program, &canary).unwrap();
+    let policy =
+        Policy::new().read(&dir).writable_temp(&dir).network(true).max_memory(123_456_789).max_processes(3).timeout(Duration::from_millis(750));
+    let checked = policy.checked(&exe, &program, &canary).unwrap();
     let mut args = checked.to_args(canary.file());
     args.push("--".into());
     args.push(program.clone().into());
@@ -77,6 +85,10 @@ fn the_launcher_reads_its_arguments_back() {
     let (back, probe) = Checked::from_args(&args).unwrap();
     assert_eq!(probe, canary.file().canonicalize().unwrap());
     assert_eq!((back.read.clone(), back.exec.clone()), (checked.read.clone(), checked.exec.clone()));
+    assert_eq!(
+        (back.writable_temp.clone(), back.network, back.max_memory, back.max_processes, back.timeout),
+        (checked.writable_temp.clone(), checked.network, checked.max_memory, checked.max_processes, checked.timeout)
+    );
     assert_eq!(back.args(), os(&["-c", "print(1)"]).as_slice());
 
     let p = program.to_string_lossy().into_owned();

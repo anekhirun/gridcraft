@@ -3,16 +3,26 @@ name = "gridcraft-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GridCraft's confined launcher for helper processes: Landlock and seccomp on Linux, sandbox-exec on macOS, refused elsewhere"
+description = "GridCraft's confined launcher for helper processes: Landlock and seccomp on Linux, sandbox-exec on macOS, Job Objects and AppContainer on Windows, refused elsewhere"
 
-[lints]
-workspace = true
+# The workspace forbids `unsafe` everywhere. This crate has one reviewed exception:
+# `src/windows.rs`, the Windows confinement backend, where every `unsafe` block has a
+# `// SAFETY:` comment. The crate-level lint stays `deny` so no other module can use it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
 
 [dependencies]
 thiserror = { workspace = true }
 
 # The confinement layers' system calls sit behind these crates' safe APIs; GridCraft's own code
-# has no `unsafe`. Exact pins: they are the security boundary.
+# has no `unsafe` outside the reviewed Windows backend. Exact pins: they are the security boundary.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.7"
 seccompiler = "=0.5.0"
@@ -20,3 +30,18 @@ libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal"] }
+
+# Windows confinement: Job Objects (limits and kill-on-close) and AppContainer/restricted token
+# process creation with an explicit, minimal ACL grant for the policy's paths.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

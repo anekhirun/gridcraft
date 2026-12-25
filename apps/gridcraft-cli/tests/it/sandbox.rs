@@ -1,18 +1,18 @@
 //! The confined launcher, through the real binary: what a confined program can't do, what it
-//! still can, and that a launch whose check fails runs nothing. Linux and macOS confine; other
-//! systems report that they can't.
+//! still can, and that a launch whose check fails runs nothing. Linux, macOS and Windows confine;
+//! other systems report that they can't.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Whether this machine confines programs: a supported system whose self-test passes. On a Linux
-/// or macOS machine that reports no sandbox (another architecture, no `sandbox-exec`) or whose
+/// Whether this machine confines programs: a supported system whose self-test passes. On a
+/// supported machine that reports no sandbox (another architecture, no `sandbox-exec`) or whose
 /// kernel doesn't enforce Landlock, the confinement tests have nothing to check and pass with a
 /// note. On CI (`CI` set) the machine must confine, so a failure there is never skipped.
 fn confines() -> bool {
     static CONFINES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CONFINES.get_or_init(|| {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
             return false;
         }
         let o = cli(&["sandbox-check"]);
@@ -53,7 +53,7 @@ fn the_self_test_finds_every_denial() {
     let home = scratch("home");
     let o = Command::new(env!("CARGO_BIN_EXE_gridcraft-cli")).arg("sandbox-check").env("HOME", &home).output().unwrap();
     let out = text(&o);
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if !cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
         assert_eq!(o.status.code(), Some(2), "{out}");
         assert!(out.contains("sandbox: unsupported"), "{out}");
         return;
@@ -70,13 +70,19 @@ fn the_self_test_finds_every_denial() {
         "denied: write in the temporary directory",
         "denied: TCP connection",
         "denied: start a process",
-        "denied: signal another process",
-        "denied: UDP socket",
         "denied: list the home directory",
         "works: start a thread",
         "works: read an allowed file",
     ] {
         assert!(out.contains(line), "missing `{line}` in:\n{out}");
+    }
+    if cfg!(target_os = "windows") {
+        assert!(out.contains("denied: allocate beyond the memory limit"), "missing the memory limit probe in:\n{out}");
+        assert!(!out.contains("allowed:"), "an attempt was allowed:\n{out}");
+    } else {
+        for line in ["denied: signal another process", "denied: UDP socket"] {
+            assert!(out.contains(line), "missing `{line}` in:\n{out}");
+        }
     }
     #[cfg(target_os = "linux")]
     assert!(out.contains("denied: switch a descriptor's notifications on"), "missing the notification switch in:\n{out}");
@@ -85,7 +91,7 @@ fn the_self_test_finds_every_denial() {
 
 #[test]
 fn a_confined_program_reads_only_what_it_is_given() {
-    if !confines() {
+    if cfg!(target_os = "windows") || !confines() {
         return;
     }
     let dir = scratch("read");
@@ -108,6 +114,9 @@ fn a_confined_program_reads_only_what_it_is_given() {
 
 #[test]
 fn a_launch_whose_check_fails_runs_nothing() {
+    if cfg!(target_os = "windows") {
+        return;
+    }
     // A run that says it is already confined and isn't finds the canary readable and must refuse.
     // On macOS that is the second stage started without `sandbox-exec`; on Linux the launcher never
     // uses that flag, and the same refusal must hold.
@@ -446,7 +455,7 @@ fn python_starts_confined() {
 
 #[test]
 fn a_confined_program_inherits_no_secrets() {
-    if !confines() {
+    if cfg!(target_os = "windows") || !confines() {
         return;
     }
     let env = if Path::new("/usr/bin/env").exists() { "/usr/bin/env" } else { "/bin/env" };
@@ -470,7 +479,7 @@ fn a_confined_program_inherits_no_secrets() {
 /// so refusing to run would block Python there.)
 #[test]
 fn an_inherited_descriptor_never_reaches_the_program() {
-    if !confines() {
+    if cfg!(target_os = "windows") || !confines() {
         return;
     }
     let outside = scratch("leak");

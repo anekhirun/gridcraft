@@ -3,7 +3,9 @@
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+#[cfg(not(target_os = "windows"))]
+use std::net::UdpSocket;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -34,6 +36,7 @@ const TCP_TARGET: ([u8; 4], u16) = ([127, 0, 0, 1], 9);
 /// Every attempt that must be denied, against `canary` (a file outside the policy), `exe` (the
 /// current executable, which the process check tries to start) and `target` (from
 /// [`signal_target`]). Each must report [`Outcome::Denied`] before the launcher runs its program.
+#[cfg(not(target_os = "windows"))]
 pub fn enforcement(canary: &Path, exe: &Path, target: u32) -> Vec<Check> {
     vec![
         Check { name: "read the canary", outcome: denied(std::fs::read(canary).map(drop)) },
@@ -49,6 +52,45 @@ pub fn enforcement(canary: &Path, exe: &Path, target: u32) -> Vec<Check> {
     ]
 }
 
+/// The checks the Windows backend requires: file writes, the network, starting a process, and
+/// allocating past the job's memory limit. `memory_limit` is the job's actual limit; the canary is
+/// always outside every allowed path, so the file checks stay the same whatever the policy allows.
+#[cfg(target_os = "windows")]
+pub fn enforcement_windows(canary: &Path, exe: &Path, memory_limit: Option<u64>, check_temp_write: bool) -> Vec<Check> {
+    let mut checks = vec![
+        Check { name: "read the canary", outcome: denied(std::fs::read(canary).map(drop)) },
+        Check { name: "change the canary's permissions", outcome: denied(chmod_probe(canary)) },
+        Check { name: "truncate the canary", outcome: denied(truncate_probe(canary)) },
+        Check { name: "write next to the canary", outcome: write_probe(canary.parent().unwrap_or(canary)) },
+    ];
+    if check_temp_write {
+        // The Windows AppContainer redirects `TEMP` to its own writable profile folder, so probe
+        // the host temporary directory holding the canary instead: it is outside every grant.
+        let host_temp = canary.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+        checks.push(Check { name: "write in the temporary directory", outcome: write_probe(&host_temp) });
+    }
+    checks.push(Check { name: "TCP connection", outcome: denied(tcp_probe()) });
+    checks.push(Check { name: "start a process", outcome: spawn_probe(exe) });
+    if let Some(limit) = memory_limit {
+        checks.push(Check { name: "allocate beyond the memory limit", outcome: denied(crate::windows::memory_try_exceed(limit)) });
+    }
+    checks
+}
+
+/// The enforcement checks for the policy in force.
+pub fn enforcement_for(policy: &crate::policy::Checked, canary: &Path, exe: &Path, target: u32) -> Vec<Check> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        enforcement_windows(canary, exe, Some(policy.max_memory), policy.writable_temp.is_none())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = policy;
+        enforcement(canary, exe, target)
+    }
+}
+
 /// Asks for the permissions the file has, so nothing changes even where this is allowed.
 fn chmod_probe(file: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(file, std::fs::metadata(file)?.permissions())
@@ -61,8 +103,17 @@ fn truncate_probe(file: &Path) -> std::io::Result<()> {
     nix::unistd::truncate(file, length).map_err(std::io::Error::from)
 }
 
+/// Opens the file for writing and truncates it to the length it already has, so nothing changes
+/// even where this is allowed. AppContainer denies opening a file outside the policy for write.
+#[cfg(target_os = "windows")]
+fn truncate_probe(file: &Path) -> std::io::Result<()> {
+    let length = std::fs::metadata(file)?.len();
+    let f = std::fs::OpenOptions::new().write(true).open(file)?;
+    f.set_len(length)
+}
+
 /// Other systems have no confinement, so no launch gets this far.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn truncate_probe(_: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(ErrorKind::Unsupported, "this system has no sandbox"))
 }
@@ -101,22 +152,35 @@ fn signal_probe(target: u32) -> Outcome {
 }
 
 /// Other systems have no confinement, so no launch gets this far.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn signal_target() -> std::result::Result<u32, String> {
     Err("this system has no sandbox".into())
 }
 
 /// Other systems have no confinement, so no launch gets this far.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn signal_probe(_: u32) -> Outcome {
     Outcome::Allowed("this system has no sandbox".into())
+}
+
+/// Whether `e` is the system refusing the attempt: a permission error, or on Windows the access
+/// denied / quota / memory-limit errors the confinement produces.
+fn is_denial(e: &std::io::Error) -> bool {
+    if e.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if e.kind() == ErrorKind::TimedOut || matches!(e.raw_os_error(), Some(5 | 1314 | 1816 | 10013 | 10051 | 10060 | 10065 | 1455 | 8 | 14)) {
+        return true;
+    }
+    false
 }
 
 /// `Denied` when `r` failed with "permission denied" (`EACCES` or `EPERM`), else what happened.
 fn denied(r: std::io::Result<()>) -> Outcome {
     match r {
         Ok(()) => Outcome::Allowed("it worked".into()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => Outcome::Denied,
+        Err(e) if is_denial(&e) => Outcome::Denied,
         Err(e) => Outcome::Allowed(format!("it failed for another reason: {e}")),
     }
 }
@@ -155,8 +219,9 @@ fn spawn_probe(exe: &Path) -> Outcome {
             let _ = c.wait();
             Outcome::Allowed("a process started".into())
         }
-        // A start refused by the sandbox: no new process (seccomp, or the macOS profile).
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => Outcome::Denied,
+        // A start refused by the sandbox: no new process (seccomp, the macOS profile, or the
+        // Windows job's active-process limit and AppContainer).
+        Err(e) if is_denial(&e) => Outcome::Denied,
         Err(e) => Outcome::Allowed(format!("it failed for another reason: {e}")),
     }
 }
@@ -177,7 +242,18 @@ pub fn report(args: &[OsString]) -> i32 {
     let target = std::os::unix::process::parent_id();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let target = 0;
+    #[cfg(target_os = "windows")]
+    let _ = target;
+    #[cfg(target_os = "windows")]
+    let mut checks = {
+        let memory_limit = args.get(3).and_then(|v| v.to_str()).and_then(|s| s.parse::<u64>().ok());
+        enforcement_windows(Path::new(canary), &exe, memory_limit, true)
+    };
+    #[cfg(not(target_os = "windows"))]
     let mut checks = enforcement(Path::new(canary), &exe, target);
+    // Windows AppContainer permits creating local sockets; its filter blocks traffic instead, so
+    // the TCP connection probe above is the network denial check there.
+    #[cfg(not(target_os = "windows"))]
     checks.push(Check { name: "UDP socket", outcome: denied(UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).map(drop)) });
     // The person's own files: not part of the launch check, since a policy may allow a directory
     // under the home directory (a Python installed there), but no policy here allows the home

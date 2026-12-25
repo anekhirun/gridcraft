@@ -60,8 +60,13 @@ pub(crate) fn run(a: &SandboxCheckArgs, io: &mut Io) -> Result<i32, CliError> {
         // A confined copy of this program, reporting each attempt; it reads its own executable as
         // the allowed file.
         None => {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            (exe.clone(), vec![REPORT_FLAG.into(), canary.file().into(), exe.clone().into(), home])
+            let home = std::env::var_os("HOME")
+                .or_else(|| if cfg!(target_os = "windows") { std::env::var_os("USERPROFILE") } else { None })
+                .unwrap_or_default();
+            let mut args: Vec<OsString> = vec![REPORT_FLAG.into(), canary.file().into(), exe.clone().into(), home];
+            #[cfg(target_os = "windows")]
+            args.push(OsString::from(policy.max_memory_bytes().to_string()));
+            (exe.clone(), args)
         }
     };
     let policy = policy.exec(program.clone());
