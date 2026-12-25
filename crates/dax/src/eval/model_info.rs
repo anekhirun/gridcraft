@@ -7,7 +7,7 @@
 //!
 //! Two mappings are specific to GridCraft's model:
 //! - `INFO.MODEL` describes the single in-memory model (`Name` is `Model`).
-//! - `INFO.EXPRESSIONS` lists measure formulas, because [`DataModel`] has no Power Query
+//! - `INFO.EXPRESSIONS` lists measure formulas, because [`DataModel`] has no Get & Transform
 //!   expressions; `Kind` is the model-expression value `1`.
 //!
 //! Restriction name/value pairs keep the rows whose named column equals the value, as the DMV

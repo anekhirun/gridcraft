@@ -30,6 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.recover", "Recover Unsaved Workbooks", ["File"], None, "{} → {enabled, documents: [{id, name, path, savedAt, status}], error} | {restore: id} → {index, title, warnings} | {discard: id} (desktop app only: copies of workbooks a run that ended without saving them left behind; restore opens one as a new unsaved workbook)", always, |s, p| s.recover(p)),
         cmd!(noundo "file.close", "Close", ["File"], Some("Cmd+W"), "{force?: bool, document?: bool} (closes the active window, or with `document` the workbook and all its windows; the workbook closes with its last window)", has_doc, close),
         cmd!(noundo "file.exportCsv", "Export as CSV", ["File", "Export"], None, "{path, sheet?, values?: bool} → {path, bytes}: writes the cells as displayed, like Excel's Save As CSV; `values: true` writes raw values instead (full-precision numbers, ISO 8601 dates and times, TRUE/FALSE)", has_doc, |s, p| export(s, p, "csv")),
+        cmd!(noundo "file.exportParquet", "Export as Parquet", ["File", "Export"], None, "{path, sheet?} (active sheet values; first row is unique text headers)", has_doc, |s, p| export(s, p, "parquet")),
         cmd!(noundo "file.exportHtml", "Save as Web Page", ["File", "Export"], None, "{path}", has_doc, |s, p| export(s, p, "html")),
         cmd!("file.properties", "Properties", ["File"], None, "{title?, subject?, author?, company?, keywords?, description?}", has_doc, properties),
         cmd!(
@@ -250,9 +251,11 @@ fn prepare(name: String, bytes: Vec<u8>, p: &Json, region: &'static gridcraft_co
         Some(path) => crate::io::source_path(path),
         None => Some(std::path::PathBuf::from(&name)),
     };
-    let imported =
-        matches!(crate::io::FileKind::from_path(&name), Some(crate::io::FileKind::Ods | crate::io::FileKind::Xlsb | crate::io::FileKind::Xls))
-            || matches!(gridcraft_xlsx::sniff(&bytes), gridcraft_xlsx::Format::Ods | gridcraft_xlsx::Format::Xlsb | gridcraft_xlsx::Format::Xls);
+    let imported = matches!(
+        crate::io::FileKind::from_path(&name),
+        Some(crate::io::FileKind::Ods | crate::io::FileKind::Xlsb | crate::io::FileKind::Xls | crate::io::FileKind::Parquet)
+    ) || gridcraft_parquet::is_parquet(&bytes)
+        || matches!(gridcraft_xlsx::sniff(&bytes), gridcraft_xlsx::Format::Ods | gridcraft_xlsx::Format::Xlsb | gridcraft_xlsx::Format::Xls);
     let title = if template {
         // A template opens as a new untitled workbook, as Excel does: Budget.xltx → Budget1.
         let stem = std::path::Path::new(&name).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book");

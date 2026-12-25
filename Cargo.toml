@@ -21,6 +21,9 @@ gridcraft-functions = { path = "crates/functions" }
 gridcraft-model = { path = "crates/model" }
 gridcraft-calc = { path = "crates/calc" }
 gridcraft-xlsx = { path = "crates/xlsx" }
+gridcraft-parquet = { path = "crates/parquet" }
+# The apps choose its drivers through their own features.
+gridcraft-datasource = { path = "crates/datasource", default-features = false }
 gridcraft-chart = { path = "crates/chart" }
 gridcraft-engine = { path = "crates/engine" }
 gridcraft-ui-egui = { path = "crates/ui-egui" }

@@ -20,6 +20,7 @@ pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<i32, CliError> {
         Command::Run(a) => run(&a, io),
         Command::Commands(a) => commands(&a, io),
         Command::Functions(a) => functions(&a, io),
+        Command::Dax(a) => crate::dax::run(&a, io),
         Command::Mcp(a) => mcp(&a, io),
         Command::Send(a) => send(&a, io),
         Command::Check(a) => return check::run(&a, io),
@@ -43,8 +44,14 @@ fn exec(io: &mut Io, s: &mut Session, id: &str, params: Value) -> Result<Value, 
     r
 }
 
-fn open(io: &mut Io, path: &std::path::Path, region: Option<&'static Region>) -> Result<Session, CliError> {
+fn new_session() -> Session {
     let mut s = Session::new();
+    s.data_source = Some(gridcraft_datasource::provider());
+    s
+}
+
+fn open(io: &mut Io, path: &std::path::Path, region: Option<&'static Region>) -> Result<Session, CliError> {
+    let mut s = new_session();
     if let Some(region) = region {
         s.set_region_override(region);
     }
@@ -53,7 +60,7 @@ fn open(io: &mut Io, path: &std::path::Path, region: Option<&'static Region>) ->
 }
 
 fn sample(io: &mut Io, name: &str, region: Option<&'static Region>) -> Result<Session, CliError> {
-    let mut s = Session::new();
+    let mut s = new_session();
     if let Some(region) = region {
         s.set_region_override(region);
     }
@@ -62,7 +69,7 @@ fn sample(io: &mut Io, name: &str, region: Option<&'static Region>) -> Result<Se
 }
 
 fn blank(region: Option<&'static Region>) -> Session {
-    let mut s = Session::new();
+    let mut s = new_session();
     if let Some(region) = region {
         s.set_region_override(region);
     }

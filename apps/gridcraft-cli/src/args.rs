@@ -56,6 +56,9 @@ pub(crate) enum Command {
     /// List the formula functions
     #[command(after_help = EXIT_STATUS)]
     Functions(FunctionsArgs),
+    /// DAX formatting, parsing, binding, evaluation, pivoting and Data Model measures
+    #[command(after_help = EXIT_STATUS)]
+    Dax(DaxArgs),
     /// Serve MCP on stdio: the open GridCraft window while agents may use it, otherwise a headless session
     #[command(after_help = EXIT_STATUS)]
     Mcp(McpArgs),
@@ -268,6 +271,102 @@ pub(crate) struct FunctionsArgs {
     /// JSON alone on stdout
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DaxArgs {
+    #[command(subcommand)]
+    pub(crate) action: DaxAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum DaxAction {
+    /// Print the canonical DAX text of a query or expression
+    Format(DaxTextArgs),
+    /// Print the syntax tree of a query or expression
+    Parse(DaxTextArgs),
+    /// Bind a formula or a model measure against a JSON data model
+    Bind(DaxBindArgs),
+    /// Evaluate a formula or measure against a JSON data model
+    Eval(DaxEvalArgs),
+    /// Group a measure by row and optional column fields
+    Pivot(DaxPivotArgs),
+    /// Read or rewrite Data Model measures in an .xlsx package
+    Measures(DaxMeasuresArgs),
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DaxTextArgs {
+    /// DAX text (if omitted, read from --file or standard input)
+    #[arg(value_name = "TEXT")]
+    pub(crate) text: Vec<String>,
+    /// Read DAX text from this file
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DaxBindArgs {
+    /// DAX formula text
+    #[arg(value_name = "FORMULA")]
+    pub(crate) formula: Vec<String>,
+    /// JSON data model file
+    #[arg(long, value_name = "PATH")]
+    pub(crate) model: PathBuf,
+    /// Bind this measure instead of a formula
+    #[arg(long, value_name = "NAME")]
+    pub(crate) measure: Option<String>,
+    /// Read the formula from this file
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DaxEvalArgs {
+    /// DAX formula text
+    #[arg(value_name = "FORMULA")]
+    pub(crate) formula: Vec<String>,
+    /// JSON data model file
+    #[arg(long, value_name = "PATH")]
+    pub(crate) model: PathBuf,
+    /// Evaluate this measure instead of a formula
+    #[arg(long, value_name = "NAME")]
+    pub(crate) measure: Option<String>,
+    /// Evaluate a table expression
+    #[arg(long)]
+    pub(crate) table: bool,
+    /// Read the formula from this file
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DaxPivotArgs {
+    /// JSON data model file
+    #[arg(long, value_name = "PATH")]
+    pub(crate) model: PathBuf,
+    /// Measure to aggregate
+    #[arg(long, value_name = "NAME")]
+    pub(crate) measure: String,
+    /// Comma-separated row fields, for example 'Sales[Region]'
+    #[arg(long, value_name = "FIELDS")]
+    pub(crate) rows: String,
+    /// Comma-separated column fields
+    #[arg(long, value_name = "FIELDS")]
+    pub(crate) columns: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DaxMeasuresArgs {
+    /// Workbook containing the Data Model part
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: PathBuf,
+    /// JSON array of measures to write
+    #[arg(long, value_name = "PATH")]
+    pub(crate) write: Option<PathBuf>,
+    /// Output workbook when writing measures
+    #[arg(long, value_name = "PATH")]
+    pub(crate) out: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]

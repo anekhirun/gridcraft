@@ -78,6 +78,7 @@ pub(crate) mod special;
 pub(crate) mod stat;
 pub(crate) mod text;
 pub(crate) mod util;
+pub(crate) mod xml;
 
 pub use criteria::TextCriteriaIndex;
 pub use ets::Timeline;

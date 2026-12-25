@@ -871,9 +871,12 @@ pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, 
             Err(e) => cx.warn(format!("macros (VBA project) could not be read and were dropped: {e}")),
         }
     }
+    let (db_queries, db_query_parts) = crate::db_queries::read(&mut cx, &wb_rels);
+    crate::db_queries::attach(&mut wb, db_queries);
     let (preserved, custom_properties) =
         kept.workbook(&mut cx, &wb_part, data_model.as_deref(), &wb_xml, &file_to_model, libreoffice_ref_syntax.is_some());
     wb.preserved = preserved;
+    crate::db_queries::unkeep(&mut wb.preserved, &db_query_parts);
     // A model part too large to keep makes saving refuse: losing it silently is never acceptable.
     wb.dropped_model = kept.dropped_model();
     crate::document_properties::promote(&mut wb, custom_properties);

@@ -7,6 +7,7 @@
 mod args;
 mod check;
 mod commands;
+mod dax;
 mod error;
 mod sandbox_check;
 mod script;

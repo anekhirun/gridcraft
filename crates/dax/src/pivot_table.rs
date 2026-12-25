@@ -1,4 +1,4 @@
-//! A model-backed `PivotTable` object: Power Pivot-style field areas over the in-memory model.
+//! A model-backed `PivotTable` object: Data Model-style field areas over the in-memory model.
 //!
 //! [`PivotTable`] describes a pivot declaratively (source measure, row/column fields, filters,
 //! the values area, layout and totals) and [`PivotTable::render`] materializes it as a
@@ -164,7 +164,7 @@ impl PivotFilter {
     }
 }
 
-/// A Power Pivot-style pivot table over an in-memory [`DataModel`].
+/// A Data Model-style pivot table over an in-memory [`DataModel`].
 ///
 /// The struct is a plain data description: build it directly, with the `with_*` builders, or
 /// deserialize it from JSON. Call [`PivotTable::render`] to turn it into a [`TableValue`].

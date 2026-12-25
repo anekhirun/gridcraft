@@ -8,6 +8,7 @@ pub mod b64;
 pub mod cell;
 mod cellmap;
 pub mod custom_properties;
+pub mod db_query;
 pub mod features;
 pub mod macros;
 pub mod paper;
@@ -21,6 +22,7 @@ pub mod workbook;
 
 pub use cell::{Cell, CellPicture, Formula};
 pub use custom_properties::CustomProperties;
+pub use db_query::{DbQuery, MAX_DB_QUERIES};
 pub use features::*;
 pub use macros::*;
 pub use password::PasswordHash;

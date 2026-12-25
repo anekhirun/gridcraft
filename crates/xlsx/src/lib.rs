@@ -20,6 +20,7 @@ mod chartex;
 mod controls;
 mod crypto;
 mod csv;
+mod db_queries;
 mod document_properties;
 mod drawing;
 mod extlist;

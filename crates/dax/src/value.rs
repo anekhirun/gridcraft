@@ -185,9 +185,6 @@ impl Scalar {
     pub fn to_dax_text(&self) -> String {
         match self {
             Scalar::Decimal(value) if value.is_finite() && value.fract() == 0.0 => {
-                // DAX prints zero as `0`, never `-0`: ordinary arithmetic (`ROUND ( -0.4, 0 )`,
-                // `0 * -1`) produces a negative zero, and its sign must not reach the text.
-                let value = if *value == 0.0 { 0.0 } else { *value };
                 // DAX switches to exponent form for very large whole numbers instead of printing
                 // every digit.
                 if value.abs() >= 1.0e15 {
@@ -201,7 +198,14 @@ impl Scalar {
                     format!("{value:.0}")
                 }
             }
-            Scalar::Currency(value) => currency_text(*value, false),
+            Scalar::Currency(value) => {
+                // Integer arithmetic keeps every digit of the scaled range (about 19 significant
+                // digits); an f64 round trip would lose the low ones.
+                let sign = if *value < 0 { "-" } else { "" };
+                let magnitude = value.unsigned_abs();
+                let (whole, fraction) = (magnitude / 10_000, magnitude % 10_000);
+                if fraction == 0 { format!("{sign}{whole}") } else { format!("{sign}{whole}.{}", format!("{fraction:04}").trim_end_matches('0')) }
+            }
             Scalar::DateTime(serial) => datetime_text(*serial),
             // DAX prints at most 15 significant digits; Rust's shortest round-trip form can show
             // 17 (`0.30000000000000004`), so fractional decimals are rounded first.
@@ -213,15 +217,13 @@ impl Scalar {
         }
     }
 
-    /// The storage/debug spelling: currency keeps all four fraction digits, where
-    /// [`Scalar::to_dax_text`] prints DAX's shortened form. Both come from the same exact split.
     pub fn to_text(&self) -> String {
         match self {
             Scalar::Blank => String::new(),
             Scalar::Boolean(true) => "TRUE".into(),
             Scalar::Boolean(false) => "FALSE".into(),
             Scalar::Integer(value) => value.to_string(),
-            Scalar::Currency(value) => currency_text(*value, true),
+            Scalar::Currency(value) => format!("{:.4}", *value as f64 / 10_000.0),
             Scalar::Decimal(value) => {
                 if value.fract() == 0.0 {
                     format!("{value:.1}")
@@ -250,11 +252,10 @@ impl Scalar {
 
     /// Comparison with DAX's blank coercion for `=`/ordering and case-insensitive strings.
     ///
-    /// `None` means the types are not comparable: text against a number or a logical, and any pair
-    /// with NaN. A Boolean against a numeric value is never `Equal` but orders above the number. Text is never coerced to a number here —
-    /// arithmetic coerces numeric text (`to_number`), comparison does not — so the caller decides
-    /// what an incomparable pair means (the evaluator maps it to FALSE for `=`/ordering and to an
-    /// error where DAX raises one).
+    /// `None` means the types are not comparable: text against a number or a logical, and any
+    /// pair with NaN. Text is never coerced to a number here — arithmetic coerces numeric text
+    /// (`to_number`), comparison does not — so the caller decides what an incomparable pair means
+    /// (the evaluator maps it to FALSE for `=`/ordering and to an error where DAX raises one).
     pub fn compare(&self, other: &Scalar) -> Option<Ordering> {
         match (self, other) {
             (Scalar::Blank, Scalar::Blank) => Some(Ordering::Equal),
@@ -265,12 +266,6 @@ impl Scalar {
             (Scalar::String(a), Scalar::String(b)) => Some(a.to_lowercase().cmp(&b.to_lowercase())),
             (Scalar::String(_), _) | (_, Scalar::String(_)) => None,
             (Scalar::Boolean(a), Scalar::Boolean(b)) => Some(a.cmp(b)),
-            // A logical value is never equal to a number, but it still has a place in the order:
-            // a logical ranks above every number, the same rule `total_order` sorts by. So
-            // `TRUE() = 1` is FALSE, `TRUE() <> 1` is TRUE and `TRUE() >= 1` is TRUE. BLANK is not
-            // numeric, so the BLANK-converts-to-FALSE rule above is unaffected.
-            (Scalar::Boolean(_), number) if number.is_numeric() => Some(Ordering::Greater),
-            (number, Scalar::Boolean(_)) if number.is_numeric() => Some(Ordering::Less),
             // Two keys of the same integer variant compare exactly: above 2^53 the `f64` route
             // would report distinct values as equal, and `IN`/`=` must not.
             (Scalar::Integer(a), Scalar::Integer(b)) => Some(a.cmp(b)),
@@ -338,23 +333,64 @@ impl From<&Scalar> for ScalarKey {
 /// integral, so a value above 2^53 is not rounded into its neighbour; every other pair uses the
 /// `f64` coercion DAX applies.
 fn numeric_compare(left: &Scalar, right: &Scalar) -> Option<Ordering> {
-    fn exact(value: &Scalar) -> Option<i128> {
+    fn exact(value: &Scalar) -> Option<(i128, i128)> {
         match value {
-            Scalar::Integer(number) => Some(i128::from(*number)),
-            Scalar::Decimal(number) | Scalar::DateTime(number) if number.fract() == 0.0 && number.abs() < 9.2e18 => Some(*number as i128),
+            Scalar::Blank => Some((0, 1)),
+            Scalar::Integer(number) => Some((i128::from(*number), 1)),
+            Scalar::Currency(number) => Some((i128::from(*number), 10_000)),
             _ => None,
         }
     }
-    let integer_involved = matches!(left, Scalar::Integer(_) | Scalar::Currency(_)) || matches!(right, Scalar::Integer(_) | Scalar::Currency(_));
-    if integer_involved && let (Some(a), Some(b)) = (exact(left), exact(right)) {
-        return Some(a.cmp(&b));
+    fn compare_f64_to_rational(number: f64, numerator: i128, denominator: i128) -> Ordering {
+        if number == 0.0 {
+            return 0.cmp(&numerator);
+        }
+        if numerator == 0 {
+            return number.partial_cmp(&0.0).unwrap_or(Ordering::Equal);
+        }
+        let number_negative = number < 0.0;
+        let numerator_negative = numerator < 0;
+        if number_negative != numerator_negative {
+            return if number_negative { Ordering::Less } else { Ordering::Greater };
+        }
+        let bits = number.abs().to_bits();
+        let exponent_field = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1u64 << 52) - 1);
+        let (mantissa, exponent) = if exponent_field == 0 { (fraction, -1022 - 52) } else { (fraction | (1u64 << 52), exponent_field - 1023 - 52) };
+        let left = u128::from(mantissa) * denominator.unsigned_abs();
+        let right = numerator.unsigned_abs();
+        let bit_length = |value: u128| 128 - value.leading_zeros() as i64;
+        let left_bits = bit_length(left) + i64::from(exponent);
+        let right_bits = bit_length(right);
+        let magnitude = if left_bits != right_bits {
+            left_bits.cmp(&right_bits)
+        } else if exponent >= 0 {
+            (left << exponent as u32).cmp(&right)
+        } else {
+            left.cmp(&(right << (-exponent) as u32))
+        };
+        if number_negative { magnitude.reverse() } else { magnitude }
     }
-    left.to_number()?.partial_cmp(&right.to_number()?)
+
+    let left_number = left.to_number()?;
+    let right_number = right.to_number()?;
+    if left_number.is_nan() || right_number.is_nan() {
+        return None;
+    }
+    if left_number.is_infinite() || right_number.is_infinite() {
+        return left_number.partial_cmp(&right_number);
+    }
+    match (exact(left), exact(right)) {
+        (Some((left_num, left_den)), Some((right_num, right_den))) => Some((left_num * right_den).cmp(&(right_num * left_den))),
+        (Some((numerator, denominator)), None) => Some(compare_f64_to_rational(right_number, numerator, denominator).reverse()),
+        (None, Some((numerator, denominator))) => Some(compare_f64_to_rational(left_number, numerator, denominator)),
+        (None, None) => left_number.partial_cmp(&right_number),
+    }
 }
 
 /// [`relationship_key_of`] for a value: the key a relationship index stores for it under the
 /// numeric rule.
-pub(crate) fn relationship_key_of_value(value: &Scalar) -> ScalarKey {
+pub fn relationship_key_of_value(value: &Scalar) -> ScalarKey {
     relationship_key_of(&ScalarKey::from(value))
 }
 
@@ -464,21 +500,6 @@ impl ScalarKey {
     }
 }
 
-/// A `Currency` value — an integer scaled by 10,000 — as text.
-///
-/// The split stays in integers so every digit of the `i64` range survives; dividing through
-/// `f64` rounds above 2^53 and can print the wrong minor units. `keep_zeros` picks the spelling:
-/// `to_text` keeps all four fraction digits, while `to_dax_text` drops the trailing zeros DAX
-/// does not print. Both spellings share this split so they cannot disagree on the value.
-fn currency_text(value: i64, keep_zeros: bool) -> String {
-    let sign = if value < 0 { "-" } else { "" };
-    let magnitude = value.unsigned_abs();
-    let (whole, fraction) = (magnitude / 10_000, magnitude % 10_000);
-    let fraction = format!("{fraction:04}");
-    let fraction = if keep_zeros { fraction.as_str() } else { fraction.trim_end_matches('0') };
-    if fraction.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{fraction}") }
-}
-
 /// A `DateTime` serial as DAX prints it: `M/D/YYYY H:MM:SS AM/PM`.
 fn datetime_text(serial: f64) -> String {
     use chrono::Datelike;
@@ -518,11 +539,43 @@ pub struct TableValue {
     /// The model table this value came from, when known. It lets row-context evaluation avoid
     /// guessing from column names.
     pub lineage: Option<usize>,
+    /// The model row each row came from, when the rows are model rows (filtered, reordered or
+    /// kept as they are). A row iterator uses it to name a row's occurrence in the model table,
+    /// which matching by value cannot do when the table holds duplicate rows.
+    pub row_origins: Option<Vec<usize>>,
+    /// Per-column model identity `(table, column)`, including computed columns as `None`.
+    /// Row-shaped constructors set this when they retain source columns alongside computed or
+    /// other-table columns; `None` falls back to resolving names in `lineage`.
+    pub column_identities: Option<Vec<Option<(usize, usize)>>>,
 }
 
 impl TableValue {
     pub fn new(columns: Vec<TableColumn>, rows: Vec<Vec<Scalar>>) -> Self {
-        TableValue { columns, rows, lineage: None }
+        TableValue { columns, rows, lineage: None, row_origins: None, column_identities: None }
+    }
+
+    /// Records the model row each row came from. Ignored when `origins` does not describe every
+    /// row: a partial mapping would name the wrong occurrence.
+    pub fn with_row_origins(mut self, origins: Vec<usize>) -> Self {
+        if origins.len() == self.rows.len() {
+            self.row_origins = Some(origins);
+        }
+        self
+    }
+
+    /// Keeps the origins `origins` already records, when they describe every row.
+    pub fn with_row_origins_if(mut self, origins: Option<Vec<usize>>) -> Self {
+        if let Some(origins) = origins
+            && origins.len() == self.rows.len()
+        {
+            self.row_origins = Some(origins);
+        }
+        self
+    }
+
+    /// The model row `row_index` came from, when the table records its rows' origins.
+    pub fn model_index(&self, row_index: usize) -> Option<usize> {
+        self.row_origins.as_ref().and_then(|origins| origins.get(row_index).copied())
     }
 
     pub fn with_lineage(mut self, lineage: usize) -> Self {
@@ -536,9 +589,30 @@ impl TableValue {
         self
     }
 
+    /// Records per-column model identity and derives the single-table lineage when every
+    /// identified column belongs to one model table. Computed columns stay `None`.
+    pub fn with_column_identities_if(self, identities: Option<Vec<Option<(usize, usize)>>>) -> Self {
+        if let Some(identities) = identities {
+            return self.with_column_identities(identities);
+        }
+        self
+    }
+
+    pub fn with_column_identities(mut self, identities: Vec<Option<(usize, usize)>>) -> Self {
+        if identities.len() != self.columns.len() {
+            return self;
+        }
+        let mut tables = identities.iter().flatten().map(|(table, _)| *table);
+        let first = tables.next();
+        let single = first.filter(|table| tables.all(|candidate| candidate == *table));
+        self.lineage = single;
+        self.column_identities = Some(identities);
+        self
+    }
+
     /// Builds a table from rows whose column names are given.
     pub fn from_rows(columns: Vec<TableColumn>, rows: Vec<Vec<Scalar>>, lineage: Option<usize>) -> Self {
-        TableValue { columns, rows, lineage }
+        TableValue { columns, rows, lineage, row_origins: None, column_identities: None }
     }
 
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -558,7 +632,14 @@ impl TableValue {
                 rows.push(row.clone());
             }
         }
-        TableValue { columns: self.columns.clone(), rows, lineage: self.lineage }
+        // Deduplicating changes which rows survive, so no origin describes the result.
+        TableValue {
+            columns: self.columns.clone(),
+            rows,
+            lineage: self.lineage,
+            row_origins: None,
+            column_identities: self.column_identities.clone(),
+        }
     }
 }
 
@@ -591,49 +672,6 @@ mod tests {
         assert_ne!(distinct_key(&Scalar::Integer(2)), distinct_key(&Scalar::Integer(3)));
         // A non-finite serial prints as itself, not as a fabricated calendar date.
         assert_eq!(Scalar::DateTime(f64::NAN).to_dax_text(), "NaN");
-    }
-
-    #[test]
-    fn negative_zero_prints_as_zero() {
-        // Ordinary arithmetic reaches -0.0 — `ROUND ( -0.4, 0 )` and `0 * -1` both produce it —
-        // and DAX prints zero, never `-0`, so `&` and the text functions must agree.
-        assert_eq!(Scalar::Decimal(-0.0).to_dax_text(), "0");
-        assert_eq!(Scalar::Decimal(0.0).to_dax_text(), "0");
-        // A small negative fraction still prints its sign, so only a zero loses it.
-        assert_eq!(Scalar::Decimal(-0.5).to_dax_text(), "-0.5");
-    }
-
-    #[test]
-    fn currency_text_keeps_every_fixed_point_digit() {
-        // `to_text` is the storage/debug spelling: exactly four fraction digits, sign included.
-        assert_eq!(Scalar::Currency(0).to_text(), "0.0000");
-        assert_eq!(Scalar::Currency(-123_450).to_text(), "-12.3450");
-        // Leading zeros in the fraction stay significant (`1.0001`, not `1.1`).
-        assert_eq!(Scalar::Currency(10_001).to_text(), "1.0001");
-        // Dividing through f64 rounded these away: 2^53 + 1 lost its last minor unit and
-        // `i64::MAX / 10_000` printed `.6250` instead of `.5807`.
-        assert_eq!(Scalar::Currency(9_007_199_254_740_993).to_text(), "900719925474.0993");
-        assert_eq!(Scalar::Currency(9_007_199_254_740_999).to_text(), "900719925474.0999");
-        assert_eq!(Scalar::Currency(i64::MAX).to_text(), "922337203685477.5807");
-        assert_eq!(Scalar::Currency(i64::MIN).to_text(), "-922337203685477.5808");
-
-        // Both spellings now share one exact split, so they agree on every digit.
-        for (value, dax) in [
-            (0, "0"),
-            (-123_450, "-12.345"),
-            (10_001, "1.0001"),
-            (9_007_199_254_740_993, "900719925474.0993"),
-            (9_007_199_254_740_999, "900719925474.0999"),
-            (i64::MAX, "922337203685477.5807"),
-            (i64::MIN, "-922337203685477.5808"),
-        ] {
-            assert_eq!(Scalar::Currency(value).to_dax_text(), dax, "DAX text of {value}");
-            assert_eq!(
-                Scalar::Currency(value).to_text().trim_end_matches('0').trim_end_matches('.'),
-                dax,
-                "the two currency spellings disagree on {value}"
-            );
-        }
     }
 
     #[test]

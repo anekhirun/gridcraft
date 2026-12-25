@@ -46,6 +46,7 @@ pub(crate) fn call(ev: &Evaluator<'_>, name: &str, args: &[BoundExpr], ctx: &mut
         "ISNUMERIC" => type_test(ev, args, ctx, "ISNUMERIC", |value| matches!(value, Scalar::Integer(_) | Scalar::Currency(_) | Scalar::Decimal(_))),
         "ISCROSSFILTERED" => is_cross_filtered(ev, args, ctx),
         "ISEMPTY" => is_empty(ev, args, ctx),
+        "ISSUBTOTAL" => is_subtotal(ev, args),
         "ISFILTERED" => is_filtered(ev, args, ctx),
         "ISINSCOPE" => is_in_scope(ev, args, ctx),
         "ISSELECTEDMEASURE" => {
@@ -420,6 +421,17 @@ fn is_empty(ev: &Evaluator<'_>, args: &[BoundExpr], ctx: &mut Context) -> Result
     Ok(Scalar::Boolean(table.rows.is_empty()))
 }
 
+/// `ISSUBTOTAL`: reports whether the column was rolled up in the current `SUMMARIZE` row.
+/// The row-context state is published by the table-manipulation family, so it is read from the
+/// evaluator's shared support state rather than the local `Context`.
+fn is_subtotal(ev: &Evaluator<'_>, args: &[BoundExpr]) -> Result<Scalar, EvalError> {
+    let (table, column) = column_ref(ev, args.first().ok_or_else(|| EvalError::new("ISSUBTOTAL needs a column"))?)?;
+    match super::support::subtotal_columns() {
+        Some(rolled_up) => Ok(Scalar::Boolean(rolled_up.contains(&(table, column)))),
+        None => Err(EvalError::new("ISSUBTOTAL requires a SUMMARIZE row context")),
+    }
+}
+
 /// `ISINSCOPE`: reports whether the column is a group-by column of the group being evaluated.
 fn is_in_scope(ev: &Evaluator<'_>, args: &[BoundExpr], ctx: &mut Context) -> Result<Scalar, EvalError> {
     let (table, column) = column_ref(ev, args.first().ok_or_else(|| EvalError::new("ISINSCOPE needs a column"))?)?;
@@ -678,10 +690,10 @@ fn column_statistics(ev: &Evaluator<'_>) -> Result<TableValue, EvalError> {
             let mut max_length: Option<usize> = None;
             for value in values.iter().copied() {
                 cardinality.insert(distinct_key(value));
-                if minimum.is_none_or(|current| statistic_order(value, current) == Ordering::Less) {
+                if minimum.is_none_or(|current| statistic_order(value, current) == Some(Ordering::Less)) {
                     minimum = Some(value);
                 }
-                if maximum.is_none_or(|current| statistic_order(value, current) == Ordering::Greater) {
+                if maximum.is_none_or(|current| statistic_order(value, current) == Some(Ordering::Greater)) {
                     maximum = Some(value);
                 }
                 if let Scalar::String(text) = value {
@@ -702,16 +714,14 @@ fn column_statistics(ev: &Evaluator<'_>) -> Result<TableValue, EvalError> {
     Ok(TableValue::new(columns.to_vec(), rows))
 }
 
-/// Statistics ordering: BLANK sorts before every value; text compares case-insensitively. An
-/// incomparable pair (mixed column types) falls back to the sort rank so the reported extremum
-/// does not depend on row order.
-fn statistic_order(left: &Scalar, right: &Scalar) -> Ordering {
+/// Statistics ordering: BLANK sorts before every value; text compares case-insensitively.
+fn statistic_order(left: &Scalar, right: &Scalar) -> Option<Ordering> {
     match (left, right) {
-        (Scalar::Blank, Scalar::Blank) => Ordering::Equal,
-        (Scalar::Blank, _) => Ordering::Less,
-        (_, Scalar::Blank) => Ordering::Greater,
-        (Scalar::String(first), Scalar::String(second)) => first.to_lowercase().cmp(&second.to_lowercase()),
-        _ => left.compare(right).unwrap_or_else(|| super::support::total_order(left, right)),
+        (Scalar::Blank, Scalar::Blank) => Some(Ordering::Equal),
+        (Scalar::Blank, _) => Some(Ordering::Less),
+        (_, Scalar::Blank) => Some(Ordering::Greater),
+        (Scalar::String(first), Scalar::String(second)) => Some(first.to_lowercase().cmp(&second.to_lowercase())),
+        _ => left.compare(right),
     }
 }
 
@@ -1050,7 +1060,14 @@ mod tests {
         let expr = crate::parse_expression(&format!("ISINSCOPE(Product[{column}])")).expect("parse");
         let bound = Binder::new(&model).bind_expression(&expr).expect("bind");
         let BoundExpr::Call { args, .. } = bound else { panic!("ISINSCOPE is not a call") };
-        let mut ctx = Context { filters: FilterContext::default(), rows: Vec::new(), vars: Vec::new(), grouping_scope: columns };
+        let mut ctx = Context {
+            filters: FilterContext::default(),
+            rows: Vec::new(),
+            vars: Vec::new(),
+            grouping_scope: columns,
+            hidden_apply: FilterContext::default(),
+            calculate_depth: 0,
+        };
         match is_in_scope(&evaluator, &args, &mut ctx).expect("in scope") {
             Scalar::Boolean(value) => value,
             other => panic!("ISINSCOPE answered {other:?}"),

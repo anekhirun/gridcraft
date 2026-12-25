@@ -18,6 +18,8 @@ name = "gridcraft-cli"
 path = "src/main.rs"
 
 [dependencies]
+gridcraft-dax = { workspace = true }
+gridcraft-datasource = { workspace = true, features = ["sqlite"] }
 gridcraft-sandbox = { workspace = true }
 gridcraft-engine = { workspace = true }
 gridcraft-mcp = { workspace = true }

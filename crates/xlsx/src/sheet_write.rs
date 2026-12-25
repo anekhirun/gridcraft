@@ -223,6 +223,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
             out.table_id += 1;
             let n = out.tables;
             let name = table_name(&t.name, &mut used_names, out.table_id);
+            out.table_names.insert(t.id, name.clone());
             let mut filter = table_filter(sheet, t);
             // Fold each slicer's selection into the table column's own filter, so it persists as a
             // real table-column filter on reload.

@@ -24,6 +24,7 @@ pub enum FileKind {
     Xls,
     Xlsb,
     Ods,
+    Parquet,
     Csv,
     Tsv,
     Json,
@@ -56,6 +57,7 @@ impl FileKind {
             "xls" | "xlt" => FileKind::Xls,
             "xlsb" => FileKind::Xlsb,
             "ods" => FileKind::Ods,
+            "parquet" | "parq" => FileKind::Parquet,
             "csv" => FileKind::Csv,
             "tsv" | "tab" | "txt" => FileKind::Tsv,
             ext if craft_gridcraft_format::is_extension(ext) => FileKind::Json,
@@ -350,6 +352,13 @@ fn drop_damaged_values(wb: &mut Workbook) -> Vec<String> {
 fn read_plain_mode(name: &str, bytes: &[u8], csv_as_text: bool, tolerant: bool) -> Result<(Workbook, Vec<String>, bool)> {
     let kind = FileKind::from_path(name);
     let sniffed = gridcraft_xlsx::sniff(bytes);
+    if gridcraft_parquet::is_parquet(bytes)
+        || (kind == Some(FileKind::Parquet) && matches!(sniffed, gridcraft_xlsx::Format::Csv | gridcraft_xlsx::Format::Unknown))
+    {
+        let (mut wb, report) = gridcraft_parquet::read(bytes).map_err(|e| EngineError::Other(format!("We can't import '{name}': {e}")))?;
+        rename_first_sheet(&mut wb, name);
+        return Ok((wb, report.warnings, false));
+    }
     if sniffed == gridcraft_xlsx::Format::Xls {
         let (wb, report) =
             gridcraft_xlsx::read_xls_with(bytes, XLSX_FUNCTIONS).map_err(|e| EngineError::Other(format!("We can't open '{name}': {e}")))?;
@@ -644,7 +653,7 @@ pub fn save_bytes(wb: &Workbook, path: &str) -> Result<Vec<u8>> {
     // a typo like `.cvs` would otherwise produce a file no other app recognises.
     let Some(kind) = FileKind::from_path(path) else {
         let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(path);
-        return Err(EngineError::Other(format!("{name}: unknown file format. Save as .xlsx, .csv, .tsv, .json or .html.")));
+        return Err(EngineError::Other(format!("{name}: unknown file format. Save as .xlsx, .csv, .tsv, .json, .parquet or .html.")));
     };
     save_bytes_as(wb, path, kind)
 }
@@ -671,6 +680,10 @@ pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8
         }
         FileKind::Xlsb => Err(EngineError::Other("XLSB is supported for data import only. Save as .xlsx or another supported export format.".into())),
         FileKind::Ods => Err(EngineError::Other("ODS is supported for data import only. Save as .xlsx or another supported export format.".into())),
+        FileKind::Parquet => wb
+            .sheet(sheet)
+            .ok_or_else(|| EngineError::Other("No active sheet to export".into()))
+            .and_then(|sh| gridcraft_parquet::write(sh).map_err(|e| EngineError::Other(e.to_string()))),
         FileKind::Sylk => {
             Err(EngineError::Other("SYLK (.slk) is supported for import only. Save as .xlsx or another supported export format.".into()))
         }

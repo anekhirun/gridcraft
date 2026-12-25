@@ -12,6 +12,9 @@ pub mod chart_data;
 mod chart_svg;
 mod clip_html;
 pub mod cmd;
+#[path = "cmd/database.rs"]
+pub mod database;
+pub mod datasource;
 pub mod display;
 pub mod file_access;
 pub mod fill;
@@ -571,6 +574,8 @@ pub struct Prefs {
     /// (at most [`recent::MAX`]; see [`recent`]). An application list, as in Excel.
     #[serde(deserialize_with = "recent::lenient")]
     pub recent_functions: Vec<String>,
+    /// Saved connections of Data > From Database (no passwords).
+    pub db_connections: Vec<datasource::ConnectionProfile>,
 }
 
 /// Reads a saved string leniently: one of `allowed`, else `default` (a value of another type
@@ -627,6 +632,7 @@ impl Default for Prefs {
             region: "auto".into(),
             status_bar: StatusBarStats::default(),
             recent_functions: recent::defaults(),
+            db_connections: vec![],
         }
     }
 }
@@ -746,6 +752,12 @@ pub struct Session {
     /// Measures cell text for AutoFit Column Width. Without it (CLI, MCP) AutoFit uses
     /// [`cmd::format::approx_text_width`].
     pub text_width: Option<TextWidth>,
+    /// Host-provided database access for `data.fromDatabase` (desktop app, CLI); `None` on the
+    /// web and in hosts without drivers.
+    pub data_source: Option<datasource::DataSource>,
+    /// Database passwords given this session, by driver, connection and user, so Refresh doesn't
+    /// ask again. Never saved or journaled.
+    pub db_passwords: std::collections::HashMap<String, String>,
 }
 
 /// The region a tag names (`pt-BR`, case and `_` insensitive); an error listing the valid tags
@@ -1548,7 +1560,7 @@ impl Session {
     pub fn execute_headless(&mut self, id: &str, params: Json) -> Result<Json> {
         let r = self.execute(id, params);
         let requests = self.take_ui_requests();
-        let file_dialog = |name: &str| matches!(name, "open" | "saveAs" | "getData");
+        let file_dialog = |name: &str| matches!(name, "open" | "saveAs" | "getData" | "fromDatabase" | "dbTrust");
         let asked_for_file = requests.iter().any(|q| matches!(q, UiRequest::Dialog(name, _) if file_dialog(name.as_str())));
         // A call that only opened a dialog is not recorded (see `execute`), so the recording
         // has no step to take back here.
@@ -1556,6 +1568,8 @@ impl Session {
             let what = match id {
                 "file.open" => "`path` or `base64`",
                 "data.getData" | "data.fromTextCsv" => "`path` or `text`",
+                "data.fromDatabase" => "`driver`, `connection` and `query`",
+                "data.refresh" | "data.refreshAll" => "`trust: true` (the workbook's database queries come from the file)",
                 _ => "`path`",
             };
             let msg = format!("missing {what}: programmatic calls never open dialogs");

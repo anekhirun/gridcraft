@@ -106,7 +106,7 @@ fn blank_boolean_and_error_propagation() {
 #[test]
 fn blank_compares_as_empty_text_and_as_zero() {
     // Excel's DAX: BLANK converts to an empty string against text and to 0 against a number.
-    // `BLANK () = ""` is TRUE in Excel (observed through the Power Pivot model connection).
+    // `BLANK () = ""` is TRUE in Excel (observed through the Data Model model connection).
     assert_eq!(eval("BLANK() = \"\""), Scalar::Boolean(true));
     assert_eq!(eval("\"\" = BLANK()"), Scalar::Boolean(true));
     assert_eq!(eval("BLANK() <> \"\""), Scalar::Boolean(false));

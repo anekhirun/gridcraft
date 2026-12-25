@@ -24,7 +24,7 @@ pub(crate) use cells::is_checkbox_cell;
 use cells::{background, checkbox, draw_border, new_cell_style, recently_used, theme_colors, theme_fonts, toggle_checkbox, use_in_formula};
 pub(crate) use chart::apply_chart_preset_to;
 use chart::{add_element, apply_preset, change_colors, format_series, move_chart, quick_layout, select_data, set_scatter_series_x, set_values_range};
-use data::{from_csv, from_table_range, queries, table_resize};
+use data::{from_csv, from_table_range, get_data, queries, queries_list, remove_query, table_resize};
 use objects::{align, arrange, rotate, selection_pane, shape_fill, shape_outline};
 pub(crate) use scripts::has_scripts;
 use scripts::{all_scripts, delete_script, new_script, record, run_script, stop_action, trust_scripts};
@@ -32,7 +32,7 @@ use window::{arrange_all, custom_views, hide_window, new_window, ruler, set_view
 pub(crate) use window::{keep_page_breaks, keep_view_modes, keep_watch_list, window_param};
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
+    let mut v = vec![
         // Chart Design / Format
         cmd!(
             "chart.addElement",
@@ -243,9 +243,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Get Data",
             ["Data", "Get & Transform Data"],
             None,
-            "{path | text} (CSV/TSV/JSON array of objects) → new sheet table",
+            "{path | text, delimiter?, navigator?, preview?, queryName?, refreshQuery?: name with matching path, connectionOnly?, steps?, sourceSheet?, sourceRange? | sourceTable?, at? | replaceRange? | sheet?, sourceColumns?: Parquet names} → saved workbook values, CSV/TSV, JSON records or Parquet",
             has_doc,
-            from_csv
+            get_data
         ),
         cmd!(
             "data.fromTableRange",
@@ -255,6 +255,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "{range?} → copies the table/range to a new sheet as a table",
             has_doc,
             from_table_range
+        ),
+        cmd!(query "data.queries", "Workbook Queries", ["Data", "Saved queries"], None, "{} → saved local queries and destination ranges", has_doc, queries_list),
+        cmd!(
+            "data.removeQuery",
+            "Remove Query",
+            ["Data", "Saved queries"],
+            None,
+            "{name} → forget the connection and keep its data",
+            has_doc,
+            remove_query
         ),
         cmd!(query "data.queriesConnections", "Queries & Connections", ["Data", "Queries & Connections"], None, "{} → imported tables", has_doc, queries),
         // Automate
@@ -370,7 +380,9 @@ pub fn specs() -> Vec<CommandSpec> {
             use_in_formula
         ),
         cmd!(query "formulas.watchWindow", "Watch Window", ["Formulas", "Formula Auditing"], None, "{add?: \"Sheet1!B5\", remove?: \"…\"} → watched cells with current values", has_doc, watch_window),
-    ]
+    ];
+    v.extend(crate::database::specs());
+    v
 }
 
 const VIEWS_NAME: &str = "_sc_custom_views";

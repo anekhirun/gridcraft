@@ -136,6 +136,8 @@ pub struct Out {
     /// Authors of threaded comments, in first-use order; written to `xl/persons/person.xml`.
     pub persons: Vec<String>,
     pub table_id: u32,
+    /// The name each table (by model id) was written with, unique within its sheet.
+    pub table_names: std::collections::HashMap<u32, String>,
     /// Number of slicer parts written (`xl/slicers/slicerN.xml`).
     pub slicers: u32,
     /// Number of timeline parts written (`xl/timelines/timelineN.xml`).
@@ -335,6 +337,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         chart_names: vec![],
         drawings: 0,
         tables: 0,
+        table_names: Default::default(),
         comments: 0,
         vmls: 0,
         vml_block: 0,
@@ -475,6 +478,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         out.part("xl/vbaProject.bin", Some(CT_VBA), data.to_vec());
         crate::passthrough::write_vba_signatures(wb, "xl/vbaProject.bin", &mut out);
     }
+    crate::db_queries::write(wb, &mut wb_rels, &mut out)?;
     out.part("xl/_rels/workbook.xml.rels", None, wb_rels.xml().into_bytes());
 
     // Document properties.

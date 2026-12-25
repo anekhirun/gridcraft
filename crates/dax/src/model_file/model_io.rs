@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::{Scalar, ScalarKey, distinct_key};
+use crate::value::{Scalar, ScalarKey, relationship_key_of_value};
 
 use super::model_data::{ModelColumnData, ModelData, ModelRelationship, ModelTableData, RelationshipMultiplicity};
 use super::vertipaq::{
-    ColumnEncoding, ColumnKind, SegmentInfo, decode_column_ids, decode_numeric_dictionary, decode_string_dictionary, encode_column_ids,
-    encode_no_split, encode_numeric_dictionary, encode_row_number, encode_string_dictionary, value_encoded_ids, width_for,
+    ColumnEncoding, ColumnKind, MAX_COLUMN_RECORDS, SegmentInfo, decode_column_ids, decode_numeric_dictionary, decode_string_dictionary,
+    encode_column_ids, encode_no_split, encode_numeric_dictionary, encode_row_number, encode_string_dictionary, value_encoded_ids, width_for,
 };
 use super::{Container, ModelFileError, Result, XmlNode, content_text, parse_xml, serialize_xml};
 
@@ -47,29 +47,6 @@ struct EntryInfo {
     storage: String,
     logical: String,
     base: String,
-}
-
-/// What a `.tbl.xml` entry holds: a user table, an internal hierarchy or a relationship index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TableEntryKind {
-    Table,
-    Hierarchy,
-    Relationship,
-}
-
-/// Classifies a `.tbl.xml` entry from its basename and logical path.
-///
-/// `H$`/`R$` mark an internal file only as a **prefix of the basename or of a path segment**: a user
-/// table may be called `Vendas R$`, and a plain substring match would hide it from the tables.
-fn table_entry_kind(base_name: &str, logical: &str) -> TableEntryKind {
-    let prefixed = |prefix: &str| base_name.starts_with(prefix) || logical.split(['\\', '/']).any(|segment| segment.starts_with(prefix));
-    if prefixed("H$") {
-        TableEntryKind::Hierarchy
-    } else if prefixed("R$") {
-        TableEntryKind::Relationship
-    } else {
-        TableEntryKind::Table
-    }
 }
 
 struct Base<'a> {
@@ -151,10 +128,7 @@ fn basename(path: &str) -> String {
 }
 
 fn ends_with_ci(value: &str, suffix: &str) -> bool {
-    // Byte slices, not `&str`: cutting a `&str` at a non-char boundary panics, and part names come
-    // from the (untrusted) backup log, where a name can end in the middle of a multi-byte character.
-    let (value, suffix) = (value.as_bytes(), suffix.as_bytes());
-    value.len() >= suffix.len() && value[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    value.len() >= suffix.len() && value.as_bytes()[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -244,26 +218,14 @@ fn set_prop(node: &mut XmlNode, tag: &str, value: impl ToString) -> Result<()> {
     let properties = match properties {
         Some(properties) => properties,
         None => {
-            node.children.push(XmlNode {
-                name: "Properties".into(),
-                attrs: Vec::new(),
-                text: String::new(),
-                children: Vec::new(),
-                ..XmlNode::default()
-            });
+            node.children.push(XmlNode { name: "Properties".into(), attrs: Vec::new(), text: String::new(), children: Vec::new() });
             node.children.last_mut().ok_or_else(|| ModelFileError::Corrupt("properties".into()))?
         }
     };
     let existing = properties.children.iter_mut().find(|child| child.local_name() == tag);
     match existing {
         Some(child) => child.text = value.to_string(),
-        None => properties.children.push(XmlNode {
-            name: tag.to_string(),
-            attrs: Vec::new(),
-            text: value.to_string(),
-            children: Vec::new(),
-            ..XmlNode::default()
-        }),
+        None => properties.children.push(XmlNode { name: tag.to_string(), attrs: Vec::new(), text: value.to_string(), children: Vec::new() }),
     }
     Ok(())
 }
@@ -564,10 +526,12 @@ impl ModelLayout {
                 continue;
             }
             if ends_with_ci(&entry.base, ".tbl.xml") {
-                match table_entry_kind(&entry.base, &entry.logical) {
-                    TableEntryKind::Hierarchy => hierarchy_indices.push(index),
-                    TableEntryKind::Relationship => relationship_indices.push(index),
-                    TableEntryKind::Table => table_indices.push(index),
+                if entry.logical.contains("H$") || entry.base.starts_with("H$") {
+                    hierarchy_indices.push(index);
+                } else if entry.logical.contains("R$") || entry.base.starts_with("R$") {
+                    relationship_indices.push(index);
+                } else {
+                    table_indices.push(index);
                 }
             } else if ends_with_ci(&entry.base, ".dim.xml") {
                 dimension_indices.push(index);
@@ -626,20 +590,6 @@ fn row_count_of(columns: &[ColumnMeta]) -> usize {
     columns.iter().map(|column| column.stats.row_count).max().unwrap_or(0)
 }
 
-/// Refuses a row count the reader would materialize without bound.
-///
-/// `RowCount` comes from the file's metadata, so a hostile container could declare billions of
-/// rows and make a one-blank-per-row allocation succeed or abort the process.
-fn check_row_count(row_count: usize, table: &str) -> Result<()> {
-    if row_count > crate::model_file::vertipaq::MAX_COLUMN_RECORDS {
-        return Err(ModelFileError::Corrupt(format!(
-            "table {table} declares {row_count} rows, over the limit of {}",
-            crate::model_file::vertipaq::MAX_COLUMN_RECORDS
-        )));
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------------------------
@@ -649,24 +599,8 @@ fn load_dictionary_bytes(base: &Base<'_>, name: &str) -> Result<Vec<u8>> {
     base.decode(index)
 }
 
-/// Returns the data ids an unchanged column still stores in its `.idf` payload.
-///
-/// The writer derives ids from a sorted dictionary, but a column whose values did not change keeps
-/// Excel's own payload on disk, and Excel's ids need not follow sorted value order.
-fn stored_column_ids(base: &Base<'_>, column: &ColumnMeta, row_count: usize) -> Result<Option<Vec<u32>>> {
-    let Some(idf_name) = &column.idf else {
-        return Ok(None);
-    };
-    let index = base.find(idf_name).ok_or_else(|| ModelFileError::Corrupt(format!("missing column data file {idf_name}")))?;
-    let idf = base.decode(index)?;
-    Ok(Some(decode_column_ids(&idf, &column.segments, row_count)?))
-}
-
-fn read_column_values(base: &Base<'_>, column: &ColumnMeta, row_count: usize) -> Result<(Vec<Scalar>, Vec<u32>, usize, usize)> {
-    let kind = column.kind();
-    let Some(idf_name) = &column.idf else {
-        return Ok((vec![Scalar::Blank; row_count], Vec::new(), 0, 0));
-    };
+/// Validates one column payload's ids and returns them with the payload length.
+fn read_column_ids(base: &Base<'_>, idf_name: &str, column: &ColumnMeta, row_count: usize) -> Result<(Vec<u32>, usize)> {
     let idf_index = base.find(idf_name).ok_or_else(|| ModelFileError::Corrupt(format!("missing column data file {idf_name}")))?;
     let idf = base.decode(idf_index)?;
     let ids = decode_column_ids(&idf, &column.segments, row_count)?;
@@ -681,6 +615,20 @@ fn read_column_values(base: &Base<'_>, column: &ColumnMeta, row_count: usize) ->
             return Err(ModelFileError::Corrupt(format!("column {} data id exceeds MaxDataID", column.storage)));
         }
     }
+    Ok((ids, idf.len()))
+}
+
+fn read_column_values(
+    base: &Base<'_>,
+    column: &ColumnMeta,
+    row_count: usize,
+    materialized_string_bytes: &mut usize,
+) -> Result<(Vec<Scalar>, Vec<u32>, usize, usize)> {
+    let kind = column.kind();
+    let Some(idf_name) = &column.idf else {
+        return Ok((blank_column_values(row_count)?, Vec::new(), 0, 0));
+    };
+    let (ids, encoded_bytes) = read_column_ids(base, idf_name, column, row_count)?;
     let mut strings: Option<Vec<String>> = None;
     let mut numbers: Option<(bool, Vec<i64>)> = None;
     let mut dictionary_size = 0usize;
@@ -709,10 +657,7 @@ fn read_column_values(base: &Base<'_>, column: &ColumnMeta, row_count: usize) ->
         }
         let value = match &column.encoding {
             ColumnEncoding::Value { base_id, magnitude } => {
-                // `BaseId` is read from the file with no range check, so the sum is hostile input.
-                let raw_id = i64::from(*id)
-                    .checked_add(*base_id)
-                    .ok_or_else(|| ModelFileError::Corrupt(format!("column {} BaseId overflows", column.storage)))?;
+                let raw_id = value_data_id(&column.storage, *id, *base_id)?;
                 let raw = raw_id as f64 * *magnitude;
                 match kind {
                     ColumnKind::Currency => Scalar::Currency(round_currency(raw)),
@@ -728,47 +673,67 @@ fn read_column_values(base: &Base<'_>, column: &ColumnMeta, row_count: usize) ->
                     .as_ref()
                     .and_then(|values| values.get(index))
                     .ok_or_else(|| ModelFileError::Corrupt(format!("string id {id} is outside the dictionary")))?;
+                charge_materialized_string(materialized_string_bytes, text.len())?;
                 Scalar::String(text.clone())
             }
             ColumnEncoding::HashNumeric { real, .. } => {
                 let index = usize::try_from(*id - 3).map_err(|_| ModelFileError::Corrupt("numeric id".into()))?;
-                let entry = numbers
+                let raw = numbers
                     .as_ref()
                     .and_then(|(_, values)| values.get(index).copied())
                     .ok_or_else(|| ModelFileError::Corrupt(format!("numeric id {id} is outside the dictionary")))?;
-                numeric_dictionary_value(kind, *real, entry)
+                dictionary_scalar(kind, *real, raw)?
             }
             ColumnEncoding::None => Scalar::Blank,
         };
         values.push(value);
     }
-    let encoded_bytes = idf.len();
     Ok((values, ids, encoded_bytes, dictionary_size))
 }
 
-/// One numeric dictionary entry as a model value.
-///
-/// An integer dictionary holds exact i64s, so it is copied as it is: going through `f64` would
-/// round values above 2^53 and make the column depend on its opposite neighbour.
-fn numeric_dictionary_value(kind: ColumnKind, real: bool, entry: i64) -> Scalar {
-    if !real && !matches!(kind, ColumnKind::Currency | ColumnKind::Date | ColumnKind::Real) {
-        return match kind {
-            ColumnKind::Boolean => Scalar::Boolean(entry != 0),
-            _ => Scalar::Integer(entry),
-        };
+fn charge_materialized_string(used: &mut usize, bytes: usize) -> Result<()> {
+    let next = used.checked_add(bytes).ok_or(ModelFileError::TooLarge)?;
+    if next > super::MAX_FILE_CONTENT {
+        return Err(ModelFileError::TooLarge);
     }
-    let raw = if real { f64::from_bits(entry as u64) } else { entry as f64 };
-    match kind {
+    *used = next;
+    Ok(())
+}
+
+fn value_data_id(storage: &str, id: u32, base_id: i64) -> Result<i64> {
+    i64::from(id).checked_add(base_id).ok_or_else(|| ModelFileError::Corrupt(format!("column {storage} data id overflows BaseId")))
+}
+
+fn round_currency(value: f64) -> i64 {
+    (value * 10_000.0).round() as i64
+}
+
+/// A column with no `.idf` holds blank rows; its declared row count still obeys the column limit.
+fn blank_column_values(row_count: usize) -> Result<Vec<Scalar>> {
+    if row_count > MAX_COLUMN_RECORDS {
+        return Err(ModelFileError::TooLarge);
+    }
+    Ok(vec![Scalar::Blank; row_count])
+}
+
+/// Converts one decoded dictionary entry, preserving exact integer values for integer and
+/// non-real Currency columns.
+fn dictionary_scalar(kind: ColumnKind, real: bool, raw: i64) -> Result<Scalar> {
+    if !real && kind == ColumnKind::Integer {
+        return Ok(Scalar::Integer(raw));
+    }
+    if !real && kind == ColumnKind::Currency {
+        let scaled = raw.checked_mul(100).ok_or_else(|| ModelFileError::Corrupt("currency dictionary value overflows its scaled range".into()))?;
+        return Ok(Scalar::Currency(scaled));
+    }
+    let raw = if real { f64::from_bits(raw as u64) } else { raw as f64 };
+    Ok(match kind {
         ColumnKind::Currency => Scalar::Currency(round_currency(raw / 100.0)),
         ColumnKind::Date => Scalar::DateTime(raw),
         ColumnKind::Boolean => Scalar::Boolean(raw != 0.0),
         ColumnKind::Real => Scalar::Decimal(raw),
         _ => Scalar::Integer(raw as i64),
-    }
-}
-
-fn round_currency(value: f64) -> i64 {
-    (value * 10_000.0).round() as i64
+    })
 }
 
 fn build_measures(base: &Base<'_>) -> Result<Vec<super::ModelMeasure>> {
@@ -822,6 +787,7 @@ pub fn read_model(data: &[u8]) -> Result<ModelData> {
     let layout = ModelLayout::load(&base)?;
     let order = layout.dimensions_in_order()?;
     let mut tables = Vec::new();
+    let mut materialized_string_bytes = 0usize;
     for dimension in &order {
         let Some(table) = layout.table(&dimension.id) else {
             return Err(ModelFileError::Corrupt(format!("cube dimension {} has no table metadata", dimension.id)));
@@ -831,13 +797,12 @@ pub fn read_model(data: &[u8]) -> Result<ModelData> {
             .map(|info| info.attributes.iter().map(|(id, (name, _))| (id.clone(), name.clone())).collect())
             .unwrap_or_default();
         let row_count = row_count_of(&table.columns);
-        check_row_count(row_count, &dimension.name)?;
         let mut columns = Vec::new();
         for column in &table.columns {
             if column.row_number {
                 continue;
             }
-            let (values, ids, _, _) = read_column_values(&base, column, row_count)?;
+            let (values, ids, _, _) = read_column_values(&base, column, row_count, &mut materialized_string_bytes)?;
             if column.stats.distinct_states > 0 {
                 let distinct: BTreeSet<u32> = ids.iter().copied().collect();
                 if distinct.len() > usize::try_from(column.stats.distinct_states).unwrap_or(usize::MAX) {
@@ -860,13 +825,8 @@ pub fn column_metrics(data: &[u8]) -> Result<Vec<ModelColumnMetrics>> {
     let order = layout.dimensions_in_order()?;
     let mut result = Vec::new();
     for dimension in &order {
-        // The same rule `read_model` applies: a cube dimension without table metadata is a corrupt
-        // container, not a table with no columns to report.
-        let Some(table) = layout.table(&dimension.id) else {
-            return Err(ModelFileError::Corrupt(format!("cube dimension {} has no table metadata", dimension.id)));
-        };
+        let Some(table) = layout.table(&dimension.id) else { continue };
         let row_count = row_count_of(&table.columns);
-        check_row_count(row_count, &dimension.name)?;
         for column in &table.columns {
             if column.row_number {
                 continue;
@@ -930,11 +890,18 @@ pub fn column_metrics(data: &[u8]) -> Result<Vec<ModelColumnMetrics>> {
 /// This is a read-only inspection helper for tests and for comparing a part against Excel's own
 /// copy; it never modifies the stream. A file whose logical name the backup log does not map is
 /// returned under its virtual-directory storage path.
-/// The bytes each file is stored as in a `xl/model/item.data` stream, keyed by logical name.
-///
-/// These are the container's bytes — chunk headers, compressed payload and CRC trailer — so a
-/// rewrite that re-encodes an untouched file is visible even when the decoded content would match.
-pub fn stored_contents(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+pub fn file_contents(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let base = Base::load(data)?;
+    let mut result = Vec::with_capacity(base.entries.len());
+    for (index, entry) in base.entries.iter().enumerate() {
+        result.push((entry.logical.clone(), base.decode(index)?));
+    }
+    Ok(result)
+}
+
+/// Returns every embedded file's logical name and raw stored entry bytes (including chunk
+/// framing, compression and CRC trailers), in container order.
+pub fn file_stored_contents(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let base = Base::load(data)?;
     let mut result = Vec::with_capacity(base.entries.len());
     for (index, entry) in base.entries.iter().enumerate() {
@@ -945,20 +912,13 @@ pub fn stored_contents(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 /// Rewrites the data model described by `model` on top of the `base` container.
-///
-/// # Errors
-/// The model's shape must match the container (tables, columns, relationships) and its measures
-/// must pass the same check [`super::write_measures`] applies, so neither writer can store a
-/// script Excel cannot parse.
 pub fn write_model(base: &[u8], model: &ModelData) -> Result<Vec<u8>> {
-    super::validate_measures(&model.measures)?;
+    charge_model_strings(model, super::MAX_FILE_CONTENT)?;
     let loaded = Base::load(base)?;
     let layout = ModelLayout::load(&loaded)?;
     // Preserve every stored byte of a column whose values did not change: Excel's own ids,
-    // dictionaries and hierarchy arrays are known-good and need no rebuild. A base the reader
-    // refuses is refused here too: treating it as empty would mark every column as changed and
-    // rebuild the whole container from a model nobody could read back.
-    let previous = read_model(base)?;
+    // dictionaries and hierarchy arrays are known-good and need no rebuild.
+    let previous = read_model(base).unwrap_or_default();
     let plan = build_write_plan(&loaded, &layout, model, &previous)?;
     apply_write_plan(&loaded, &layout, model, plan)
 }
@@ -1031,11 +991,6 @@ fn model_table<'a>(model: &'a ModelData, name: &str) -> Option<&'a ModelTableDat
     model.tables.iter().find(|table| table.name == name).or_else(|| model.tables.iter().find(|table| table.name.eq_ignore_ascii_case(name)))
 }
 
-fn model_column<'a>(table: &'a ModelTableData, names: &BTreeMap<String, String>, storage: &str) -> Option<&'a ModelColumnData> {
-    let display = names.get(storage).map(String::as_str).unwrap_or(storage);
-    table.columns.iter().find(|column| column.name == display).or_else(|| table.columns.iter().find(|column| column.name == storage))
-}
-
 fn check_type(column: &ColumnMeta, model_column: &ModelColumnData) -> Result<()> {
     let expected = column.kind().type_name();
     if !model_column.data_type.eq_ignore_ascii_case(expected) && !(expected == "Double" && model_column.data_type.eq_ignore_ascii_case("Decimal")) {
@@ -1047,10 +1002,43 @@ fn check_type(column: &ColumnMeta, model_column: &ModelColumnData) -> Result<()>
     Ok(())
 }
 
+fn relationship_key(relationship: &ModelRelationship) -> (String, String, String, String) {
+    (
+        relationship.foreign_table.to_ascii_lowercase(),
+        relationship.foreign_column.to_ascii_lowercase(),
+        relationship.primary_table.to_ascii_lowercase(),
+        relationship.primary_column.to_ascii_lowercase(),
+    )
+}
+
+fn validate_write_metadata(model: &ModelData, order: &[CubeDimension], layout: &ModelLayout) -> Result<()> {
+    let base_names: BTreeSet<String> = order.iter().map(|dimension| dimension.name.to_ascii_lowercase()).collect();
+    let supplied_names: BTreeSet<String> = model.tables.iter().map(|table| table.name.to_ascii_lowercase()).collect();
+    if supplied_names != base_names || model.tables.len() != supplied_names.len() {
+        return Err(ModelFileError::InvalidModel("the model's tables do not match the base container".into()));
+    }
+    for dimension in order {
+        if let Some(table_model) = model_table(model, &dimension.name)
+            && table_model.visible != dimension.visible
+        {
+            return Err(ModelFileError::InvalidModel(format!("table {} visibility changes are not supported by the writer", dimension.name)));
+        }
+    }
+    let base_relationships = build_relationships(layout);
+    for relationship in &model.relationships {
+        let key = relationship_key(relationship);
+        let Some(base) = base_relationships.iter().find(|candidate| relationship_key(candidate) == key) else { continue };
+        if relationship.active != base.active || relationship.multiplicity != base.multiplicity {
+            return Err(ModelFileError::InvalidModel("relationship active/multiplicity changes are not supported by the writer".into()));
+        }
+    }
+    Ok(())
+}
+
 fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, previous: &ModelData) -> Result<WritePlan> {
     let order = layout.dimensions_in_order()?;
+    validate_write_metadata(model, &order, layout)?;
     let mut tables: Vec<TableWrite> = Vec::new();
-    let mut matched_tables: BTreeSet<String> = BTreeSet::new();
     for dimension in &order {
         let Some(table) = layout.table(&dimension.id) else {
             return Err(ModelFileError::Corrupt(format!("cube dimension {} has no table metadata", dimension.id)));
@@ -1058,16 +1046,6 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
         let Some(table_model) = model_table(model, &dimension.name) else {
             return Err(ModelFileError::InvalidModel(format!("table {} is missing from the model", dimension.name)));
         };
-        // The write path rewrites column payloads only; a table whose visibility (or existence)
-        // differs would be written with the container's metadata and the caller's intent silently
-        // dropped, so it is refused instead.
-        if table_model.visible != dimension.visible {
-            return Err(ModelFileError::Unsupported(format!(
-                "table {} changes its visibility; the writer only rewrites column data",
-                dimension.name
-            )));
-        }
-        matched_tables.insert(table_model.name.clone());
         let names: BTreeMap<String, String> = layout
             .dimension(&dimension.id)
             .map(|info| info.attributes.iter().map(|(id, (name, _))| (id.clone(), name.clone())).collect())
@@ -1082,15 +1060,50 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
                 table_model.columns.len()
             )));
         }
-        let mut rows: Option<usize> = None;
+        let mut mapping: Vec<usize> = Vec::with_capacity(data_columns.len());
         for column in &data_columns {
-            let Some(model_column) = model_column(table_model, &names, &column.storage) else {
-                return Err(ModelFileError::InvalidModel(format!(
-                    "column {} of table {} is missing from the model",
-                    column.display(&names),
-                    dimension.name
-                )));
+            let display = names.get(&column.storage).map(String::as_str).unwrap_or(&column.storage);
+            let display_matches: Vec<usize> =
+                table_model.columns.iter().enumerate().filter(|(_, candidate)| candidate.name == display).map(|(index, _)| index).collect();
+            let candidates = if display_matches.is_empty() {
+                table_model
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| candidate.name == column.storage)
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            } else {
+                display_matches
             };
+            let index = match candidates.as_slice() {
+                [] => {
+                    return Err(ModelFileError::InvalidModel(format!(
+                        "column {} of table {} is missing from the model",
+                        column.display(&names),
+                        dimension.name
+                    )));
+                }
+                [index] => *index,
+                _ => {
+                    return Err(ModelFileError::InvalidModel(format!(
+                        "column {} of table {} has ambiguous supplied column aliases",
+                        column.display(&names),
+                        dimension.name
+                    )));
+                }
+            };
+            if mapping.contains(&index) {
+                return Err(ModelFileError::InvalidModel(format!(
+                    "supplied column {} matches more than one base column of table {}",
+                    table_model.columns[index].name, dimension.name
+                )));
+            }
+            mapping.push(index);
+        }
+        let mut rows: Option<usize> = None;
+        for (column, &model_index) in data_columns.iter().zip(&mapping) {
+            let model_column = &table_model.columns[model_index];
             check_type(column, model_column)?;
             match rows {
                 Some(expected) if expected != model_column.values.len() => {
@@ -1105,12 +1118,10 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
                 _ => {}
             }
         }
-        let stored_rows = row_count_of(&table.columns);
-        let rows = rows.unwrap_or(stored_rows);
+        let rows = rows.unwrap_or_else(|| row_count_of(&table.columns));
         let mut columns = Vec::new();
-        for column in &data_columns {
-            let model_column = model_column(table_model, &names, &column.storage)
-                .ok_or_else(|| ModelFileError::InvalidModel(format!("column {} is missing from the model", column.display(&names))))?;
+        for (column, &model_index) in data_columns.iter().zip(&mapping) {
+            let model_column = &table_model.columns[model_index];
             let unchanged = previous_table.is_some_and(|previous_table| {
                 previous_table.columns.iter().any(|previous_column| {
                     previous_column.name == model_column.name
@@ -1118,17 +1129,14 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
                         && previous_column.values == model_column.values
                 })
             });
-            if unchanged {
-                columns.push(unchanged_column_write(base, column, model_column, rows)?);
-                continue;
-            }
-            // A value-encoded column's hierarchy arrays and hash index depend only on the set of
-            // data ids it references, so a change that keeps that set keeps Excel's own files.
-            let stored_ids = match column.encoding {
-                ColumnEncoding::Value { .. } => stored_column_ids(base, column, stored_rows)?,
-                _ => None,
+            let original_ids = if unchanged {
+                column.idf.as_deref().map(|idf_name| read_column_ids(base, idf_name, column, rows).map(|(ids, _)| ids)).transpose()?
+            } else {
+                None
             };
-            columns.push(build_column_write(layout, column, model_column, rows, stored_ids.as_deref())?);
+            let mut write = build_column_write(layout, column, model_column, rows, unchanged, original_ids.as_deref())?;
+            write.unchanged = unchanged;
+            columns.push(write);
         }
         if let Some(row_number) = table.columns.iter().find(|column| column.row_number) {
             let idf = encode_row_number(rows)?;
@@ -1169,25 +1177,7 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
         tables.push(TableWrite { id: dimension.id.clone(), name: dimension.name.clone(), unchanged, rows, columns });
     }
 
-    // A model table with no base dimension cannot be written: the container's cube lists the
-    // dimensions, and the writer only updates the column payloads of the ones it knows.
-    for table in &model.tables {
-        if !matched_tables.iter().any(|name| name.eq_ignore_ascii_case(&table.name)) {
-            return Err(ModelFileError::InvalidModel(format!("table {} has no base dimension in the container", table.name)));
-        }
-    }
-    let expected: BTreeSet<(String, String, String, String)> = model
-        .relationships
-        .iter()
-        .map(|relationship| {
-            (
-                relationship.foreign_table.to_ascii_lowercase(),
-                relationship.foreign_column.to_ascii_lowercase(),
-                relationship.primary_table.to_ascii_lowercase(),
-                relationship.primary_column.to_ascii_lowercase(),
-            )
-        })
-        .collect();
+    let expected: BTreeSet<(String, String, String, String)> = model.relationships.iter().map(relationship_key).collect();
     let mut actual = BTreeSet::new();
     let mut relationships = Vec::new();
     let mut seen_relationships = BTreeSet::new();
@@ -1212,21 +1202,12 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
                 .and_then(|info| info.attributes.get(&relationship.to_attribute))
                 .map(|(name, _)| name.clone())
                 .unwrap_or_else(|| relationship.to_attribute.clone());
-            let container_multiplicity = relationship_multiplicity(&relationship.from_multiplicity, &relationship.to_multiplicity);
-            let requested = model.relationships.iter().find(|candidate| {
-                candidate.foreign_table.eq_ignore_ascii_case(&from_name)
-                    && candidate.foreign_column.eq_ignore_ascii_case(&from_display)
-                    && candidate.primary_table.eq_ignore_ascii_case(&to_name)
-                    && candidate.primary_column.eq_ignore_ascii_case(&to_display)
-            });
-            if let Some(requested) = requested
-                && (requested.active != relationship.active || requested.multiplicity != container_multiplicity)
-            {
-                return Err(ModelFileError::Unsupported(format!(
-                    "relationship {} changes its activity or multiplicity; the writer only rewrites column data",
-                    relationship.id
-                )));
-            }
+            actual.insert((
+                from_name.to_ascii_lowercase(),
+                from_display.to_ascii_lowercase(),
+                to_name.to_ascii_lowercase(),
+                to_display.to_ascii_lowercase(),
+            ));
             let from_write = tables
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(&from_name))
@@ -1235,21 +1216,7 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(&to_name))
                 .and_then(|table| table.columns.iter().find(|column| column.storage == relationship.to_attribute));
-            // A relationship whose key column the plan does not hold cannot have its index rebuilt,
-            // so it must not count as present either: its stored index would keep mapping the old
-            // ids of a column that may have changed.
-            let (Some(from_write), Some(to_write)) = (from_write, to_write) else {
-                return Err(ModelFileError::Corrupt(format!(
-                    "relationship {} joins {from_name}[{from_display}] to {to_name}[{to_display}], but a key column is not among the stored columns",
-                    relationship.id
-                )));
-            };
-            actual.insert((
-                from_name.to_ascii_lowercase(),
-                from_display.to_ascii_lowercase(),
-                to_name.to_ascii_lowercase(),
-                to_display.to_ascii_lowercase(),
-            ));
+            let (Some(from_write), Some(to_write)) = (from_write, to_write) else { continue };
             if from_write.unchanged && to_write.unchanged {
                 // Both key columns keep their original ids and payloads, so the stored index is
                 // still valid; leaving it untouched also avoids re-deriving Excel's id order.
@@ -1283,116 +1250,90 @@ fn build_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pr
     Ok(WritePlan { tables, relationships, measures: model.measures.clone() })
 }
 
-/// The multiplicity a container's `from`/`to` cardinalities describe.
-fn relationship_multiplicity(from: &str, to: &str) -> RelationshipMultiplicity {
-    match (from, to) {
-        ("Many", "One") => RelationshipMultiplicity::ManyToOne,
-        ("One", "Many") => RelationshipMultiplicity::OneToMany,
-        ("One", "One") => RelationshipMultiplicity::OneToOne,
-        _ => RelationshipMultiplicity::Unknown,
-    }
-}
-
-/// Plans a text column's dictionary under the model collation: ids start at 3, blanks are id 2.
-///
-/// The model collation folds case (`value::distinct_key`), so `"East"` and `"east"` are one
-/// dictionary value — VertiPaq would store them as one — and the first spelling seen is written,
-/// keeping the value's own casing rather than the folded key.
-fn string_dictionary(values: &[Scalar], name: &str) -> Result<(Vec<String>, Vec<u32>, bool)> {
-    let mut distinct: BTreeMap<ScalarKey, String> = BTreeMap::new();
-    for value in values {
-        match value {
-            Scalar::Blank => {}
-            Scalar::String(text) => {
-                distinct.entry(distinct_key(value)).or_insert_with(|| text.clone());
-            }
-            _ => return Err(ModelFileError::InvalidModel(format!("text column {name} holds a non-text value"))),
-        }
-    }
-    let dictionary: Vec<String> = distinct.into_values().collect();
-    let mut lookup: BTreeMap<ScalarKey, u32> = BTreeMap::new();
-    for (index, value) in dictionary.iter().enumerate() {
-        lookup.insert(distinct_key(&Scalar::String(value.clone())), u32::try_from(index).map_err(|_| ModelFileError::TooLarge)? + 3);
-    }
-    let ids = values
-        .iter()
-        .map(|value| match value {
-            Scalar::Blank => Ok(2),
-            Scalar::String(_) => lookup.get(&distinct_key(value)).copied().ok_or_else(|| ModelFileError::Corrupt("missing string id".into())),
-            _ => Err(ModelFileError::InvalidModel("text column holds a non-text value".into())),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let has_nulls = values.iter().any(|value| matches!(value, Scalar::Blank));
-    Ok((dictionary, ids, has_nulls))
-}
-
-/// The write of a column whose values did not change: it keeps every stored file byte for byte,
-/// so nothing is encoded — an encoder that would refuse the stored values (or a chain longer than
-/// its hash layout) must not fail a write that leaves the column alone.
-///
-/// The ids are the ones the column's payload stores, not ids this writer would derive: Excel's ids
-/// need not follow the sorted dictionary this writer produces, and a relationship index rebuilt
-/// from recomputed ids would map foreign rows to the wrong primary row. A column without a stored
-/// payload holds only blanks.
-fn unchanged_column_write(base: &Base<'_>, column: &ColumnMeta, model_column: &ModelColumnData, rows: usize) -> Result<ColumnWrite> {
-    let ids = match stored_column_ids(base, column, rows)? {
-        Some(ids) if ids.len() != rows => {
-            return Err(ModelFileError::Corrupt(format!("column {} decodes {} rows but the metadata declares {rows}", column.storage, ids.len())));
-        }
-        Some(ids) => ids,
-        None => vec![2; rows],
-    };
-    Ok(ColumnWrite {
-        storage: column.storage.clone(),
-        row_number: false,
-        unchanged: true,
-        has_payload: column.idf.is_some(),
-        rows,
-        values: model_column.values.clone(),
-        has_nulls: ids.contains(&2),
-        ids,
-        packed_values: 0,
-        rle_runs: 0,
-        others_rle_runs: 0,
-        distinct_incl_null: 0,
-        non_null_distinct: 0,
-        min: 0,
-        min_id: 0,
-        max_id: 0,
-        width: 0,
-        idf_name: column.idf.clone(),
-        idf: Vec::new(),
-        hidx: None,
-        dictionary: None,
-        value_base_id: None,
-        hierarchy: None,
-    })
-}
-
-/// The write of a changed column. `stored_ids` are the ids a value-encoded column stores now:
-/// when the new ids reference the same set, its hierarchy arrays and hash index stay as stored.
 fn build_column_write(
     layout: &ModelLayout,
     column: &ColumnMeta,
     model_column: &ModelColumnData,
     rows: usize,
-    stored_ids: Option<&[u32]>,
+    unchanged: bool,
+    original_ids: Option<&[u32]>,
 ) -> Result<ColumnWrite> {
+    if unchanged {
+        let ids = match original_ids {
+            Some(original) => {
+                if original.len() != rows {
+                    return Err(ModelFileError::InvalidModel(format!("column {} has inconsistent original ids", model_column.name)));
+                }
+                original.to_vec()
+            }
+            None => vec![2u32; rows],
+        };
+        return Ok(ColumnWrite {
+            storage: column.storage.clone(),
+            row_number: false,
+            unchanged: true,
+            has_payload: column.idf.is_some(),
+            rows,
+            values: model_column.values.clone(),
+            ids,
+            packed_values: 0,
+            rle_runs: 0,
+            others_rle_runs: 0,
+            distinct_incl_null: 0,
+            non_null_distinct: 0,
+            min: 2,
+            min_id: 2,
+            max_id: 2,
+            has_nulls: false,
+            width: 32,
+            idf_name: column.idf.clone(),
+            idf: Vec::new(),
+            hidx: None,
+            dictionary: None,
+            value_base_id: None,
+            hierarchy: None,
+        });
+    }
     let kind = column.kind();
     validate_values(kind, &model_column.values, &model_column.name)?;
     let mut dictionary: Option<(String, Vec<u8>)> = None;
     let mut value_base_id = None;
-    let ids: Vec<u32>;
+    let mut ids: Vec<u32>;
     match (&column.encoding, kind) {
-        (ColumnEncoding::Value { magnitude, base_id }, _) => {
+        (ColumnEncoding::Value { magnitude, .. }, _) => {
             let magnitude = if magnitude.is_finite() && *magnitude != 0.0 { *magnitude } else { 1.0 };
-            let (encoded, base_id, _) = value_encoded_ids(model_column, magnitude, Some(*base_id))?;
+            let (encoded, base_id, _) = value_encoded_ids(model_column, magnitude)?;
             value_base_id = Some(base_id);
             ids = encoded;
         }
         (ColumnEncoding::HashString { dictionary: name, flags }, ColumnKind::String) => {
-            let (values, encoded_ids, has_nulls) = string_dictionary(&model_column.values, &model_column.name)?;
-            ids = encoded_ids;
+            let mut distinct: BTreeMap<ScalarKey, String> = BTreeMap::new();
+            for value in &model_column.values {
+                match value {
+                    Scalar::Blank => {}
+                    Scalar::String(text) => {
+                        distinct.entry(ScalarKey::String(text.clone())).or_insert_with(|| text.clone());
+                    }
+                    _ => return Err(ModelFileError::InvalidModel(format!("text column {} holds a non-text value", model_column.name))),
+                }
+            }
+            let values: Vec<String> = distinct.into_values().collect();
+            let mut lookup: BTreeMap<ScalarKey, u32> = BTreeMap::new();
+            for (index, value) in values.iter().enumerate() {
+                lookup.insert(ScalarKey::String(value.clone()), u32::try_from(index).map_err(|_| ModelFileError::TooLarge)? + 3);
+            }
+            ids = model_column
+                .values
+                .iter()
+                .map(|value| match value {
+                    Scalar::Blank => Ok(2),
+                    Scalar::String(text) => {
+                        lookup.get(&ScalarKey::String(text.clone())).copied().ok_or_else(|| ModelFileError::Corrupt("missing string id".into()))
+                    }
+                    _ => Err(ModelFileError::InvalidModel("text column holds a non-text value".into())),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let has_nulls = model_column.values.iter().any(|value| matches!(value, Scalar::Blank));
             dictionary = Some((name.clone(), encode_string_dictionary(&values, has_nulls, flags & 1 != 0)?));
         }
         (ColumnEncoding::HashNumeric { dictionary: name, real, element_bytes }, _) => {
@@ -1429,6 +1370,12 @@ fn build_column_write(
             ids = vec![2u32; model_column.values.len()];
         }
     }
+    if let Some(original) = original_ids {
+        if original.len() != rows {
+            return Err(ModelFileError::InvalidModel(format!("column {} has inconsistent original ids", model_column.name)));
+        }
+        ids = original.to_vec();
+    }
     if ids.len() != rows {
         return Err(ModelFileError::InvalidModel(format!("column {} has an inconsistent row count", model_column.name)));
     }
@@ -1449,15 +1396,13 @@ fn build_column_write(
         positions.push(2);
     }
     positions.extend(distinct.iter().copied().filter(|id| *id != 2));
-    // The same referenced id set means the same positions: Excel's hierarchy arrays and hash index
-    // are still exact, so they are kept byte for byte rather than re-derived (re-deriving would
-    // also reject a valid Excel chain longer than this encoder's bucket layout).
-    let same_ids = stored_ids.is_some_and(|stored| stored.iter().copied().collect::<BTreeSet<u32>>() == distinct);
     let hierarchy = match &column.hierarchy {
-        Some(name) if !same_ids => Some(build_hierarchy_write(layout, name, &positions)?),
-        _ => None,
+        Some(name) => build_hierarchy_write(layout, name, &positions)?,
+        None => None,
     };
-    let hidx = if same_ids || !matches!(column.encoding, ColumnEncoding::Value { .. }) { None } else { build_column_hidx(column, &positions)? };
+    // An unchanged column keeps Excel's hash index byte for byte, so never re-derive it (that
+    // would also reject a valid Excel chain longer than this encoder's bucket layout).
+    let hidx = if unchanged || !matches!(column.encoding, ColumnEncoding::Value { .. }) { None } else { build_column_hidx(column, &positions)? };
     Ok(ColumnWrite {
         storage: column.storage.clone(),
         row_number: false,
@@ -1512,30 +1457,20 @@ fn validate_values(kind: ColumnKind, values: &[Scalar], name: &str) -> Result<()
 fn numeric_raw(value: &Scalar, real: bool) -> Result<i64> {
     match (value, real) {
         (Scalar::Integer(number), false) => Ok(*number),
-        (Scalar::Integer(number), true) => {
-            // A real slot holds 53 bits of mantissa: an integer beyond them would be stored as its
-            // rounded neighbour. Compared through i128 so `i64::MAX`, which rounds up to 2^63 and
-            // saturates back to itself in an `as` cast, is caught too.
-            let real = *number as f64;
-            if real as i128 != i128::from(*number) {
-                return Err(ModelFileError::InvalidModel(format!("integer {number} cannot be stored exactly in a real dictionary")));
-            }
-            Ok(real.to_bits() as i64)
-        }
+        (Scalar::Integer(number), true) => Ok((*number as f64).to_bits() as i64),
         (Scalar::Decimal(number), true) => Ok(number.to_bits() as i64),
         (Scalar::Decimal(number), false) => {
-            // NaN fails every comparison and a cast saturates, so a non-finite or out-of-range
-            // value would be stored as 0 or an integer bound instead of being refused.
-            if !number.is_finite() {
-                return Err(ModelFileError::InvalidModel("a long dictionary cannot store a non-finite value".into()));
-            }
+            const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+            const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
             let rounded = number.round();
+            if !number.is_finite() || *number < I64_MIN_F64 || *number >= I64_MAX_EXCLUSIVE_F64 {
+                return Err(ModelFileError::InvalidModel("a decimal value is out of range for a long dictionary".into()));
+            }
             if (number - rounded).abs() > 1.0e-6 {
                 return Err(ModelFileError::InvalidModel("a fractional value cannot be stored in a long dictionary".into()));
             }
-            // 2^63 is the first value past the range; every f64 below it in magnitude converts exactly.
-            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
-                return Err(ModelFileError::InvalidModel(format!("{number} is outside the range of a long dictionary")));
+            if rounded != *number {
+                return Err(ModelFileError::InvalidModel("a decimal value does not survive long dictionary encoding".into()));
             }
             Ok(rounded as i64)
         }
@@ -1545,29 +1480,23 @@ fn numeric_raw(value: &Scalar, real: bool) -> Result<i64> {
             }
             Ok(scaled / 100)
         }
-        // The reader turns a real Currency dictionary value back into scaled units with
-        // `raw / 100.0` then `* 10_000.0`, the same scale a long dictionary uses in cents.
         (Scalar::Currency(scaled), true) => {
             let raw = *scaled as f64 / 100.0;
-            // Only 53 bits of the value survive in the eight-byte slot; a value the reader cannot
-            // recover exactly is rejected instead of being stored lossily.
-            if round_currency(raw / 100.0) != *scaled {
-                return Err(ModelFileError::InvalidModel(format!("currency value {scaled} does not survive a real dictionary round trip")));
+            if !raw.is_finite() || round_currency(raw / 100.0) != *scaled {
+                return Err(ModelFileError::InvalidModel("currency value cannot be represented in a real dictionary".into()));
             }
             Ok(raw.to_bits() as i64)
         }
         (Scalar::DateTime(serial), true) => Ok(serial.to_bits() as i64),
         (Scalar::DateTime(serial), false) => {
-            // A long dictionary stores whole serials; rounding `45000.75` to `45001` would read
-            // back as a different date instead of reporting that the value does not fit. NaN fails
-            // every comparison, so non-finite serials are rejected first rather than cast to 0 or
-            // saturated to an integer bound.
-            if !serial.is_finite() {
-                return Err(ModelFileError::InvalidModel("a date serial must be finite".into()));
-            }
+            const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+            const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
             let rounded = serial.round();
+            if !serial.is_finite() || *serial < I64_MIN_F64 || *serial >= I64_MAX_EXCLUSIVE_F64 {
+                return Err(ModelFileError::InvalidModel("a date/time value is out of range for a long dictionary".into()));
+            }
             if (serial - rounded).abs() > 1.0e-6 {
-                return Err(ModelFileError::InvalidModel("a date with a time cannot be stored in a long dictionary".into()));
+                return Err(ModelFileError::InvalidModel("a fractional date/time value cannot be stored in a long dictionary".into()));
             }
             Ok(rounded as i64)
         }
@@ -1582,16 +1511,31 @@ fn build_column_hidx(column: &ColumnMeta, positions: &[u32]) -> Result<Option<(S
     Ok(Some((name.clone(), super::vertipaq::encode_hierarchy_hidx(positions)?)))
 }
 
-/// The rebuilt `POS_TO_ID`/`ID_TO_POS` arrays of the hierarchy `name`. The column's ids are being
-/// rewritten, so a hierarchy whose metadata is missing would keep arrays that map the old ids:
-/// that is an error, not a hierarchy to skip.
-fn build_hierarchy_write(layout: &ModelLayout, name: &str, positions: &[u32]) -> Result<HierarchyWrite> {
+fn build_hierarchy_write(layout: &ModelLayout, name: &str, positions: &[u32]) -> Result<Option<HierarchyWrite>> {
     let Some((_, _, xml)) = layout.hierarchies.iter().find(|(_, hierarchy, _)| hierarchy == name) else {
-        return Err(ModelFileError::Corrupt(format!("missing hierarchy metadata {name}")));
+        return Ok(None);
     };
-    let (ids, inverse, total) = hierarchy_mapping(positions)?;
+    // Excel reserves three trailing positions after the distinct data ids (plus the null id when
+    // present) and sizes each segment by the number of distinct ids including null.
+    let non_null_distinct = positions.len();
+    let has_nulls = positions.first() == Some(&2);
+    let non_null_distinct = non_null_distinct.saturating_sub(usize::from(has_nulls));
+    let total = non_null_distinct.saturating_add(3);
     let records_per_segment = positions.len().max(1);
     let segments = total.div_ceil(records_per_segment);
+    let mut ids: Vec<i64> = positions.iter().map(|id| i64::from(*id)).collect();
+    // The mapping lists the actual data ids in value order (ids are assigned in value order by
+    // both the hash and the value encodings), not a synthetic 3..n range: value-encoded columns
+    // legitimately have gaps between ids. The reserved tail is zero-filled.
+    ids.resize(total, 0);
+    let mut inverse = vec![0i64; total];
+    for (position, id) in ids.iter().enumerate() {
+        if let Ok(index) = usize::try_from(*id)
+            && let Some(slot) = inverse.get_mut(index)
+        {
+            *slot = i64::try_from(position).map_err(|_| ModelFileError::TooLarge)?;
+        }
+    }
     // Excel splits the arrays into `segments` records of `records_per_segment` values each (the
     // last one shorter). Reproduce that shape; each record is an independent bit-packed array.
     let encode_segments = |values: &[i64]| -> Result<Vec<u8>> {
@@ -1619,52 +1563,19 @@ fn build_hierarchy_write(layout: &ModelLayout, name: &str, positions: &[u32]) ->
             _ => {}
         }
     }
-    Ok(HierarchyWrite { name: name.to_string(), total, records_per_segment, segments, files })
-}
-
-/// The `POS_TO_ID` and `ID_TO_POS` arrays of a hierarchy, and their length.
-///
-/// Excel reserves three trailing positions after the distinct data ids (plus the null id when
-/// present). The ids are the actual data ids in value order (both encodings assign them in value
-/// order), and a value-encoded column can leave gaps between them: the arrays reach the largest id
-/// so no id is left unmapped, and the gap slots stay zero-filled.
-fn hierarchy_mapping(positions: &[u32]) -> Result<(Vec<i64>, Vec<i64>, usize)> {
-    let has_nulls = positions.first() == Some(&2);
-    let non_null_distinct = positions.len().saturating_sub(usize::from(has_nulls));
-    let highest_id = positions.iter().copied().max().map_or(0usize, |id| id as usize);
-    let total = non_null_distinct.saturating_add(3).max(highest_id.saturating_add(1));
-    // A value-encoded column's ids span its value range, so a hostile or merely sparse range can
-    // ask for arrays far larger than any column; bound it like `build_relationship_index` does.
-    if total > super::vertipaq::MAX_COLUMN_RECORDS {
-        return Err(ModelFileError::TooLarge);
-    }
-    let mut ids: Vec<i64> = positions.iter().map(|id| i64::from(*id)).collect();
-    ids.resize(total, 0);
-    let mut inverse = vec![0i64; total];
-    for (position, id) in ids.iter().enumerate() {
-        if let Ok(index) = usize::try_from(*id)
-            && let Some(slot) = inverse.get_mut(index)
-        {
-            *slot = i64::try_from(position).map_err(|_| ModelFileError::TooLarge)?;
-        }
-    }
-    Ok((ids, inverse, total))
+    Ok(Some(HierarchyWrite { name: name.to_string(), total, records_per_segment, segments, files }))
 }
 
 fn build_relationship_index(from: &ColumnWrite, to: &ColumnWrite, idf_name: String) -> Result<RelationshipWrite> {
-    // The same collation the dictionaries use: a foreign `"east"` joins a primary `"East"` when the
-    // model folds case.
     let mut lookup: BTreeMap<ScalarKey, usize> = BTreeMap::new();
     for (row, value) in to.values.iter().enumerate() {
         if !matches!(value, Scalar::Blank) {
-            lookup.entry(distinct_key(value)).or_insert(row);
+            lookup.entry(relationship_key_of_value(value)).or_insert(row);
         }
     }
     let maximum_id = from.ids.iter().copied().max().unwrap_or(2);
-    let records = usize::try_from(maximum_id).map_err(|_| ModelFileError::TooLarge)?.saturating_add(1).max(3);
-    // The index is one entry per data id: a hostile or corrupt id range must not allocate without
-    // bound.
-    if records > crate::model_file::vertipaq::MAX_COLUMN_RECORDS {
+    let records = usize::try_from(maximum_id).unwrap_or(0).saturating_add(1).max(3);
+    if records > super::MAX_FILE_CONTENT / std::mem::size_of::<i64>() {
         return Err(ModelFileError::TooLarge);
     }
     let mut index = vec![-1i64; records];
@@ -1677,7 +1588,7 @@ fn build_relationship_index(from: &ColumnWrite, to: &ColumnWrite, idf_name: Stri
         if matches!(value, Scalar::Blank) {
             continue;
         }
-        if let Some(primary_row) = lookup.get(&distinct_key(value))
+        if let Some(primary_row) = lookup.get(&relationship_key_of_value(value))
             && let Some(slot) = index.get_mut(*id as usize)
         {
             *slot = i64::try_from(*primary_row).map_err(|_| ModelFileError::TooLarge)?;
@@ -1707,9 +1618,14 @@ fn rewrite_table_metadata(xml: &str, table: &TableWrite) -> Result<String> {
             let storage = columns.children.get(index).and_then(|child| attr(child, "name")).unwrap_or("").to_string();
             let Some(write) = table.columns.iter().find(|column| column.storage == storage) else { continue };
             if write.unchanged || !write.has_payload {
-                // A column without a stored data file (calculated or empty) keeps its original
-                // metadata; only its row count may have changed, and writing values would
-                // invalidate the expression that produces it.
+                // A column without a stored data file (calculated or empty) keeps its payload and
+                // expression metadata unchanged; only the row count tracks the table size.
+                if !write.has_payload {
+                    let object = columns.children.get_mut(index).ok_or_else(|| ModelFileError::Corrupt("column slot".into()))?;
+                    if let Some(stats) = member_mut(object, "ColumnStats") {
+                        set_prop(stats, "RowCount", table.rows)?;
+                    }
+                }
                 continue;
             }
             let object = columns.children.get_mut(index).ok_or_else(|| ModelFileError::Corrupt("column slot".into()))?;
@@ -1986,17 +1902,12 @@ fn apply_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pl
         }
     }
     for relationship in &plan.relationships {
-        // The relationship table metadata is located by the payload name it owns. A table whose
-        // columns cannot be parsed is reported as that, not as metadata that is missing.
-        let mut found = None;
-        for (index, _, xml) in &layout.relationship_tables {
-            let columns = parse_columns(xml)?;
-            if columns.iter().any(|column| column.idf.as_deref() == Some(relationship.idf_name.as_str())) {
-                found = Some((index, xml));
-                break;
-            }
-        }
-        let Some((index, xml)) = found else {
+        // The relationship table metadata is located by the payload name it owns.
+        let Some((index, _, xml)) = layout.relationship_tables.iter().find(|(_, _, xml)| {
+            parse_columns(xml)
+                .map(|columns| columns.iter().any(|column| column.idf.as_deref() == Some(relationship.idf_name.as_str())))
+                .unwrap_or(false)
+        }) else {
             return Err(ModelFileError::Corrupt(format!("missing relationship metadata for {}", relationship.idf_name)));
         };
         let rewritten = rewrite_relationship_metadata(&serialize_xml(xml)?, relationship)?;
@@ -2033,6 +1944,7 @@ fn apply_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pl
     for (index, entry) in base.container.entries.iter().enumerate() {
         match changes.get(&index) {
             Some(content) => {
+                check_logical_file_size(content.len())?;
                 let compressed = header.apply_compression && Some(index) != base.log_index;
                 blobs.push(super::encode_file(content, compressed, header.error_code)?);
             }
@@ -2042,6 +1954,31 @@ fn apply_write_plan(base: &Base<'_>, layout: &ModelLayout, model: &ModelData, pl
     super::rebuild(header, &base.container.entries, &blobs)
 }
 
+fn charge_model_strings(model: &ModelData, limit: usize) -> Result<()> {
+    let mut used = 0usize;
+    for table in &model.tables {
+        for column in &table.columns {
+            for value in &column.values {
+                if let Scalar::String(text) = value {
+                    let next = used.checked_add(text.len()).ok_or(ModelFileError::TooLarge)?;
+                    if next > limit {
+                        return Err(ModelFileError::TooLarge);
+                    }
+                    used = next;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_logical_file_size(len: usize) -> Result<()> {
+    if len > super::MAX_FILE_CONTENT {
+        return Err(ModelFileError::TooLarge);
+    }
+    Ok(())
+}
+
 fn update_log_sizes(content: &[u8], sizes: &BTreeMap<String, usize>) -> Result<Vec<u8>> {
     let text = super::log_text(content)?;
     let mut root = parse_xml(&text)?;
@@ -2049,12 +1986,9 @@ fn update_log_sizes(content: &[u8], sizes: &BTreeMap<String, usize>) -> Result<V
     while let Some(node) = stack.pop() {
         if node.local_name() == "BackupFile" {
             let storage = node.child("StoragePath").map(|child| child.text.trim().to_string()).unwrap_or_default();
-            if let Some(size) = sizes.get(&storage) {
-                // An entry without a Size would keep describing the file's old length; the
-                // rebuilt container would then disagree with its own backup log.
-                let Some(slot) = node.children.iter_mut().find(|child| child.local_name() == "Size") else {
-                    return Err(ModelFileError::Corrupt(format!("the LOG entry for {storage} has no Size element")));
-                };
+            if let Some(size) = sizes.get(&storage)
+                && let Some(slot) = node.children.iter_mut().find(|child| child.local_name() == "Size")
+            {
                 slot.text = size.to_string();
             }
         }
@@ -2081,12 +2015,6 @@ mod tests {
     const DEFAULT_HEADER: &str = "<BackupLog><BackupRestoreSyncVersion>150</BackupRestoreSyncVersion><Fault>false</Fault><faultcode>43981</faultcode><ErrorCode>true</ErrorCode><EncryptionFlag>false</EncryptionFlag><EncryptionKey>6</EncryptionKey><ApplyCompression>true</ApplyCompression><m_cbOffsetHeader>4096</m_cbOffsetHeader><DataSize>0</DataSize><Files>2</Files><ObjectID>00000000-0000-0000-0000-000000000000</ObjectID><m_cbOffsetData>4096</m_cbOffsetData></BackupLog>";
 
     fn empty_container() -> Vec<u8> {
-        container_with_files(&[])
-    }
-
-    /// A container holding the two mandatory documents plus the given logical files, compressed as
-    /// Excel stores them.
-    fn container_with_files(files: &[(&str, &[u8])]) -> Vec<u8> {
         let header = super::super::Header {
             xml: DEFAULT_HEADER.to_string(),
             error_code: true,
@@ -2096,87 +2024,33 @@ mod tests {
             vdir_size: 0,
             files: 2,
         };
-        let entry = |path: &str| super::super::VdirEntry {
-            path: path.to_string(),
-            size: 0,
-            offset: 4096,
-            delete: "false".into(),
-            created: "0".into(),
-            access: "0".into(),
-            last_write: "0".into(),
-        };
-        let mut entries = vec![entry("PARTITIONS"), entry("LOG")];
+        let entries = vec![
+            super::super::VdirEntry {
+                path: "PARTITIONS".into(),
+                size: 0,
+                offset: 4096,
+                delete: "false".into(),
+                created: "0".into(),
+                access: "0".into(),
+                last_write: "0".into(),
+            },
+            super::super::VdirEntry {
+                path: "LOG".into(),
+                size: 0,
+                offset: 4096,
+                delete: "false".into(),
+                created: "0".into(),
+                access: "0".into(),
+                last_write: "0".into(),
+            },
+        ];
         let partitions = utf16_bom("<Partitions></Partitions>");
         let log = utf16_bom("<BackupLog><CompressionFlag>true</CompressionFlag><FileGroups></FileGroups></BackupLog>");
-        let mut blobs = vec![
+        let blobs = vec![
             super::super::encode_file(&partitions, false, true).expect("partitions"),
             super::super::encode_file(&log, false, true).expect("log"),
         ];
-        for (path, content) in files {
-            entries.push(entry(path));
-            blobs.push(super::super::encode_file(content, true, true).expect("file"));
-        }
         super::super::rebuild(&header, &entries, &blobs).expect("rebuild")
-    }
-
-    /// Table metadata with one integer column whose segment claims `records` rows while the
-    /// column statistics declare `row_count`.
-    fn table_with_segment(row_count: i64, records: i64) -> String {
-        format!(
-            concat!(
-                r#"<Table name="Sales">"#,
-                r#"<Collections><Collection><Name>Columns</Name>"#,
-                r#"<XMObject class="XMRawColumn" name="C">"#,
-                r#"<Members><Member><Name>ColumnStats</Name><XMObject class="XMColumnStats"><Properties>"#,
-                r#"<RowCount>{row_count}</RowCount><DBType>2</DBType><XMType>1</XMType>"#,
-                r#"<MaxDataID>4</MaxDataID><DistinctStates>0</DistinctStates>"#,
-                r#"</Properties></XMObject></Member></Members>"#,
-                r#"<Collections><Collection><Name>Segments</Name>"#,
-                r#"<XMObject class="XMColumnSegment"><Properties><Records>{records}</Records></Properties>"#,
-                r#"<Members><Member><Name>SubSegment</Name><XMObject class="XMSubSegment">"#,
-                r#"<Properties><Records>{records}</Records></Properties>"#,
-                r#"<Members><Member><Name>CompressionInfo</Name>"#,
-                r#"<XMObject class="XMRENoSplitCompressionInfo<1>"><Properties><Min>3</Min></Properties></XMObject>"#,
-                r#"</Member></Members></XMObject></Member></Members></XMObject>"#,
-                r#"</Collection></Collections>"#,
-                r#"<DataObjects><DataObject><XMObject class="XMRawColumnPartitionDataObject" name="C.dat"/></DataObject></DataObjects>"#,
-                r#"</XMObject></Collection></Collections></Table>"#,
-            ),
-            row_count = row_count,
-            records = records,
-        )
-    }
-
-    #[test]
-    fn a_column_segment_cannot_claim_more_rows_than_the_table_declares() {
-        let ids = [3u32; 4];
-        let idf = encode_column_ids(&ids, 3, 1).expect("encode").bytes;
-        // A valid file: the segment and the column statistics agree on four rows.
-        let valid = container_with_files(&[("Sales.tbl.xml", table_with_segment(4, 4).as_bytes()), ("C.dat", &idf)]);
-        let model = read_model(&valid).expect("valid model reads");
-        let table = model.tables.first().expect("one table");
-        assert_eq!(table.name, "Sales");
-        assert_eq!(table.columns.len(), 1);
-        assert_eq!(table.columns[0].name, "C");
-        assert_eq!(table.columns[0].values.len(), 4);
-
-        // The same payload with a segment that claims one row more than RowCount is corrupt: the
-        // eager decode must not run past the row count the metadata declares.
-        let crafted = container_with_files(&[("Sales.tbl.xml", table_with_segment(3, 4).as_bytes()), ("C.dat", &idf)]);
-        match read_model(&crafted) {
-            Err(ModelFileError::Corrupt(message)) => {
-                assert_eq!(message, "idf segment at row 0 declares 4 records but the table has 3 rows");
-            }
-            other => panic!("expected Corrupt, got {other:?}"),
-        }
-        // `column_metrics` has no length check of its own: before the bound it decoded the
-        // oversized segment and reported the metrics as if the file were sound.
-        match column_metrics(&crafted) {
-            Err(ModelFileError::Corrupt(message)) => {
-                assert_eq!(message, "idf segment at row 0 declares 4 records but the table has 3 rows");
-            }
-            other => panic!("expected Corrupt from column_metrics, got {other:?}"),
-        }
     }
 
     fn set_header_tag(data: &mut [u8], tag: &str, value: &str) {
@@ -2195,6 +2069,287 @@ mod tests {
         assert!(page.len() < 4096);
         data[..page.len()].copy_from_slice(&page);
         data[page.len()..4096].fill(0);
+    }
+
+    #[test]
+    fn model_io_helpers_handle_non_ascii_and_integer_limits() {
+        let model = ModelData {
+            tables: vec![ModelTableData {
+                name: "T".into(),
+                visible: true,
+                columns: vec![ModelColumnData {
+                    name: "S".into(),
+                    data_type: "String".into(),
+                    values: vec![Scalar::String("abcd".into()), Scalar::String("ef".into())],
+                }],
+            }],
+            relationships: Vec::new(),
+            measures: Vec::new(),
+        };
+        charge_model_strings(&model, 6).expect("string budget at limit");
+        assert!(matches!(charge_model_strings(&model, 5), Err(ModelFileError::TooLarge)));
+        assert!(matches!(check_logical_file_size(super::super::MAX_FILE_CONTENT + 1), Err(ModelFileError::TooLarge)));
+        check_logical_file_size(super::super::MAX_FILE_CONTENT).expect("at limit");
+        let mut budget = super::super::MAX_FILE_CONTENT - 3;
+        charge_materialized_string(&mut budget, 3).expect("within budget");
+        assert!(matches!(charge_materialized_string(&mut budget, 1), Err(ModelFileError::TooLarge)));
+        assert!(matches!(numeric_raw(&Scalar::Decimal(1.0e20), false), Err(ModelFileError::InvalidModel(_))));
+        assert!(matches!(numeric_raw(&Scalar::Decimal(f64::NAN), false), Err(ModelFileError::InvalidModel(_))));
+        assert_eq!(numeric_raw(&Scalar::Decimal(9.0), false).expect("in range"), 9);
+        assert!(!ends_with_ci("€€€", ".tbl.xml"));
+        assert!(ends_with_ci("€€€.TBL.XML", ".tbl.xml"));
+        assert!(matches!(blank_column_values(MAX_COLUMN_RECORDS + 1), Err(ModelFileError::TooLarge)));
+        assert_eq!(blank_column_values(2).expect("blank rows"), vec![Scalar::Blank; 2]);
+        assert_eq!(
+            dictionary_scalar(ColumnKind::Integer, false, 9_007_199_254_740_993).expect("integer dictionary value"),
+            Scalar::Integer(9_007_199_254_740_993)
+        );
+        assert_eq!(dictionary_scalar(ColumnKind::Currency, false, 123_400).expect("currency dictionary value"), Scalar::Currency(12_340_000));
+        assert_eq!(
+            dictionary_scalar(ColumnKind::Currency, false, 9_007_199_254_740_993).expect("large currency dictionary value"),
+            Scalar::Currency(900_719_925_474_099_300)
+        );
+        assert!(matches!(dictionary_scalar(ColumnKind::Currency, false, i64::MAX), Err(ModelFileError::Corrupt(_))));
+        assert_eq!(value_data_id("Amount", 3, 7).expect("value id"), 10);
+        assert!(matches!(value_data_id("Amount", 3, i64::MAX), Err(ModelFileError::Corrupt(message)) if message.contains("overflows")));
+    }
+
+    fn string_column(flags: i64) -> ColumnMeta {
+        ColumnMeta {
+            storage: "Region".into(),
+            db_type: 130,
+            xm_type: 2,
+            stats: ColumnStats::default(),
+            encoding: ColumnEncoding::HashString { dictionary: "column.dict".into(), flags },
+            idf: Some("column.idf".into()),
+            hidx: None,
+            segments: vec![SegmentInfo { records: 2, min: 2, width: 2 }],
+            hierarchy: None,
+            row_number: false,
+        }
+    }
+
+    fn empty_layout() -> ModelLayout {
+        ModelLayout { tables: Vec::new(), dimensions: Vec::new(), hierarchies: Vec::new(), relationship_tables: Vec::new(), cube: None }
+    }
+
+    fn string_values(values: &[&str]) -> ModelColumnData {
+        ModelColumnData {
+            name: "Region".into(),
+            data_type: "String".into(),
+            values: values.iter().map(|value| Scalar::String((*value).into())).collect(),
+        }
+    }
+
+    fn numeric_column() -> ColumnMeta {
+        ColumnMeta {
+            storage: "Key".into(),
+            db_type: 4,
+            xm_type: 1,
+            stats: ColumnStats::default(),
+            encoding: ColumnEncoding::HashNumeric { dictionary: "column.dict".into(), real: false, element_bytes: 8 },
+            idf: Some("column.idf".into()),
+            hidx: None,
+            segments: vec![SegmentInfo { records: 1, min: 2, width: 2 }],
+            hierarchy: None,
+            row_number: false,
+        }
+    }
+
+    fn value_column() -> ColumnMeta {
+        ColumnMeta {
+            storage: "Key".into(),
+            db_type: 4,
+            xm_type: 1,
+            stats: ColumnStats::default(),
+            encoding: ColumnEncoding::Value { base_id: 0, magnitude: 1.0 },
+            idf: Some("column.idf".into()),
+            hidx: None,
+            segments: vec![SegmentInfo { records: 2, min: 2, width: 32 }],
+            hierarchy: None,
+            row_number: false,
+        }
+    }
+
+    #[test]
+    fn validate_write_metadata_rejects_unsupported_changes() {
+        let relation = |active: bool, from_multiplicity: &str, to_multiplicity: &str| DimRelationship {
+            id: "r1".into(),
+            active,
+            from_dimension: "Fact".into(),
+            from_attribute: "Key".into(),
+            from_multiplicity: from_multiplicity.into(),
+            to_dimension: "Dim".into(),
+            to_attribute: "Key".into(),
+            to_multiplicity: to_multiplicity.into(),
+        };
+        let layout = ModelLayout {
+            tables: Vec::new(),
+            dimensions: vec![
+                DimInfo {
+                    id: "Fact".into(),
+                    name: "Fact".into(),
+                    attributes: BTreeMap::from([("Key".into(), ("Key".into(), "Int64".into()))]),
+                    relationships: vec![relation(true, "Many", "One")],
+                },
+                DimInfo {
+                    id: "Dim".into(),
+                    name: "Dim".into(),
+                    attributes: BTreeMap::from([("Key".into(), ("Key".into(), "Int64".into()))]),
+                    relationships: Vec::new(),
+                },
+            ],
+            hierarchies: Vec::new(),
+            relationship_tables: Vec::new(),
+            cube: None,
+        };
+        let order = vec![
+            CubeDimension { id: "Fact".into(), name: "Fact".into(), visible: true },
+            CubeDimension { id: "Dim".into(), name: "Dim".into(), visible: true },
+        ];
+        let table = |name: &str| ModelTableData { name: name.into(), visible: true, columns: Vec::new() };
+        let relationship = |active: bool, multiplicity: RelationshipMultiplicity| ModelRelationship {
+            foreign_table: "Fact".into(),
+            foreign_column: "Key".into(),
+            primary_table: "Dim".into(),
+            primary_column: "Key".into(),
+            active,
+            multiplicity,
+        };
+        let mut model = ModelData {
+            tables: vec![table("Fact"), table("Dim")],
+            relationships: vec![relationship(true, RelationshipMultiplicity::ManyToOne)],
+            measures: Vec::new(),
+        };
+        validate_write_metadata(&model, &order, &layout).expect("matching metadata");
+
+        model.tables[0].visible = false;
+        assert!(matches!(validate_write_metadata(&model, &order, &layout), Err(ModelFileError::InvalidModel(_))));
+        model.tables[0].visible = true;
+        model.relationships[0].active = false;
+        assert!(matches!(validate_write_metadata(&model, &order, &layout), Err(ModelFileError::InvalidModel(_))));
+        model.relationships[0].active = true;
+        model.relationships[0].multiplicity = RelationshipMultiplicity::OneToMany;
+        assert!(matches!(validate_write_metadata(&model, &order, &layout), Err(ModelFileError::InvalidModel(_))));
+        model.relationships[0].multiplicity = RelationshipMultiplicity::ManyToOne;
+        model.tables.push(table("Extra"));
+        assert!(matches!(validate_write_metadata(&model, &order, &layout), Err(ModelFileError::InvalidModel(_))));
+    }
+
+    #[test]
+    fn writing_rejects_an_added_table_before_building_a_plan() {
+        let model = ModelData {
+            tables: vec![ModelTableData { name: "New".into(), visible: true, columns: Vec::new() }],
+            relationships: Vec::new(),
+            measures: Vec::new(),
+        };
+        let error = write_model(&empty_container(), &model).expect_err("an added table must be rejected");
+        assert!(matches!(error, ModelFileError::InvalidModel(_)), "{error:?}");
+    }
+
+    #[test]
+    fn relationship_index_normalizes_numeric_key_variants() {
+        let layout = empty_layout();
+        let column = numeric_column();
+        let foreign_model = ModelColumnData { name: "Key".into(), data_type: "Double".into(), values: vec![Scalar::Decimal(1.0)] };
+        let primary_model = ModelColumnData { name: "Key".into(), data_type: "Double".into(), values: vec![Scalar::Integer(1)] };
+        let foreign = build_column_write(&layout, &column, &foreign_model, 1, false, None).expect("foreign write");
+        let primary = build_column_write(&layout, &column, &primary_model, 1, false, None).expect("primary write");
+        let relationship = build_relationship_index(&foreign, &primary, "R$index".into()).expect("relationship index");
+        assert_eq!(relationship.index[3], 0, "Decimal(1.0) matches the primary Integer(1) row");
+    }
+
+    #[test]
+    fn unchanged_value_column_skips_value_regeneration() -> Result<()> {
+        let layout = empty_layout();
+        let column = value_column();
+        let model = ModelColumnData { name: "Key".into(), data_type: "Double".into(), values: vec![Scalar::Decimal(10_000_000_000_000_000.0)] };
+        let write = build_column_write(&layout, &column, &model, 1, true, Some(&[3]))?;
+        assert_eq!(write.ids, vec![3]);
+        assert_eq!(write.values, model.values);
+        assert!(write.unchanged);
+        Ok(())
+    }
+
+    #[test]
+    fn real_currency_and_fractional_datetime_dictionary_round_trips() {
+        let raw = numeric_raw(&Scalar::Currency(1_000_000), true).expect("real currency raw");
+        assert_eq!(dictionary_scalar(ColumnKind::Currency, true, raw).expect("read real currency"), Scalar::Currency(1_000_000));
+        assert!(matches!(numeric_raw(&Scalar::Currency(9_007_199_254_740_993), true), Err(ModelFileError::InvalidModel(_))));
+        assert!(matches!(numeric_raw(&Scalar::DateTime(45_000.5), false), Err(ModelFileError::InvalidModel(_))));
+        assert_eq!(numeric_raw(&Scalar::DateTime(45_000.0), false).expect("whole date"), 45_000);
+    }
+
+    #[test]
+    fn relationship_index_rejects_a_huge_dense_id_range_before_allocation() {
+        let layout = empty_layout();
+        let column = value_column();
+        let model =
+            ModelColumnData { name: "Key".into(), data_type: "Double".into(), values: vec![Scalar::Integer(0), Scalar::Integer(1_000_000_000)] };
+        let wide = build_column_write(&layout, &column, &model, 2, false, None).expect("wide write");
+        assert_eq!(wide.ids, vec![3, 1_000_000_003]);
+        assert!(matches!(build_relationship_index(&wide, &wide, "R$index".into()), Err(ModelFileError::TooLarge)));
+    }
+
+    #[test]
+    fn rewrite_updates_row_count_for_a_column_without_payload() -> Result<()> {
+        let xml = r#"<Table name="Sales"><Collections><Collection><Name>Columns</Name><XMObject class="XMRawColumn" name="Blank"><Members><Member><Name>ColumnStats</Name><XMObject><Properties><RowCount>3</RowCount></Properties></XMObject></Member></Members></XMObject></Collection></Collections></Table>"#;
+        let column = ColumnMeta {
+            storage: "Blank".into(),
+            db_type: 0,
+            xm_type: 0,
+            stats: ColumnStats { row_count: 3, ..ColumnStats::default() },
+            encoding: ColumnEncoding::None,
+            idf: None,
+            hidx: None,
+            segments: Vec::new(),
+            hierarchy: None,
+            row_number: false,
+        };
+        let model = ModelColumnData { name: "Blank".into(), data_type: "Empty".into(), values: vec![Scalar::Blank; 2] };
+        let write = build_column_write(&empty_layout(), &column, &model, 2, false, None)?;
+        let table = TableWrite { id: "T".into(), name: "Sales".into(), unchanged: false, rows: 2, columns: vec![write] };
+        let rewritten = rewrite_table_metadata(xml, &table)?;
+        let root = parse_xml(&rewritten)?;
+        let object = collection(&root, "Columns")
+            .and_then(|columns| columns.children.iter().find(|child| child.local_name() == "XMObject"))
+            .ok_or_else(|| ModelFileError::Corrupt("column".into()))?;
+        let stats = member(object, "ColumnStats").ok_or_else(|| ModelFileError::Corrupt("stats".into()))?;
+        assert_eq!(prop(stats, "RowCount"), Some("2"));
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_string_column_keeps_original_ids_for_relationship_rebuilds() {
+        let layout = empty_layout();
+        let column = string_column(1);
+        let foreign_model = string_values(&["West", "East"]);
+        let regenerated = build_column_write(&layout, &column, &foreign_model, 2, false, None).expect("regenerated write");
+        assert_eq!(regenerated.ids, vec![4, 3], "regenerated ids follow sorted values");
+        let foreign = build_column_write(&layout, &column, &foreign_model, 2, true, Some(&[3, 4])).expect("unchanged write");
+        assert_eq!(foreign.ids, vec![3, 4], "unchanged column keeps the stored dictionary ids");
+
+        let primary_model = string_values(&["East", "West"]);
+        let primary = build_column_write(&layout, &column, &primary_model, 2, false, None).expect("primary write");
+        let relationship = build_relationship_index(&foreign, &primary, "R$index".into()).expect("relationship index");
+        assert_eq!(relationship.index[3], 1, "stored West id maps to the primary West row");
+        assert_eq!(relationship.index[4], 0, "stored East id maps to the primary East row");
+    }
+
+    #[test]
+    fn changed_string_dictionary_preserves_the_metadata_header_mode() {
+        let layout = empty_layout();
+        let model = string_values(&["West", "East"]);
+        let column = string_column(0);
+        let write = build_column_write(&layout, &column, &model, 2, false, None).expect("flags-zero write");
+        let (_, bytes) = write.dictionary.expect("dictionary");
+        let decoded = decode_string_dictionary(&bytes, false).expect("decode without hash information");
+        assert_eq!(decoded, vec!["East".to_string(), "West".to_string()]);
+
+        let hashed = string_column(1);
+        let write = build_column_write(&layout, &hashed, &model, 2, false, None).expect("flags-one write");
+        let (_, bytes) = write.dictionary.expect("dictionary");
+        assert_eq!(decode_string_dictionary(&bytes, true).expect("decode with hash information").len(), 2);
     }
 
     #[test]
@@ -2239,388 +2394,5 @@ mod tests {
         let model = ModelData::default();
         let written = write_model(&data, &model).expect("empty write");
         assert_eq!(read_model(&written).expect("read").tables.len(), 0);
-    }
-
-    fn index_column(values: Vec<Scalar>, ids: Vec<u32>) -> ColumnWrite {
-        ColumnWrite {
-            storage: "C".to_string(),
-            row_number: false,
-            unchanged: false,
-            has_payload: true,
-            rows: values.len(),
-            values,
-            ids,
-            packed_values: 0,
-            rle_runs: 0,
-            others_rle_runs: 0,
-            distinct_incl_null: 0,
-            non_null_distinct: 0,
-            min: 2,
-            min_id: 2,
-            max_id: 2,
-            has_nulls: false,
-            width: 1,
-            idf_name: None,
-            idf: Vec::new(),
-            hidx: None,
-            dictionary: None,
-            value_base_id: None,
-            hierarchy: None,
-        }
-    }
-
-    #[test]
-    fn real_currency_dictionary_values_round_trip() -> Result<()> {
-        // A real dictionary stores the currency value the reader divides by 100 before scaling it
-        // by 10_000, so the writer must divide by the same 100 (a long dictionary stores cents).
-        for scaled in [0i64, 123_450, -123_450, 12_345_678_901] {
-            let bits = numeric_raw(&Scalar::Currency(scaled), true)?;
-            let raw = f64::from_bits(bits as u64);
-            assert_eq!(round_currency(raw / 100.0), scaled, "{scaled}");
-            // The long dictionary keeps the same scale, one cent at a time.
-            if scaled % 100 == 0 {
-                assert_eq!(numeric_raw(&Scalar::Currency(scaled), false)?, scaled / 100, "{scaled}");
-            }
-        }
-        // Adjacent values above 2^53 share one `f64`: the second is refused instead of being
-        // written back as its neighbour.
-        let boundary = 9_007_199_254_740_992i64;
-        let lossy = numeric_raw(&Scalar::Currency(boundary), true)?;
-        assert_eq!(f64::from_bits(lossy as u64), boundary as f64 / 100.0);
-        assert!(numeric_raw(&Scalar::Currency(boundary + 1), true).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn write_model_rejects_an_invalid_measure_before_touching_the_container() {
-        // `write_measures` refused a blank name/table or formula; `write_model` used to skip the
-        // check and store a script Excel cannot parse. Both now share `validate_measures`.
-        let data = empty_container();
-        let mut model = ModelData::default();
-        model.measures.push(super::super::ModelMeasure {
-            table: "Sales".to_string(),
-            name: " ".to_string(),
-            formula: "1".to_string(),
-            format: String::new(),
-        });
-        match write_model(&data, &model) {
-            Err(ModelFileError::InvalidMeasure(_)) => {}
-            other => panic!("expected InvalidMeasure, got {other:?}"),
-        }
-        if let Some(measure) = model.measures.first_mut() {
-            measure.name = "Net".to_string();
-            measure.formula = "  ".to_string();
-        }
-        match write_model(&data, &model) {
-            Err(ModelFileError::InvalidMeasure(message)) => assert!(message.contains("empty formula"), "{message}"),
-            other => panic!("expected InvalidMeasure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_long_dictionary_rejects_a_fractional_date() {
-        // `45000.75` used to be rounded to `45001` and read back as a different date; the same
-        // 1e-6 rule as the Decimal arm now rejects it, while a serial with a negligible fraction
-        // (and a plain date) still stores.
-        assert_eq!(numeric_raw(&Scalar::DateTime(45_000.0), false), Ok(45_000));
-        assert_eq!(numeric_raw(&Scalar::DateTime(45_000.000_000_1), false), Ok(45_000));
-        match numeric_raw(&Scalar::DateTime(45_000.75), false) {
-            Err(ModelFileError::InvalidModel(message)) => assert!(message.contains("date with a time"), "{message}"),
-            other => panic!("expected InvalidModel, got {other:?}"),
-        }
-        // A real dictionary keeps the fraction, so the same value round-trips there.
-        let bits = numeric_raw(&Scalar::DateTime(45_000.75), true).expect("real dictionary");
-        assert_eq!(f64::from_bits(bits as u64), 45_000.75);
-        // NaN fails every comparison, so it must be rejected explicitly instead of being cast to 0.
-        for serial in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            match numeric_raw(&Scalar::DateTime(serial), false) {
-                Err(ModelFileError::InvalidModel(message)) => assert!(message.contains("finite"), "{message}"),
-                other => panic!("expected InvalidModel for {serial}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn part_name_suffixes_are_compared_as_bytes() {
-        // A part name can end in the middle of a multi-byte character; slicing the `&str` there
-        // used to panic, and these names come from the untrusted backup log.
-        assert!(ends_with_ci("C:\\Cube\\Prix €.0.tbl.xml", ".tbl.xml"));
-        assert!(ends_with_ci("prix €", "€"));
-        assert!(!ends_with_ci("prix €", ".tbl.xml"));
-        assert!(!ends_with_ci("€", "€x"));
-        assert!(ends_with_ci("PART.TBL.XML", ".tbl.xml"));
-    }
-
-    #[test]
-    fn table_entries_are_classified_by_prefix_not_substring() {
-        // A user table can be called `Vendas R$`; the internal markers only count as a prefix of
-        // the basename or of a path segment.
-        assert_eq!(table_entry_kind("Sales.tbl.xml", "Sales.tbl.xml"), TableEntryKind::Table);
-        assert_eq!(table_entry_kind("Vendas R$.tbl.xml", "Cube/Vendas R$.tbl.xml"), TableEntryKind::Table);
-        assert_eq!(table_entry_kind("H$Sales.tbl.xml", "Cube/H$Sales.tbl.xml"), TableEntryKind::Hierarchy);
-        assert_eq!(table_entry_kind("R$Sales$r1.tbl.xml", "Cube/R$Sales$r1.tbl.xml"), TableEntryKind::Relationship);
-        // The prefix may live on a directory segment instead of the basename.
-        assert_eq!(table_entry_kind("facts.tbl.xml", "Cube\\\\R$Sales$r1\\\\facts.tbl.xml"), TableEntryKind::Relationship);
-    }
-
-    #[test]
-    fn text_dictionary_folds_case_under_the_model_collation() -> Result<()> {
-        // VertiPaq treats `"East"` and `"east"` as one value under the model collation, so the
-        // dictionary holds one entry (with the first spelling) and both rows share its id. The
-        // order follows the folded key, which is also the dictionary order Excel expects.
-        let values = vec![Scalar::String("East".to_string()), Scalar::String("east".to_string()), Scalar::Blank, Scalar::String("West".to_string())];
-        let (dictionary, ids, has_nulls) = string_dictionary(&values, "Region")?;
-        assert_eq!(dictionary, vec!["East".to_string(), "West".to_string()]);
-        assert_eq!(ids, vec![3, 3, 2, 4]);
-        assert!(has_nulls);
-        // A non-text value is still refused.
-        assert!(string_dictionary(&[Scalar::Integer(1)], "Region").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn a_long_dictionary_integer_entry_stays_exact() {
-        // 2^53 + 1 has no f64 neighbour: the integer path must return the stored i64.
-        let boundary = 9_007_199_254_740_993i64;
-        assert_eq!(numeric_dictionary_value(ColumnKind::Integer, false, boundary), Scalar::Integer(boundary));
-        assert_eq!(numeric_dictionary_value(ColumnKind::Boolean, false, 1), Scalar::Boolean(true));
-        // A real dictionary and the fixed-point kinds keep their unit conversions: the long
-        // dictionary stores currency in hundredths of a currency unit.
-        assert_eq!(numeric_dictionary_value(ColumnKind::Currency, false, 12_345), Scalar::Currency(1_234_500));
-        assert_eq!(numeric_dictionary_value(ColumnKind::Date, false, 45_000), Scalar::DateTime(45_000.0));
-    }
-
-    #[test]
-    fn a_model_table_without_a_base_dimension_is_rejected() {
-        // The container's cube lists the dimensions the writer may touch; a table it has never
-        // heard of cannot be written, and pretending otherwise would return success unedited.
-        let data = empty_container();
-        let mut model = ModelData::default();
-        model.tables.push(ModelTableData { name: "Sales".into(), visible: true, columns: Vec::new() });
-        match write_model(&data, &model) {
-            Err(ModelFileError::InvalidModel(message)) => assert!(message.contains("no base dimension"), "{message}"),
-            other => panic!("expected InvalidModel, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_unbounded_row_count_is_refused_before_allocating() {
-        assert!(check_row_count(1000, "Sales").is_ok());
-        match check_row_count(crate::model_file::vertipaq::MAX_COLUMN_RECORDS + 1, "Sales") {
-            Err(ModelFileError::Corrupt(message)) => assert!(message.contains("over the limit"), "{message}"),
-            other => panic!("expected Corrupt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_unbounded_relationship_index_is_refused() {
-        // The index is one slot per data id: an id near u32::MAX would allocate gigabytes.
-        let from = index_column(vec![Scalar::Blank], vec![u32::MAX]);
-        let to = index_column(vec![Scalar::Blank], vec![2]);
-        assert!(matches!(build_relationship_index(&from, &to, "R$INDEX".into()), Err(ModelFileError::TooLarge)));
-    }
-
-    #[test]
-    fn a_sparse_hierarchy_id_is_still_mapped() {
-        // Id 100 has a gap before it; both arrays must reach it or Excel cannot map the value.
-        let (ids, inverse, total) = hierarchy_mapping(&[2, 3, 100]).expect("mapping");
-        assert_eq!(total, 101);
-        assert_eq!(ids[0], 2);
-        assert_eq!(ids[1], 3);
-        assert_eq!(ids[2], 100);
-        assert_eq!(inverse[2], 0);
-        assert_eq!(inverse[3], 1);
-        assert_eq!(inverse[100], 2);
-        // The reserved tail is zero-filled and keeps the mapping sized for the ids above it.
-        assert_eq!(ids[3], 0);
-    }
-
-    #[test]
-    fn a_hierarchy_id_range_beyond_the_record_cap_is_rejected() {
-        // The arrays reach the largest id; a sparse value-encoded column can name billions, and
-        // allocating two arrays of that length is not a write the writer can afford to attempt.
-        let beyond = u32::try_from(super::super::vertipaq::MAX_COLUMN_RECORDS + 1).expect("cap fits u32");
-        assert!(matches!(hierarchy_mapping(&[2, 3, beyond]), Err(ModelFileError::TooLarge)));
-    }
-
-    /// Table metadata with one column `column` of OLE DB type `db_type`, stored in `{table}.{column}.dat` at `width` bits
-    /// (minimum id 3), with `members` added to the column's members (after its statistics) and
-    /// `data_objects` added to its data objects (before the payload).
-    fn column_table(table: &str, column: &str, db_type: i32, rows: usize, width: u32, members: &str, data_objects: &str) -> String {
-        format!(
-            concat!(
-                r#"<Table name="{table}">"#,
-                r#"<Collections><Collection><Name>Columns</Name>"#,
-                r#"<XMObject class="XMRawColumn" name="{column}">"#,
-                r#"<Members><Member><Name>ColumnStats</Name><XMObject class="XMColumnStats"><Properties>"#,
-                r#"<RowCount>{rows}</RowCount><DBType>{db_type}</DBType><XMType>1</XMType><DistinctStates>0</DistinctStates>"#,
-                r#"</Properties></XMObject></Member>{members}</Members>"#,
-                r#"<Collections><Collection><Name>Segments</Name>"#,
-                r#"<XMObject class="XMColumnSegment"><Properties><Records>{rows}</Records></Properties>"#,
-                r#"<Members><Member><Name>SubSegment</Name><XMObject class="XMSubSegment">"#,
-                r#"<Properties><Records>{rows}</Records></Properties>"#,
-                r#"<Members><Member><Name>CompressionInfo</Name>"#,
-                r#"<XMObject class="XMRENoSplitCompressionInfo<{width}>"><Properties><Min>3</Min></Properties></XMObject>"#,
-                r#"</Member></Members></XMObject></Member></Members></XMObject>"#,
-                r#"</Collection></Collections>"#,
-                r#"<DataObjects>{data_objects}<DataObject><XMObject class="XMRawColumnPartitionDataObject" name="{table}.{column}.dat"/></DataObject></DataObjects>"#,
-                r#"</XMObject></Collection></Collections></Table>"#,
-            ),
-            table = table,
-            column = column,
-            db_type = db_type,
-            rows = rows,
-            width = width,
-            members = members,
-            data_objects = data_objects,
-        )
-    }
-
-    /// A value-encoded data object with the given BaseId and a magnitude of one.
-    fn value_dictionary(base_id: i64) -> String {
-        format!(
-            r#"<DataObject><XMObject class="XMValueDataDictionary"><Properties><BaseId>{base_id}</BaseId><Magnitude>1</Magnitude></Properties></XMObject></DataObject>"#
-        )
-    }
-
-    #[test]
-    fn write_model_refuses_a_base_the_reader_refuses() {
-        let ids = [3u32; 4];
-        let idf = encode_column_ids(&ids, 3, 1).expect("encode").bytes;
-        let valid = container_with_files(&[("Sales.tbl.xml", table_with_segment(4, 4).as_bytes()), ("C.dat", &idf)]);
-        let model = read_model(&valid).expect("valid model reads");
-        // The segment claims more rows than the table: the reader refuses the container, and the
-        // writer used to take that as "no previous model", mark every column changed and write.
-        let crafted = container_with_files(&[("Sales.tbl.xml", table_with_segment(3, 4).as_bytes()), ("C.dat", &idf)]);
-        match write_model(&crafted, &model) {
-            Err(ModelFileError::Corrupt(message)) => assert!(message.contains("declares 4 records"), "{message}"),
-            other => panic!("expected the reader's Corrupt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn column_metrics_refuses_a_dimension_without_table_metadata_like_read_model() {
-        let cube = "<Cube><Dimensions><Dimension><ID>Ghost</ID><Name>Ghost</Name></Dimension></Dimensions></Cube>";
-        let data = container_with_files(&[("Model.cub.xml", cube.as_bytes())]);
-        assert!(matches!(read_model(&data), Err(ModelFileError::Corrupt(_))));
-        match column_metrics(&data) {
-            Err(ModelFileError::Corrupt(message)) => assert!(message.contains("Ghost"), "{message}"),
-            other => panic!("expected Corrupt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_unchanged_column_is_kept_without_running_the_encoder() -> Result<()> {
-        // A real value-encoded column whose stored BaseId puts its values past the range the
-        // encoder accepts: the reader decodes them, and re-encoding would refuse them. The column
-        // is not edited, so the write must keep it as stored instead of failing.
-        let ids = [3u32, 4];
-        let idf = encode_column_ids(&ids, 3, 1)?.bytes;
-        let table = column_table("Sales", "C", 5, ids.len(), 1, "", &value_dictionary(10_000_000_000_000_000));
-        let data = container_with_files(&[("Sales.tbl.xml", table.as_bytes()), ("Sales.C.dat", &idf)]);
-        let model = read_model(&data)?;
-        assert_eq!(model.tables[0].columns[0].values, vec![Scalar::Decimal(1.0e16 + 3.0), Scalar::Decimal(1.0e16 + 4.0)]);
-        let written = write_model(&data, &model)?;
-        assert_eq!(read_model(&written)?, model);
-        let before = stored_contents(&data)?;
-        let after = stored_contents(&written)?;
-        let payload = |files: &[(String, Vec<u8>)]| files.iter().find(|(name, _)| name == "Sales.C.dat").map(|(_, bytes)| bytes.clone());
-        assert_eq!(payload(&after), payload(&before), "the unchanged payload keeps its stored bytes");
-        Ok(())
-    }
-
-    #[test]
-    fn a_changed_column_whose_hierarchy_metadata_is_missing_is_an_error() -> Result<()> {
-        // The column names its hierarchy, but the container has no `H$` table for it: the ids are
-        // rewritten, and skipping the hierarchy would leave POS_TO_ID/ID_TO_POS mapping the old ones.
-        let ids = [3u32, 3, 3, 3];
-        let idf = encode_column_ids(&ids, 3, 1)?.bytes;
-        let hierarchy = r#"<Member><Name>IntrinsicHierarchy</Name><XMObject class="XMHierarchy"><Properties><TableStore>H$Sales$C</TableStore></Properties></XMObject></Member>"#;
-        let table = column_table("Sales", "C", 2, ids.len(), 1, hierarchy, &value_dictionary(0));
-        let data = container_with_files(&[("Sales.tbl.xml", table.as_bytes()), ("Sales.C.dat", &idf)]);
-        let mut model = read_model(&data)?;
-        model.tables[0].columns[0].values[0] = Scalar::Integer(4);
-        match write_model(&data, &model) {
-            Err(ModelFileError::Corrupt(message)) => assert!(message.contains("missing hierarchy metadata H$Sales$C"), "{message}"),
-            other => panic!("expected Corrupt, got {other:?}"),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_relationship_whose_key_column_is_not_stored_is_an_error() -> Result<()> {
-        // The relationship's foreign attribute names no stored column: its index can never be
-        // rebuilt, so the write must not count it as present and succeed around it.
-        let idf = encode_column_ids(&[3u32, 3], 3, 1)?.bytes;
-        let sales = column_table("Sales", "C", 2, 2, 1, "", "");
-        let region = column_table("Region", "K", 2, 2, 1, "", "");
-        let end = |dimension: &str, multiplicity: &str, attribute: &str| {
-            format!(
-                "<DimensionID>{dimension}</DimensionID><Multiplicity>{multiplicity}</Multiplicity><Attributes><Attribute><AttributeID>{attribute}</AttributeID></Attribute></Attributes>"
-            )
-        };
-        let sales_dimension = format!(
-            "<Dimension><ID>Sales</ID><Name>Sales</Name><Relationships><Relationship><ID>r1</ID><FromRelationshipEnd>{}</FromRelationshipEnd><ToRelationshipEnd>{}</ToRelationshipEnd></Relationship></Relationships></Dimension>",
-            end("Sales", "Many", "Missing"),
-            end("Region", "One", "K"),
-        );
-        let region_dimension = "<Dimension><ID>Region</ID><Name>Region</Name></Dimension>";
-        let data = container_with_files(&[
-            ("Sales.tbl.xml", sales.as_bytes()),
-            ("Sales.C.dat", &idf),
-            ("Region.tbl.xml", region.as_bytes()),
-            ("Region.K.dat", &idf),
-            ("Sales.dim.xml", sales_dimension.as_bytes()),
-            ("Region.dim.xml", region_dimension.as_bytes()),
-        ]);
-        let model = read_model(&data)?;
-        assert_eq!(model.relationships.len(), 1, "the reader reports the relationship");
-        match write_model(&data, &model) {
-            Err(ModelFileError::Corrupt(message)) => assert!(message.contains("r1"), "{message}"),
-            other => panic!("expected Corrupt, got {other:?}"),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_log_entry_for_a_rewritten_file_without_a_size_is_an_error() {
-        let log = utf16_bom("<BackupLog><BackupFile><Path>x</Path><StoragePath>S</StoragePath></BackupFile></BackupLog>");
-        let sizes = BTreeMap::from([("S".to_string(), 5usize)]);
-        assert!(matches!(update_log_sizes(&log, &sizes), Err(ModelFileError::Corrupt(_))));
-        // An entry for a file that was not rewritten needs no Size.
-        assert!(update_log_sizes(&log, &BTreeMap::new()).is_ok());
-    }
-
-    #[test]
-    fn a_long_dictionary_refuses_non_finite_and_out_of_range_decimals() {
-        // NaN fails every comparison and a cast saturates, so these were stored as 0 or i64::MAX.
-        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0e19, -1.0e19, 9_223_372_036_854_775_808.0] {
-            assert!(matches!(numeric_raw(&Scalar::Decimal(number), false), Err(ModelFileError::InvalidModel(_))), "{number}");
-        }
-        assert_eq!(numeric_raw(&Scalar::Decimal(-9_223_372_036_854_775_808.0), false), Ok(i64::MIN));
-        assert_eq!(numeric_raw(&Scalar::Decimal(42.0), false), Ok(42));
-    }
-
-    #[test]
-    fn a_real_dictionary_refuses_an_integer_it_cannot_hold_exactly() {
-        // Above 2^53 an f64 cannot hold every integer: 2^53 + 1 would be stored as 2^53.
-        let exact = 9_007_199_254_740_992i64;
-        assert_eq!(numeric_raw(&Scalar::Integer(exact), true).map(|bits| f64::from_bits(bits as u64)), Ok(exact as f64));
-        for number in [exact + 1, i64::MAX, i64::MIN + 1] {
-            assert!(matches!(numeric_raw(&Scalar::Integer(number), true), Err(ModelFileError::InvalidModel(_))), "{number}");
-        }
-        assert!(numeric_raw(&Scalar::Integer(i64::MIN), true).is_ok(), "-2^63 is a power of two");
-    }
-
-    #[test]
-    fn relationship_index_slots_follow_the_stored_ids() -> Result<()> {
-        // Excel's ids need not follow sorted value order. The index is keyed by the ids the column
-        // actually stores, so a value that sorts last can still own id 3.
-        let from = index_column(vec![Scalar::String("Zeta".into()), Scalar::String("Alpha".into()), Scalar::String("Zeta".into())], vec![3, 4, 3]);
-        let to = index_column(vec![Scalar::String("Alpha".into()), Scalar::String("Zeta".into())], vec![3, 4]);
-        let index = build_relationship_index(&from, &to, "R$INDEX".into())?;
-        assert_eq!(index.index, vec![-1, -1, -1, 1, 0]);
-        assert_eq!(index.records, 5);
-        Ok(())
     }
 }

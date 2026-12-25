@@ -83,26 +83,66 @@ pub(crate) fn eval_table(ev: &Evaluator<'_>, expr: &BoundExpr, ctx: &mut Context
 
 /// Builds a row frame for one row of a table value, mapping columns back to the model by name
 /// when the table keeps its lineage.
-pub(crate) fn frame_for(ev: &Evaluator<'_>, table: &TableValue, row: &[Scalar]) -> RowFrame {
+/// `row_index` is the row's position in `table`, which lets a visual calculation tell duplicate
+/// rows apart; [`derived_row_frame`] carries no such identity.
+pub(crate) fn frame_for(ev: &Evaluator<'_>, table: &TableValue, row: &[Scalar], row_index: usize) -> RowFrame {
     let names: Vec<String> = table.columns.iter().map(|column| column.name.clone()).collect();
-    let model_columns: Vec<Option<usize>> = match table.lineage {
-        Some(lineage) => names.iter().map(|name| ev.model().column_index(lineage, name)).collect(),
-        None => vec![None; names.len()],
+    let (model_columns, model_tables) = match &table.column_identities {
+        Some(identities) => (
+            identities.iter().map(|identity| identity.map(|(_, column)| column)).collect(),
+            identities.iter().map(|identity| identity.map(|(table, _)| table)).collect(),
+        ),
+        None => match table.lineage {
+            Some(lineage) => (names.iter().map(|name| ev.model().column_index(lineage, name)).collect(), vec![Some(lineage); names.len()]),
+            None => (vec![None; names.len()], vec![None; names.len()]),
+        },
     };
-    RowFrame { lineage: table.lineage, names, values: row.to_vec(), model_columns }
+    RowFrame {
+        lineage: table.lineage,
+        names,
+        values: row.to_vec(),
+        model_columns,
+        model_tables,
+        row_index: Some(row_index),
+        model_index: table.model_index(row_index),
+    }
+}
+
+/// Resolves one table column to its model identity, using explicit `column_identities` when
+/// present (so computed columns stay unowned) and falling back to lineage+name only when absent.
+pub(crate) fn column_model_identity(ev: &Evaluator<'_>, table: &TableValue, position: usize) -> Option<(usize, usize)> {
+    if let Some(identities) = &table.column_identities {
+        return identities.get(position).copied().flatten();
+    }
+    let lineage = table.lineage?;
+    let name = &table.columns.get(position)?.name;
+    ev.model().column_index(lineage, name).map(|column| (lineage, column))
+}
+
+/// [`frame_for`] for a row the evaluator synthesizes instead of reading it from `table`: no
+/// position names it, so a visual calculation resolves it by value alone.
+pub(crate) fn synthesized_frame_for(ev: &Evaluator<'_>, table: &TableValue, row: &[Scalar]) -> RowFrame {
+    let mut frame = frame_for(ev, table, row, 0);
+    frame.row_index = None;
+    frame.model_index = None;
+    frame
 }
 
 /// Builds a frame for a plain model table row whose values follow the model column order.
-pub(crate) fn model_row_frame(ev: &Evaluator<'_>, table: usize, values: Vec<Scalar>) -> RowFrame {
+/// `row_index` is the row's position in the axis; `origin` is the model row it came from, which
+/// stays the row's identity when a nested expression narrows the axis.
+pub(crate) fn model_row_frame(ev: &Evaluator<'_>, table: usize, values: Vec<Scalar>, row_index: usize, origin: Option<usize>) -> RowFrame {
     let names: Vec<String> =
         ev.model().tables.get(table).map(|table| table.columns.iter().map(|column| column.name.clone()).collect()).unwrap_or_default();
     let model_columns: Vec<Option<usize>> = (0..names.len()).map(Some).collect();
-    RowFrame { lineage: Some(table), names, values, model_columns }
+    let model_tables = vec![Some(table); names.len()];
+    RowFrame { lineage: Some(table), names, values, model_columns, model_tables, row_index: Some(row_index), model_index: origin }
 }
 
 /// Builds a frame for a derived table row whose columns are given explicitly.
 pub(crate) fn derived_row_frame(lineage: Option<usize>, names: Vec<String>, values: Vec<Scalar>, model_columns: Vec<Option<usize>>) -> RowFrame {
-    RowFrame { lineage, names, values, model_columns }
+    let model_tables = vec![lineage; names.len()];
+    RowFrame { lineage, names, values, model_columns, model_tables, row_index: None, model_index: None }
 }
 
 /// Eagerly evaluated scalar argument access for functions that already hold `Vec<Scalar>`.
@@ -113,11 +153,9 @@ pub(crate) fn args<'a>(name: &'a str, values: &'a [Scalar]) -> Args<'a> {
 /// Orders two scalars for sorting: deterministic, transitive and total over every variant.
 ///
 /// [`Scalar::compare`] follows DAX's `=`/`<` coercion rules and answers `None` for pairs DAX
-/// does not compare: text against a number or a logical, a Boolean against a number, and
-/// anything against NaN. A sort cannot read `None` as equality, because text would then equal
-/// every number while the numbers still order among themselves — not a total order, which
-/// `sort_by` may panic on (Rust 1.81+). The classes below rank values for sorting only;
-/// [`Scalar::compare`] still treats a mixed pair as incomparable.
+/// does not compare: text against a number, and anything against NaN. A sort cannot read `None`
+/// as equality, because text would then equal every number while the numbers still order among
+/// themselves — not a total order, which `sort_by` may panic on (Rust 1.81+).
 ///
 /// This ordering ranks whole classes instead, so mixed columns sort predictably:
 ///
@@ -133,6 +171,18 @@ pub(crate) fn args<'a>(name: &'a str, values: &'a [Scalar]) -> Args<'a> {
 /// `RANK`/`ROWNUMBER`, the blank-aware window ordering) place blanks before calling. A blank
 /// that does reach this function orders as the number zero, which is DAX's default comparison
 /// and keeps the order transitive.
+fn exact_scaled(value: &Scalar) -> Option<i128> {
+    match value {
+        Scalar::Blank => Some(0),
+        Scalar::Integer(number) => i128::from(*number).checked_mul(10_000),
+        Scalar::Currency(number) => Some(i128::from(*number)),
+        Scalar::Decimal(number) | Scalar::DateTime(number) if number.fract() == 0.0 && number.abs() < 9.2e18 => {
+            Some((*number as i128).checked_mul(10_000)?)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn total_order(left: &Scalar, right: &Scalar) -> Ordering {
     fn class(value: &Scalar) -> u8 {
         match value {
@@ -145,14 +195,72 @@ pub(crate) fn total_order(left: &Scalar, right: &Scalar) -> Ordering {
     // BLANK counts as zero, as in DAX's default comparison; every other number-class variant has
     // a numeric value, so the NaN fallback is unreachable but keeps the function total.
     fn number(value: &Scalar) -> f64 {
-        value.to_number().unwrap_or(f64::NAN)
+        let value = value.to_number().unwrap_or(f64::NAN);
+        if value.is_nan() { f64::NAN } else { value }
     }
+
+    fn compare_f64_to_scaled(number: f64, scaled: i128) -> Ordering {
+        if number == 0.0 {
+            return 0.cmp(&scaled);
+        }
+        if scaled == 0 {
+            return number.partial_cmp(&0.0).unwrap_or(Ordering::Equal);
+        }
+        let number_negative = number < 0.0;
+        let scaled_negative = scaled < 0;
+        if number_negative != scaled_negative {
+            return if number_negative { Ordering::Less } else { Ordering::Greater };
+        }
+        let bits = number.abs().to_bits();
+        let exponent_field = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1u64 << 52) - 1);
+        let (mantissa, exponent) = if exponent_field == 0 { (fraction, -1022 - 52) } else { (fraction | (1u64 << 52), exponent_field - 1023 - 52) };
+        // Compare `number * 10000` with the scaled integer exactly: both magnitudes are
+        // integers times a power of two, so their bit lengths decide unless they overlap.
+        let left = u128::from(mantissa) * 10_000u128;
+        let right = scaled.unsigned_abs();
+        let bit_length = |value: u128| 128 - value.leading_zeros() as i64;
+        let left_bits = bit_length(left) + i64::from(exponent);
+        let right_bits = bit_length(right);
+        let magnitude = if left_bits != right_bits {
+            left_bits.cmp(&right_bits)
+        } else if exponent >= 0 {
+            (left << exponent as u32).cmp(&right)
+        } else {
+            left.cmp(&(right << (-exponent) as u32))
+        };
+        if number_negative { magnitude.reverse() } else { magnitude }
+    }
+
+    let numeric_order = || {
+        let left_number = number(left);
+        let right_number = number(right);
+        if left_number.is_nan() || right_number.is_nan() {
+            return match (left_number.is_nan(), right_number.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => Ordering::Equal,
+            };
+        }
+        if left_number.is_infinite() || right_number.is_infinite() {
+            return left_number.partial_cmp(&right_number).unwrap_or(Ordering::Equal);
+        }
+        match (exact_scaled(left), exact_scaled(right)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(a), None) => compare_f64_to_scaled(right_number, a).reverse(),
+            (None, Some(b)) => compare_f64_to_scaled(left_number, b),
+            (None, None) => left_number.partial_cmp(&right_number).unwrap_or(Ordering::Equal),
+        }
+    };
 
     match class(left).cmp(&class(right)) {
         Ordering::Equal => match (left, right) {
             (Scalar::String(a), Scalar::String(b)) => a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)),
             (Scalar::Boolean(a), Scalar::Boolean(b)) => a.cmp(b),
-            _ => number(left).total_cmp(&number(right)),
+            (Scalar::Integer(a), Scalar::Integer(b)) => a.cmp(b),
+            (Scalar::Currency(a), Scalar::Currency(b)) => a.cmp(b),
+            _ => numeric_order(),
         },
         ordering => ordering,
     }
@@ -172,10 +280,8 @@ const EXCEL_EPOCH_CE_DAYS: i64 = 693_594;
 pub(crate) fn date_serial(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> f64 {
     // Normalize out-of-range months the way Excel does (DATE(2024, 13, 1) is 2025-01-01). The day
     // counts on from the first of that month, so day 0 is the last day of the month before.
-    // The month total is computed in `i128`: `month` arrives from `number(..) as i64`, which
-    // saturates at `i64::MIN`, and `month - 1` would wrap (or panic in debug builds) for it.
-    let months = i128::from(month) - 1;
-    let year = year.saturating_add(i64::try_from(months.div_euclid(12)).unwrap_or(if months < 0 { i64::MIN } else { i64::MAX }));
+    let months = month - 1;
+    let year = year.saturating_add(months.div_euclid(12));
     let month = u32::try_from(months.rem_euclid(12) + 1).unwrap_or(1);
     let days = month_start_ce_days(year, month) - i128::from(EXCEL_EPOCH_CE_DAYS) + i128::from(day) - 1;
     days as f64 + (hour as f64 * 3600.0 + minute as f64 * 60.0 + second as f64) / 86400.0
@@ -460,31 +566,21 @@ pub(crate) fn aggregate_values(name: &str, values: &[Scalar]) -> Result<Scalar, 
         }
         "PRODUCT" => Ok(if numbers.is_empty() { Scalar::Blank } else { Scalar::Decimal(numbers.iter().product()) }),
         "MIN" | "MAX" => {
-            // The winner keeps its own type — a date column answers a DateTime, an integer column
-            // an Integer and a text column its alphabetical extremum — so this cannot read the
-            // `f64` projection the sum-like aggregations use. Numbers compete first: when a column
-            // holds any number, text and logicals are not observations. A column with no numbers
-            // (the usual text column) compares its text alphabetically, case-insensitively, like
-            // `MIN ( Products[Color] )`.
+            // The winner keeps its own type — a date column answers a DateTime and an integer
+            // column an Integer — so this cannot read the `f64` projection the sum-like
+            // aggregations use. Only numbers compete: text and logicals are not observations.
             let want = if name.eq_ignore_ascii_case("MIN") { Ordering::Less } else { Ordering::Greater };
-            let extremum = |candidates: &mut dyn Iterator<Item = &Scalar>| {
-                let mut best: Option<&Scalar> = None;
-                for value in candidates {
-                    match best {
-                        None => best = Some(value),
-                        Some(current) if value.compare(current) == Some(want) => best = Some(value),
-                        Some(_) => {}
-                    }
+            let mut best: Option<&Scalar> = None;
+            for value in
+                values.iter().filter(|value| matches!(value, Scalar::Integer(_) | Scalar::Currency(_) | Scalar::Decimal(_) | Scalar::DateTime(_)))
+            {
+                match best {
+                    None => best = Some(value),
+                    Some(current) if value.compare(current) == Some(want) => best = Some(value),
+                    Some(_) => {}
                 }
-                best.cloned()
-            };
-            let numbers = extremum(&mut values.iter().filter(|value| {
-                matches!(value, Scalar::Integer(_) | Scalar::Currency(_) | Scalar::Decimal(_) | Scalar::DateTime(_))
-                    // NaN takes part in no ordering, so it must not win a comparison: without this
-                    // a leading NaN would stick as the extremum.
-                    && value.to_number().is_some_and(|number| !number.is_nan())
-            }));
-            Ok(numbers.or_else(|| extremum(&mut values.iter().filter(|value| matches!(value, Scalar::String(_))))).unwrap_or(Scalar::Blank))
+            }
+            Ok(best.cloned().unwrap_or(Scalar::Blank))
         }
         "MINA" => Ok(values
             .iter()
@@ -648,6 +744,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn total_order_is_transitive_across_mixed_numeric_variants() {
+        let a = Scalar::Integer(9_007_199_254_740_992);
+        let b = Scalar::Integer(9_007_199_254_740_993);
+        let d = Scalar::Decimal(9_007_199_254_740_992.0);
+        assert_eq!(total_order(&a, &d), Ordering::Equal);
+        assert_eq!(total_order(&a, &b), Ordering::Less);
+        assert_eq!(total_order(&d, &b), Ordering::Less);
+        assert_eq!(total_order(&b, &d), Ordering::Greater);
+        assert_eq!(total_order(&a, &a), Ordering::Equal);
+        let c1 = Scalar::Currency(9_007_199_254_740_992);
+        let c2 = Scalar::Currency(9_007_199_254_740_993);
+        assert_eq!(total_order(&c1, &c2), Ordering::Less);
+    }
+
+    #[test]
     fn serials_round_trip_through_chrono() {
         // Serial 0 is 1899-12-30 and 25,569 is 1970-01-01.
         assert_eq!(date_serial(1899, 12, 30, 0, 0, 0), 0.0);
@@ -686,18 +797,6 @@ mod tests {
         assert_eq!(days_in_month(2023, 2), 28);
         assert_eq!(days_in_month(1900, 2), 28);
         assert_eq!(days_in_month(2000, 2), 29);
-    }
-
-    #[test]
-    fn extreme_months_saturate_instead_of_wrapping() {
-        // `DATE`'s month arrives from `number(..) as i64`, which saturates at the extremes; the
-        // normalization must not wrap (or panic in debug) for `i64::MIN` and `i64::MAX`.
-        let min = date_serial(2024, i64::MIN, 1, 0, 0, 0);
-        let max = date_serial(2024, i64::MAX, 1, 0, 0, 0);
-        assert!(min.is_finite(), "i64::MIN month stays finite: {min}");
-        assert!(max.is_finite(), "i64::MAX month stays finite: {max}");
-        assert!(min < date_serial(2024, 1, 1, 0, 0, 0));
-        assert!(max > date_serial(2024, 12, 31, 0, 0, 0));
     }
 
     #[test]

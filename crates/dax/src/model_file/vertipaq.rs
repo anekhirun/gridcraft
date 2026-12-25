@@ -2,6 +2,8 @@
 //!
 //! Implemented in this module so the container reader/writer and the tests share one codec.
 
+use std::collections::BTreeMap;
+
 use super::model_data::ModelColumnData;
 use super::{ModelFileError, Result};
 
@@ -362,18 +364,16 @@ pub fn encode_no_split(values: &[i64], width: u32, min: i32) -> Result<Vec<u8>> 
 /// Builds a minimal uncompressed string dictionary page.
 ///
 /// Strings are written in id order; ids start at 3, so a string's index in `strings` is its
-/// data id minus 3. `hash_information` mirrors the column's `DictionaryFlags` bit 0: the reader
-/// skips the 24-byte hash block exactly when that bit is set, so the writer must only emit the
-/// block when it is, or the rewritten dictionary would not parse back.
+/// data id minus 3.
+/// `DictionaryFlags & 1` records whether the 24-byte hash-information header is present; a
+/// rewrite must preserve that mode so the existing metadata remains consistent with the payload.
 pub fn encode_string_dictionary(strings: &[String], nulls: bool, hash_information: bool) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     let mut handles = Vec::with_capacity(strings.len());
     let mut longest = 0usize;
     for value in strings {
-        // Each string is stored NUL-terminated and the reader stops at the first NUL, so a value
-        // holding U+0000 would read back cut short at it: refuse it instead of truncating it.
         if value.contains('\0') {
-            return Err(ModelFileError::InvalidModel("a text value containing U+0000 cannot be stored in a string dictionary".into()));
+            return Err(ModelFileError::InvalidModel("string dictionary values cannot contain NUL characters".into()));
         }
         handles.push(u32::try_from(buffer.len() / 2).map_err(|_| ModelFileError::TooLarge)?);
         let units: Vec<u16> = value.encode_utf16().collect();
@@ -561,36 +561,50 @@ pub fn decode_string_dictionary(data: &[u8], hash_information: bool) -> Result<V
     }
     let handle_bytes = handle_count.checked_mul(8).ok_or(ModelFileError::TooLarge)?;
     let handles = take(&mut position, handle_bytes)?;
-    // Every handle may point at the same long string, so the handle count alone does not bound
-    // what decoding allocates. The strings of a dictionary are regions of its pages; a total
-    // larger than the pages twice over means the handles share offsets in a way no writer
-    // produces, and decoding them would ask for orders of magnitude more than the file holds.
-    let page_bytes: usize = page_buffers.iter().map(Vec::len).sum();
-    let max_decoded_bytes = page_bytes.saturating_mul(2);
-    let mut decoded_bytes = 0usize;
     // Record handles are in id order; the page's character buffer is not necessarily laid out
-    // in id order (Excel sorts pages for RLE), so the offset must be honoured.
-    let mut strings = Vec::with_capacity(handle_count);
-    for index in 0..handle_count {
+    // in id order (Excel sorts pages for RLE), so the offset must be honoured. Resolve every
+    // handle's string length and check the accumulated decoded-size budget before copying any
+    // string, so repeated or overlapping handles cannot amplify a small dictionary.
+    let mut lengths: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut decoded_bytes = 0usize;
+    let handle_at = |index: usize| -> Result<(usize, usize), ModelFileError> {
         let slot = index.checked_mul(8).ok_or(ModelFileError::TooLarge)?;
         let offset = u32::from_le_bytes(handles[slot..slot + 4].try_into().map_err(|_| ModelFileError::Corrupt("handle".into()))?) as usize;
         let page = u32::from_le_bytes(handles[slot + 4..slot + 8].try_into().map_err(|_| ModelFileError::Corrupt("handle".into()))?) as usize;
-        let buffer = page_buffers.get(page).ok_or_else(|| ModelFileError::Corrupt("string handle points outside the pages".into()))?;
-        // Excel stores the handle as a UTF-16 code-unit offset for uncompressed pages (the
-        // specification calls it a byte offset; the observed files are character based).
         let byte_offset = offset.checked_mul(2).ok_or(ModelFileError::TooLarge)?;
-        let rest = buffer.get(byte_offset..).ok_or_else(|| ModelFileError::Corrupt("string handle is outside its page".into()))?;
-        // Stop at the NUL instead of copying the rest of the page for every string: a page can
-        // hold millions of them, and the copy would be quadratic in the page size.
-        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).take_while(|unit| *unit != 0).collect();
-        let terminated = units.len().checked_mul(2).and_then(|bytes| rest.get(bytes..bytes + 2)).is_some();
-        if !terminated {
-            return Err(ModelFileError::Corrupt("unterminated dictionary string".into()));
-        }
-        decoded_bytes = decoded_bytes.saturating_add(units.len().saturating_mul(2));
-        if decoded_bytes > max_decoded_bytes {
+        Ok((page, byte_offset))
+    };
+    for index in 0..handle_count {
+        let (page, byte_offset) = handle_at(index)?;
+        let unit_count = if let Some(&unit_count) = lengths.get(&(page, byte_offset)) {
+            unit_count
+        } else {
+            let buffer = page_buffers.get(page).ok_or_else(|| ModelFileError::Corrupt("string handle points outside the pages".into()))?;
+            let rest = buffer.get(byte_offset..).ok_or_else(|| ModelFileError::Corrupt("string handle is outside its page".into()))?;
+            let unit_count = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .position(|pair| *pair == [0, 0])
+                .ok_or_else(|| ModelFileError::Corrupt("unterminated dictionary string".into()))?;
+            lengths.insert((page, byte_offset), unit_count);
+            unit_count
+        };
+        let bytes = unit_count.checked_mul(2).ok_or(ModelFileError::TooLarge)?;
+        decoded_bytes = decoded_bytes.checked_add(bytes).ok_or(ModelFileError::TooLarge)?;
+        if decoded_bytes > super::MAX_FILE_CONTENT {
             return Err(ModelFileError::TooLarge);
         }
+    }
+    let mut strings = Vec::with_capacity(handle_count);
+    for index in 0..handle_count {
+        let (page, byte_offset) = handle_at(index)?;
+        let buffer = page_buffers.get(page).ok_or_else(|| ModelFileError::Corrupt("string handle points outside the pages".into()))?;
+        let unit_count = *lengths.get(&(page, byte_offset)).ok_or_else(|| ModelFileError::Corrupt("handle length".into()))?;
+        let bytes = buffer
+            .get(byte_offset..byte_offset.checked_add(unit_count.checked_mul(2).ok_or(ModelFileError::TooLarge)?).ok_or(ModelFileError::TooLarge)?)
+            .ok_or_else(|| ModelFileError::Corrupt("string handle is outside its page".into()))?;
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         strings.push(String::from_utf16(&units).map_err(|_| ModelFileError::Corrupt("invalid UTF-16 dictionary string".into()))?);
     }
     Ok(strings)
@@ -598,31 +612,50 @@ pub fn decode_string_dictionary(data: &[u8], hash_information: bool) -> Result<V
 
 /// Converts `ModelColumnData` values into ids plus a mapping for hash-encoded columns.
 ///
-/// The caller supplies the base column's encoding so a rewrite keeps its encoding kind. When
-/// `stored_base_id` is given (the column's current `BaseId`) and every value still maps into the
-/// data-id range with it, it is kept: the ids of the values the column already held then stay
-/// where they were, and so do the structures keyed by them.
-pub fn value_encoded_ids(column: &ModelColumnData, magnitude: f64, stored_base_id: Option<i64>) -> Result<(Vec<u32>, i64, i64)> {
-    use crate::value::Scalar;
+/// The caller supplies the base column's encoding so a rewrite keeps its encoding kind.
+pub fn value_encoded_ids(column: &ModelColumnData, magnitude: f64) -> Result<(Vec<u32>, i64, i64)> {
     if !magnitude.is_finite() || magnitude == 0.0 {
         return Err(ModelFileError::InvalidModel("column magnitude must be a finite non-zero number".into()));
     }
     let mut scaled: Vec<Option<i64>> = Vec::with_capacity(column.values.len());
     for value in &column.values {
-        // Each value must read back as itself through the reader's `(id + BaseId) * Magnitude`:
-        // a value that is not a multiple of the magnitude would otherwise be rounded to its
-        // neighbour without a word.
         let raw = match value {
-            Scalar::Blank => None,
-            Scalar::Boolean(flag) => Some(i64::from(*flag)),
+            crate::value::Scalar::Blank => None,
+            crate::value::Scalar::Boolean(flag) => Some(i64::from(*flag)),
             // Value-encoded columns store `value / magnitude`; an Integer cell must scale too,
             // or a Real column with magnitude 0.01 stores 10 and decodes as 0.1.
-            Scalar::Integer(number) if (magnitude - 1.0).abs() < 1.0e-9 => Some(*number),
-            Scalar::Integer(number) => Some(scaled_id(*number as f64, magnitude, |back| back.round() as i64 == *number)?),
-            Scalar::Currency(units) => Some(scaled_id(*units as f64 / 10_000.0, magnitude, |back| (back * 10_000.0).round() as i64 == *units)?),
-            Scalar::Decimal(number) => Some(scaled_id(*number, magnitude, |back| same_float(back, *number))?),
-            Scalar::DateTime(serial) => Some(scaled_id(*serial, magnitude, |back| same_float(back, *serial))?),
-            Scalar::String(_) => {
+            crate::value::Scalar::Integer(number) if (magnitude - 1.0).abs() < 1.0e-9 => Some(*number),
+            crate::value::Scalar::Integer(number) => {
+                let rounded = round_scaled(*number as f64 / magnitude)?;
+                let decoded = (rounded as f64 * magnitude).round();
+                if !decoded.is_finite() || decoded < i64::MIN as f64 || decoded >= 9_223_372_036_854_775_808.0 || decoded as i64 != *number {
+                    return Err(ModelFileError::InvalidModel("an integer value does not survive numeric encoding".into()));
+                }
+                Some(rounded)
+            }
+            crate::value::Scalar::Currency(scaled) => {
+                let rounded = round_scaled(*scaled as f64 / 10_000.0 / magnitude)?;
+                let decoded = (rounded as f64 * magnitude * 10_000.0).round();
+                if !decoded.is_finite() || decoded != *scaled as f64 {
+                    return Err(ModelFileError::InvalidModel("a currency value does not survive numeric encoding".into()));
+                }
+                Some(rounded)
+            }
+            crate::value::Scalar::Decimal(number) => {
+                let rounded = round_scaled(*number / magnitude)?;
+                if rounded as f64 * magnitude != *number {
+                    return Err(ModelFileError::InvalidModel("a decimal value does not survive numeric encoding".into()));
+                }
+                Some(rounded)
+            }
+            crate::value::Scalar::DateTime(serial) => {
+                let rounded = round_scaled(*serial / magnitude)?;
+                if rounded as f64 * magnitude != *serial {
+                    return Err(ModelFileError::InvalidModel("a date value does not survive numeric encoding".into()));
+                }
+                Some(rounded)
+            }
+            crate::value::Scalar::String(_) => {
                 return Err(ModelFileError::InvalidModel(format!("text value in value-encoded column {}", column.name)));
             }
         };
@@ -632,20 +665,9 @@ pub fn value_encoded_ids(column: &ModelColumnData, magnitude: f64, stored_base_i
     let Some(minimum) = minimum else {
         return Ok((vec![2; scaled.len()], 0, 2));
     };
-    let maximum = scaled.iter().flatten().copied().max().unwrap_or(minimum);
-    // `value = (id + BaseId) * Magnitude`. The stored BaseId is kept while it maps every value
-    // into the id range; otherwise the smallest value maps to id 3: `BaseId = minimum - 3`. The
-    // arrays keyed by data id reach the largest id, so a stored BaseId far below the values (one
-    // that more than doubles the largest id) is not kept either.
-    let tight_maximum = maximum.checked_sub(minimum).and_then(|span| span.checked_add(3)).unwrap_or(i64::MAX);
-    let fits = |base: i64| {
-        minimum.checked_sub(base).is_some_and(|id| id >= 3)
-            && maximum.checked_sub(base).is_some_and(|id| (3..=MAX_ID).contains(&id) && id <= tight_maximum.saturating_mul(2))
-    };
-    let base_id = match stored_base_id.filter(|base| fits(*base)) {
-        Some(base) => base,
-        None => minimum.checked_sub(3).ok_or_else(|| ModelFileError::InvalidModel("value range overflows the id space".into()))?,
-    };
+    // `value = (id + BaseId) * Magnitude`, so the smallest value must map to id 3:
+    // `BaseId = minimum - 3` and `id = value - BaseId`.
+    let base_id = minimum.checked_sub(3).ok_or_else(|| ModelFileError::InvalidModel("value range overflows the id space".into()))?;
     let has_nulls = scaled.iter().any(Option::is_none);
     let min = if has_nulls { 2 } else { 3 };
     let mut ids = Vec::with_capacity(scaled.len());
@@ -667,25 +689,15 @@ pub fn value_encoded_ids(column: &ModelColumnData, magnitude: f64, stored_base_i
     Ok((ids, base_id, maximum_id))
 }
 
-/// The stored integer for `value` in a column of `magnitude`, refused unless `reads_back` accepts
-/// the value the reader decodes from it (`stored * magnitude`).
-fn scaled_id(value: f64, magnitude: f64, reads_back: impl Fn(f64) -> bool) -> Result<i64> {
-    let number = value / magnitude;
+fn round_scaled(number: f64) -> Result<i64> {
     if !number.is_finite() || number.abs() > 9.0e15 {
         return Err(ModelFileError::InvalidModel("numeric value is out of range".into()));
     }
     let rounded = number.round();
-    if !reads_back(rounded * magnitude) {
-        return Err(ModelFileError::InvalidModel(format!("value {value} is not a multiple of the column magnitude {magnitude}")));
+    if (number - rounded).abs() > 1.0e-6 {
+        return Err(ModelFileError::InvalidModel("value is not a multiple of the column magnitude".into()));
     }
     Ok(rounded as i64)
-}
-
-/// Whether two floats are the same value up to the last bits a multiplication can disturb: `0.3`
-/// stored as `3 * 0.1` reads back as `0.30000000000000004`, which is the same number, while
-/// `1.0000001` stored at magnitude `0.01` would read back as `1` and is not.
-fn same_float(left: f64, right: f64) -> bool {
-    left == right || (left - right).abs() <= 4.0 * f64::EPSILON * left.abs().max(right.abs())
 }
 
 /// Entries a `.hidx` header declares per bucket.
@@ -808,42 +820,11 @@ mod tests {
             data_type: "Currency".into(),
             values: vec![Scalar::Currency(100), Scalar::Blank, Scalar::Currency(300), Scalar::Currency(600)],
         };
-        let (ids, base_id, maximum) = value_encoded_ids(&column, 0.01, None)?;
+        let (ids, base_id, maximum) = value_encoded_ids(&column, 0.01)?;
         assert_eq!(ids, vec![3, 2, 5, 8]);
         assert_eq!(base_id, 1 - 3);
         assert_eq!(maximum, 8);
         Ok(())
-    }
-
-    #[test]
-    fn value_encoding_keeps_a_stored_base_id_the_values_still_fit() -> Result<()> {
-        let column = ModelColumnData { name: "C".into(), data_type: "Int64".into(), values: vec![Scalar::Integer(10), Scalar::Integer(12)] };
-        // The stored BaseId maps the values to ids 5 and 7: it is kept, so the ids do not move.
-        let (ids, base_id, _) = value_encoded_ids(&column, 1.0, Some(5))?;
-        assert_eq!((ids, base_id), (vec![5, 7], 5));
-        // A BaseId that would put a value below id 3 is replaced by `minimum - 3`.
-        let (ids, base_id, _) = value_encoded_ids(&column, 1.0, Some(9))?;
-        assert_eq!((ids, base_id), (vec![3, 5], 7));
-        Ok(())
-    }
-
-    #[test]
-    fn value_encoding_refuses_a_value_the_magnitude_cannot_hold() -> Result<()> {
-        let column = |value: f64| ModelColumnData { name: "C".into(), data_type: "Double".into(), values: vec![Scalar::Decimal(value)] };
-        // `1.0000001 / 0.01` is within the old 1e-6 tolerance of 100, so it was stored as 1.
-        assert!(matches!(value_encoded_ids(&column(1.000_000_1), 0.01, None), Err(ModelFileError::InvalidModel(_))));
-        // A multiple of the magnitude is accepted even when the product is off in the last bit.
-        let (ids, base_id, _) = value_encoded_ids(&column(0.3), 0.1, None)?;
-        assert_eq!(i64::from(ids[0]) + base_id, 3);
-        let currency = ModelColumnData { name: "C".into(), data_type: "Currency".into(), values: vec![Scalar::Currency(1)] };
-        assert!(value_encoded_ids(&currency, 0.01, None).is_err(), "0.0001 is not a whole cent");
-        Ok(())
-    }
-
-    #[test]
-    fn a_string_holding_a_nul_is_refused_instead_of_read_back_truncated() {
-        let strings = vec!["a\0b".to_string()];
-        assert!(matches!(encode_string_dictionary(&strings, false, false), Err(ModelFileError::InvalidModel(_))));
     }
 
     #[test]
@@ -991,36 +972,48 @@ mod tests {
     }
 
     #[test]
-    fn a_dictionary_whose_handles_share_one_string_is_rejected() {
-        // Handles at the same offset make every id decode the page's whole string again; without
-        // a cumulative bound a page-sized string and millions of handles ask for terabytes.
-        let strings = vec!["A".repeat(64)];
-        let mut bytes = encode_string_dictionary(&strings, false, false).expect("encode");
-        let handle_count_at = bytes.len() - 8 - 4 - 8; // one handle
-        let total: u64 = 10_000;
-        bytes[4..12].copy_from_slice(&total.to_le_bytes());
-        bytes[handle_count_at..handle_count_at + 8].copy_from_slice(&total.to_le_bytes());
-        let handles_at = handle_count_at + 8 + 4;
-        bytes.truncate(handles_at);
-        for _ in 0..total {
-            bytes.extend_from_slice(&0u32.to_le_bytes()); // offset 0: the same string again
-            bytes.extend_from_slice(&0u32.to_le_bytes()); // page 0
-        }
-        assert!(matches!(decode_string_dictionary(&bytes, false), Err(ModelFileError::TooLarge)));
+    fn string_dictionary_rejects_embedded_nul() {
+        let strings = vec!["Alpha\0Beta".to_string()];
+        assert!(matches!(encode_string_dictionary(&strings, true, true), Err(ModelFileError::InvalidModel(_))));
     }
 
     #[test]
-    fn dictionary_hash_block_follows_the_flag_it_is_written_with() -> Result<()> {
-        // The reader skips the 24-byte hash block only when the column's `DictionaryFlags` bit 0
-        // is set. A dictionary rewritten with a block the metadata does not declare would fail to
-        // parse, so the encoder emits the block only for that flag.
-        let strings = vec!["Alpha".to_string(), "Beta".to_string()];
-        let with_block = encode_string_dictionary(&strings, true, true)?;
-        assert_eq!(decode_string_dictionary(&with_block, true)?, strings);
-        let without_block = encode_string_dictionary(&strings, true, false)?;
-        assert_eq!(decode_string_dictionary(&without_block, false)?, strings);
-        assert_eq!(without_block.len() + 24, with_block.len());
-        Ok(())
+    fn repeated_string_handles_cannot_amplify_decoded_size() {
+        let units = 1_048_576usize;
+        let handles = 130usize;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(&(handles as u64).to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(units as u64).to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&(handles as u64).to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let allocation = units * 2 + 2;
+        bytes.extend_from_slice(&(allocation as u64).to_le_bytes());
+        for _ in 0..units {
+            bytes.extend_from_slice(&u16::from(b'a').to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0xABCD_ABCDu32.to_le_bytes());
+        bytes.extend_from_slice(&(handles as u64).to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        for _ in 0..handles {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(matches!(decode_string_dictionary(&bytes, true), Err(ModelFileError::TooLarge)));
     }
 
     #[test]

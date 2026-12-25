@@ -84,7 +84,11 @@ fn total(ev: &Evaluator<'_>, name: &str, args: &[BoundExpr], ctx: &mut Context, 
 
     let mut filters = date_table_filters(ev, &base, dates);
     if let Some(filter) = args.get(2) {
-        apply_filter_arg(ev, filter, &mut filters, ctx)?;
+        let previous_depth = ctx.calculate_depth;
+        ctx.calculate_depth = previous_depth.saturating_add(1);
+        let applied = apply_filter_arg(ev, filter, &mut filters, ctx);
+        ctx.calculate_depth = previous_depth;
+        applied?;
     }
     // The window only keeps dates that exist in the date column, exactly like DATESMTD/YTD; the
     // keys use the column's own values so an untyped date column still matches its rows.
@@ -141,7 +145,11 @@ fn balance(ev: &Evaluator<'_>, name: &str, args: &[BoundExpr], ctx: &mut Context
 
     let mut filters = date_table_filters(ev, &base, dates);
     if let Some(filter) = args.get(2) {
-        apply_filter_arg(ev, filter, &mut filters, ctx)?;
+        let previous_depth = ctx.calculate_depth;
+        ctx.calculate_depth = previous_depth.saturating_add(1);
+        let applied = apply_filter_arg(ev, filter, &mut filters, ctx);
+        ctx.calculate_depth = previous_depth;
+        applied?;
     }
     let keys = match filters.filters.get(&(dates.table, dates.column)) {
         Some(existing) => existing.intersection(&boundary_keys).cloned().collect(),
@@ -268,7 +276,14 @@ fn normalized(mut dates: Vec<f64>) -> Vec<f64> {
 /// `SUMMARIZE`/`SUMMARIZECOLUMNS` group must still see the group's scope (`ISINSCOPE`), so the scope
 /// is propagated rather than reset.
 fn nested_context(filters: FilterContext, ctx: &Context) -> Context {
-    Context { filters, rows: Vec::new(), vars: ctx.vars.clone(), grouping_scope: ctx.grouping_scope.clone() }
+    Context {
+        filters,
+        rows: Vec::new(),
+        vars: ctx.vars.clone(),
+        grouping_scope: ctx.grouping_scope.clone(),
+        hidden_apply: ctx.hidden_apply.clone(),
+        calculate_depth: ctx.calculate_depth.saturating_add(1),
+    }
 }
 
 /// Removes the filters the computed window replaces. A date dimension key replaces every filter on
@@ -372,6 +387,7 @@ fn apply_filter_arg(ev: &Evaluator<'_>, expr: &BoundExpr, filters: &mut FilterCo
                 .into_iter()
                 .filter(|candidate| keep(candidate))
                 .map(|candidate| ScalarKey::from(&candidate));
+            filters.remove_column(table, column)?;
             filters.set(table, column, keys);
             Ok(())
         }
@@ -384,7 +400,7 @@ fn apply_filter_arg(ev: &Evaluator<'_>, expr: &BoundExpr, filters: &mut FilterCo
                 Some(BoundExpr::Column { .. } | BoundExpr::UnqualifiedColumn { .. }) => {
                     for arg in args {
                         let (table, column) = column_reference(ev, arg)?;
-                        filters.filters.remove(&(table, column));
+                        filters.remove_column(table, column)?;
                     }
                 }
                 Some(BoundExpr::Table(table)) => filters.remove_table(*table),
@@ -396,13 +412,17 @@ fn apply_filter_arg(ev: &Evaluator<'_>, expr: &BoundExpr, filters: &mut FilterCo
             // KEEPFILTERS applies its inner filter and intersects it with what is already there.
             let inner = args.first().ok_or_else(|| EvalError::new("KEEPFILTERS needs a filter"))?;
             let mut applied = filters.clone();
+            applied.tuples.clear();
             apply_filter_arg(ev, inner, &mut applied, ctx)?;
             for (key, values) in applied.filters {
                 let merged = match filters.filters.get(&key) {
-                    Some(existing) => existing.intersection(&values).cloned().collect(),
+                    Some(existing) => crate::value::fold_intersect(existing, &values),
                     None => values,
                 };
                 filters.filters.insert(key, merged);
+            }
+            for (table, restrictions) in applied.tuples {
+                filters.tuples.entry(table).or_default().extend(restrictions);
             }
             Ok(())
         }
@@ -411,8 +431,29 @@ fn apply_filter_arg(ev: &Evaluator<'_>, expr: &BoundExpr, filters: &mut FilterCo
             let Some(index) = table.lineage else {
                 return Err(EvalError::new("a filter table needs a source table"));
             };
-            for (position, column) in table.columns.iter().enumerate() {
-                let Some(model_column) = ev.model().column_index(index, &column.name) else { continue };
+            let mut columns: Vec<(usize, usize)> = Vec::new();
+            for position in 0..table.columns.len() {
+                if let Some((model_table, model_column)) = super::super::support::column_model_identity(ev, &table, position)
+                    && model_table == index
+                {
+                    columns.push((position, model_column));
+                }
+            }
+            if columns.len() > 1 {
+                let mut tuples: BTreeSet<Vec<ScalarKey>> = BTreeSet::new();
+                for row in &table.rows {
+                    let tuple: Vec<ScalarKey> = columns
+                        .iter()
+                        .map(|(position, _)| {
+                            row.get(*position).map(|value| crate::value::folded_key(&ScalarKey::from(value))).unwrap_or(ScalarKey::Blank)
+                        })
+                        .collect();
+                    tuples.insert(tuple);
+                }
+                let constrained: Vec<usize> = columns.iter().map(|(_, model_column)| *model_column).collect();
+                filters.tuples.entry(index).or_default().push(crate::eval::RowFilter { columns: constrained, rows: tuples });
+            }
+            for (position, model_column) in columns {
                 let keys: BTreeSet<ScalarKey> = table.rows.iter().filter_map(|row| row.get(position)).map(ScalarKey::from).collect();
                 filters.set(index, model_column, keys);
             }
@@ -434,6 +475,8 @@ mod tests {
             rows: Vec::new(),
             vars: vec![Scalar::Integer(7)],
             grouping_scope: Some(vec![(0, 1), (0, 2)]),
+            hidden_apply: FilterContext::default(),
+            calculate_depth: 0,
         };
         let inner = nested_context(FilterContext::default(), &ctx);
         assert_eq!(inner.grouping_scope, Some(vec![(0, 1), (0, 2)]));
@@ -444,7 +487,14 @@ mod tests {
     #[test]
     fn nested_context_starts_outside_any_group() {
         // The same call outside a grouping has no scope to carry.
-        let ctx = Context { filters: FilterContext::default(), rows: Vec::new(), vars: Vec::new(), grouping_scope: None };
+        let ctx = Context {
+            filters: FilterContext::default(),
+            rows: Vec::new(),
+            vars: Vec::new(),
+            grouping_scope: None,
+            hidden_apply: FilterContext::default(),
+            calculate_depth: 0,
+        };
         assert_eq!(nested_context(FilterContext::default(), &ctx).grouping_scope, None);
     }
 }
