@@ -3443,6 +3443,7 @@ dependencies = [
  "gridcraft-parquet",
  "gridcraft-pdf",
  "gridcraft-python",
+ "gridcraft-vba",
  "gridcraft-xlsx",
  "image",
  "log",
@@ -3601,6 +3602,14 @@ dependencies = [
  "web-sys",
  "web-time",
  "zbus",
+]
+
+[[package]]
+name = "gridcraft-vba"
+version = "0.20.0"
+dependencies = [
+ "gridcraft-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

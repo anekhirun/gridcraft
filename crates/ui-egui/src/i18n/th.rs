@@ -1721,6 +1721,35 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "The code can't be longer: a Python cell holds {max} characters, counted as a PY formula." => {
             "โค้ดยาวกว่านี้ไม่ได้: เซลล์ Python เก็บได้ {max} อักขระ นับเป็นสูตร PY"
         }
+        "VBA Module Viewer" => "ตัวแสดงโมดูล VBA",
+        "VBA modules" => "โมดูล VBA",
+        "This workbook has no readable VBA project." => "สมุดงานนี้ไม่มีโครงการ VBA ที่อ่านได้",
+        "Standard module" => "โมดูลมาตรฐาน",
+        "Document/class module" => "โมดูลเอกสาร/คลาส",
+        "Source" => "ซอร์สโค้ด",
+        "Conversion helper" => "ตัวช่วยแปลงโค้ด",
+        "Best-effort conversion: review the generated code; VBA is never executed." => {
+            "การแปลงโค้ดเป็นแบบพยายามอย่างดีที่สุด: โปรดตรวจสอบโค้ดที่สร้างขึ้น VBA ไม่ถูกเรียกใช้งาน"
+        }
+        "Macro" => "มาโคร",
+        "Converted code" => "โค้ดที่แปลงแล้ว",
+        "Warnings" => "คำเตือน",
+        "No warnings." => "ไม่มีคำเตือน",
+        "View VBA Modules..." => "ดูโมดูล VBA...",
+        "Read-only: the VBA project is preserved unchanged when you save." => "อ่านอย่างเดียว: โครงการ VBA ถูกเก็บไว้ไม่เปลี่ยนแปลงเมื่อบันทึก",
+        "Source size: {bytes} bytes" => "ขนาดซอร์สโค้ด: {bytes} ไบต์",
+        "Python output is a starting point only; GridCraft Python cells cannot write other cells." => {
+            "เอาต์พุต Python เป็นแค่จุดเริ่มต้น เซลล์ Python ของ GridCraft ไม่สามารถเขียนเซลล์อื่นได้"
+        }
+        "Macro output lists supported GridCraft steps; unsupported VBA is noted as TODO." => {
+            "เอาต์พุตมาโครแสดงขั้นตอน GridCraft ที่รองรับ ส่วน VBA ที่ไม่รองรับจะบันทึกเป็น TODO"
+        }
+        "The VBA project could not be read: {message}" => "อ่านโครงการ VBA ไม่ได้: {message}",
+        "This workbook has no VBA project." => "สมุดงานนี้ไม่มีโครงการ VBA",
+        "This workbook also has a VBA project. GridCraft keeps it when you save but does not run it." => {
+            "สมุดงานนี้มีโครงการ VBA ด้วย GridCraft เก็บไว้เมื่อบันทึกแต่ไม่เรียกใช้งาน"
+        }
+        "There is no such VBA module." => "ไม่มีโมดูล VBA ชื่อนี้",
         _ => return None,
     })
 }

@@ -82,6 +82,29 @@ pub(crate) enum Command {
     /// otherwise, 2 when GridCraft has no sandbox for this kind of system.
     #[command(name = "python-check", after_help = EXIT_STATUS)]
     PythonCheck(PythonCheckArgs),
+    /// List VBA modules, show a module's source or convert it (read-only; never runs VBA)
+    ///
+    /// Reads `xl/vbaProject.bin` from an `.xlsm`/`.xltm` workbook with the read-only MS-OVBA
+    /// decoder. `--module NAME` prints that module's decoded source; add `--convert python` or
+    /// `--convert macro` for a best-effort conversion (review it; VBA is never executed). The
+    /// project is preserved unchanged when the workbook is saved.
+    #[command(after_help = EXIT_STATUS)]
+    Vba(VbaArgs),
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct VbaArgs {
+    /// The workbook (.xlsm or .xltm)
+    pub(crate) file: PathBuf,
+    /// Module name to show (or to convert with --convert)
+    #[arg(long, value_name = "NAME")]
+    pub(crate) module: Option<String>,
+    /// Convert the module: python or macro
+    #[arg(long, value_name = "TARGET", value_parser = clap::builder::PossibleValuesParser::new(["python", "macro"]))]
+    pub(crate) convert: Option<String>,
+    /// JSON alone on stdout
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(Args, Debug)]

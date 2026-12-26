@@ -20,6 +20,8 @@ pub mod policy;
 pub mod recorder;
 pub mod resolve;
 pub mod run;
+pub mod vba;
+pub mod vba_convert;
 
 /// The hidden-data key prefix of a stored macro (`macro_<n>`).
 const MACRO_KEY: &str = "macro_";

@@ -1180,6 +1180,7 @@ impl Dialog {
             }
             "journal" => Dialog::custom("journal", "Action Journal", json!({})),
             "macros" => crate::macro_ui::open_dialog(app, &params),
+            "vbaViewer" => crate::vba_ui::open(app, &params),
             "recordMacro" => return crate::macro_ui::open_record(app, &params),
             "macroEditor" => return crate::macro_editor::open(app, &params),
             "statistics" => {

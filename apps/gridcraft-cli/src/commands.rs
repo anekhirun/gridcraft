@@ -26,6 +26,7 @@ pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<i32, CliError> {
         Command::Check(a) => return check::run(&a, io),
         Command::SandboxCheck(a) => return sandbox_check::run(&a, io),
         Command::PythonCheck(a) => return crate::python_check::run(&a, io),
+        Command::Vba(a) => return crate::vba::run(&a, io).map(|()| 0),
     }
     .map(|()| 0)
 }
@@ -51,7 +52,7 @@ fn new_session() -> Session {
     s
 }
 
-fn open(io: &mut Io, path: &std::path::Path, region: Option<&'static Region>) -> Result<Session, CliError> {
+pub(crate) fn open(io: &mut Io, path: &std::path::Path, region: Option<&'static Region>) -> Result<Session, CliError> {
     let mut s = new_session();
     if let Some(region) = region {
         s.set_region_override(region);

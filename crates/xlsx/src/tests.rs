@@ -50,6 +50,7 @@ mod table_styles;
 mod tablefilter;
 mod tolerant;
 mod trendline_roundtrip;
+mod vba_preserve;
 mod x14_cf;
 mod xls_dv_tests;
 mod xls_style_tests;

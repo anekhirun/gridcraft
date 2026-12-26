@@ -48,6 +48,7 @@ mod tables;
 pub mod testing;
 mod theme;
 mod timeline;
+mod vba;
 mod write;
 mod xls;
 mod xlsb;
@@ -70,6 +71,7 @@ pub use pivot_model::{
     ModelPivotRelationship, ModelPivotScalar, ModelPivotSpec, ModelPivotTable, ModelPivotValue, attach_model_pivot, read_kept_model_pivots,
     read_model_pivots, write_model_pivot,
 };
+pub use vba::{MAX_VBA_STREAM_BYTES, MAX_VBA_STREAMS, vba_project_sha256, vba_project_streams};
 pub use xls::{read_xls, read_xls_with};
 pub use xlsb::read_xlsb;
 

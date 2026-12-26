@@ -12,6 +12,7 @@ mod error;
 mod python_check;
 mod sandbox_check;
 mod script;
+mod vba;
 
 use std::ffi::OsString;
 use std::io::Write;

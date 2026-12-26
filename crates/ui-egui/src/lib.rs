@@ -75,6 +75,7 @@ pub mod text_thai;
 pub mod theme;
 #[cfg(not(target_arch = "wasm32"))]
 mod updates_ui;
+pub mod vba_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod viewports;
 pub mod widgets;
