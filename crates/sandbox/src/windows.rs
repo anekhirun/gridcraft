@@ -33,11 +33,13 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ReleaseMutex,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 use crate::policy::Checked;
@@ -58,6 +60,31 @@ static NEXT_PROFILE: AtomicU64 = AtomicU64::new(0);
 
 pub fn support() -> Support {
     Support::Available("Job Objects and AppContainer with a restricted token (checked again at each launch)".into())
+}
+
+/// The working set of process `pid`, in bytes now, or `None` when it can't be read. Used by the
+/// Python worker's idle-memory watch; query access only, so it works for a confined child too.
+pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `OpenProcess` with query-limited access returns a handle or null; `pid` is the
+    // child's own id. Nothing is borrowed from the system.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: all-zero counters are a valid starting value (Windows checks `cb`).
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(u32::MAX);
+    // SAFETY: the handle was opened for query access, and `counters` is a valid, sized out
+    // parameter for the call.
+    let ok = unsafe { GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
+    // SAFETY: the handle is valid, owned here, and not used after this close.
+    unsafe {
+        CloseHandle(handle);
+    }
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
 /// Runs the launcher again as an ordinary child; the launcher itself is the trusted broker and

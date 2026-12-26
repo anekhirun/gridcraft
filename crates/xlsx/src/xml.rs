@@ -213,7 +213,7 @@ fn local(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
-fn start_el(e: &BytesStart<'_>) -> El {
+pub(crate) fn start_el(e: &BytesStart<'_>) -> El {
     let mut el = El { name: local(e.name().as_ref()), ..Default::default() };
     for a in e.attributes().with_checks(false).flatten() {
         let key = a.key.as_ref();
@@ -737,9 +737,10 @@ fn stream<R: BufRead>(
 // ---------------------------------------------------------------- writing helpers
 
 // XML escaping and SpreadsheetML strings are shared; phonetic/model mapping stays here.
-pub use craft_xml::{esc, esc_attr};
+pub(crate) use craft_xml::is_xml_char;
 #[cfg(test)]
-use craft_xml::{is_xml_char, push_esc};
+use craft_xml::push_esc;
+pub use craft_xml::{esc, esc_attr};
 
 /// Appends `n` in decimal.
 pub fn push_u64(o: &mut String, mut n: u64) {

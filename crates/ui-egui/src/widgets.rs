@@ -681,14 +681,55 @@ pub fn toast(app: &mut SheetApp, ctx: &egui::Context) {
 /// optional action button and a dismiss ✕. Returns nothing; dismissing clears `app.notice`.
 pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
     let Some(notice) = app.notice.clone() else { return };
+    let button = notice.action.as_ref().map(|(label, _)| label.as_str());
+    let (clicked, dismiss) = message_bar(ui, "notice_bar", notice.kind, &notice.text, button);
+    if clicked && let Some((_, dialog)) = &notice.action {
+        app.open_dialog(dialog, serde_json::json!({}));
+    }
+    if dismiss {
+        app.notice = None;
+    }
+}
+
+/// A message bar under the ribbon: an icon, the text (which wraps in a narrow window, ahead of the
+/// buttons), an optional button and a dismiss button. Returns whether each was clicked.
+pub(crate) fn message_bar(ui: &mut Ui, id: &'static str, kind: crate::NoticeKind, text: &str, button: Option<&str>) -> (bool, bool) {
     let t = Tokens::get(ui.ctx());
-    let (bg, border) = match notice.kind {
+    let mut clicked = false;
+    let mut dismiss = false;
+    bar(ui, id, kind, text, |ui| {
+        if icon_button(ui, Icon::Close, t.text_dim, "Dismiss", vec2(20.0, 20.0)).clicked() {
+            dismiss = true;
+        }
+        if let Some(label) = button
+            && ui.button(egui::RichText::new(label).font(theme::ui_font(12.5))).clicked()
+        {
+            clicked = true;
+        }
+    });
+    (clicked, dismiss)
+}
+
+/// A message bar with two buttons and no way to dismiss it, for what stays until it is answered.
+/// Returns whether each was clicked.
+pub(crate) fn choice_bar(ui: &mut Ui, id: &'static str, kind: crate::NoticeKind, text: &str, first: &str, second: &str) -> (bool, bool) {
+    let mut clicked = (false, false);
+    bar(ui, id, kind, text, |ui| {
+        let button = |ui: &mut Ui, label: &str| ui.button(egui::RichText::new(label).font(theme::ui_font(12.5))).clicked();
+        clicked.1 = button(ui, second);
+        clicked.0 = button(ui, first);
+    });
+    clicked
+}
+
+/// The bar itself; `buttons` adds its buttons from the right.
+fn bar(ui: &mut Ui, id: &'static str, kind: crate::NoticeKind, text: &str, buttons: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    let (bg, border) = match kind {
         crate::NoticeKind::Warning => (t.notice_warn_bg, t.notice_warn_border),
         crate::NoticeKind::Info => (t.notice_info_bg, t.notice_info_border),
     };
-    let mut dismiss = false;
-    let mut action: Option<(String, String)> = None;
-    egui::Panel::top("notice_bar").frame(egui::Frame::NONE.fill(bg).inner_margin(egui::Margin::symmetric(12, 4))).show(ui, |ui| {
+    egui::Panel::top(id).frame(egui::Frame::NONE.fill(bg).inner_margin(egui::Margin::symmetric(12, 4))).show(ui, |ui| {
         // A long warning scrolls inside the bar rather than taking over the window.
         let max_text_height = (ui.ctx().viewport_rect().height() * 0.2).clamp(48.0, 120.0);
         // Bottom border as a 1px strip spanning the bar.
@@ -702,7 +743,7 @@ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
                 icons::paint(
                     ui.painter(),
                     r,
-                    match notice.kind {
+                    match kind {
                         crate::NoticeKind::Warning => Icon::Lock,
                         crate::NoticeKind::Info => Icon::Note,
                     },
@@ -712,28 +753,15 @@ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
                 // `Sides` centres its children, so the scroll area sits in a top-down layout to shrink to its text.
                 ui.vertical(|ui| {
                     egui::ScrollArea::vertical().max_height(max_text_height).min_scrolled_height(max_text_height).show(ui, |ui| {
-                        ui.label(egui::RichText::new(&notice.text).font(theme::ui_font(12.5)).color(t.text));
+                        ui.label(egui::RichText::new(text).font(theme::ui_font(12.5)).color(t.text));
                     });
                 });
             },
             |ui| {
-                if icon_button(ui, Icon::Close, t.text_dim, "Dismiss", vec2(20.0, 20.0)).clicked() {
-                    dismiss = true;
-                }
-                if let Some((label, dialog)) = &notice.action
-                    && ui.button(egui::RichText::new(label).font(theme::ui_font(12.5))).clicked()
-                {
-                    action = Some((label.clone(), dialog.clone()));
-                }
+                buttons(ui);
             },
         );
     });
-    if let Some((_, dialog)) = action {
-        app.open_dialog(&dialog, serde_json::json!({}));
-    }
-    if dismiss {
-        app.notice = None;
-    }
 }
 
 #[cfg(test)]

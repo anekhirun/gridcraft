@@ -363,6 +363,7 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
             && sh.value_ref(*c).is_none_or(|v| v.is_empty())
             && sh.style_id(*c) == StyleId::DEFAULT
             && (sh.tables.is_empty() || sh.table_at(*c).is_none())
+            && sh.cell(*c).and_then(|x| x.py.as_deref()).and_then(gridcraft_model::PyCode::image).is_none()
     };
     let looks: Vec<(CellRef, Look)> = cells
         .iter()
@@ -374,6 +375,7 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
                 || l.cf.is_some()
                 || by_start.contains_key(c)
                 || !sh.value(*c).is_empty()
+                || sh.cell(*c).and_then(|x| x.py.as_deref()).and_then(gridcraft_model::PyCode::image).is_some()
                 || l.style.borders != Borders::default()
                 || l.style.num_fmt.as_str() == "checkbox"
         })
@@ -437,11 +439,16 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
+        let py_image = sh.cell(*c).and_then(|x| x.py.as_deref()).and_then(gridcraft_model::PyCode::image);
         if let Some(picture) = sh.cell_pictures.get(c) {
             // Draft omits the picture. The check stays inside this branch so that the cell's #VALUE!
             // fallback does not print as text in its place.
             if !sh.print.draft {
                 draw_cell_picture(pg, pics, (b.si, *c), &picture.data, (b.text_x(x, w), y, w, h), b.k);
+            }
+        } else if let Some(image) = py_image {
+            if !sh.print.draft {
+                draw_cell_picture(pg, pics, (b.si, *c), &image.picture.data, (b.text_x(x, w), y, w, h), b.k);
             }
         } else if let Some(on) = checkbox_state(l, &sh.value(*c)) {
             draw_checkbox(pg, (b.text_x(x, w), y, w, h), b.k, on);

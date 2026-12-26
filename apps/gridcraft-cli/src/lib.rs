@@ -9,6 +9,7 @@ mod check;
 mod commands;
 mod dax;
 mod error;
+mod python_check;
 mod sandbox_check;
 mod script;
 

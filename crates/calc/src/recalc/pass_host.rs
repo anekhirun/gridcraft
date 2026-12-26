@@ -936,6 +936,9 @@ impl PassHost<'_> {
             }
             _ => v,
         };
+        // Waiting for a new result: the cell says so, and its spill stays laid out until then.
+        let busy = self.wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.py.as_ref()).is_some_and(|p| p.busy);
+        let v = if busy { Value::Error(CellError::Busy) } else { v };
         if !kept_spill && self.spills.remove(&k).is_some() {
             self.spill_index.remove(k);
             self.spill_removed();

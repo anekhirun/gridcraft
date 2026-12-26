@@ -23,6 +23,13 @@ fn blank() -> Session {
     s
 }
 
+/// The active cell is a Python cell, so the Python tab is up.
+fn python_cell() -> Session {
+    let mut s = blank();
+    s.execute("python.set", serde_json::json!({"cell": "A1", "code": "1"})).unwrap();
+    s
+}
+
 fn key_event(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
     Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
 }
@@ -92,6 +99,13 @@ fn keytip_m_() {
     let mut h = harness(blank());
     sequence(&mut h, "M", false);
     assert_eq!(h.state().ui.ribbon_tab, "Formulas", "M must switch to the Formulas tab");
+}
+
+#[test]
+fn keytip_y_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "Y", false);
+    assert_eq!(h.state().ui.ribbon_tab, "Python", "Y must switch to the Python tab");
 }
 
 #[test]
@@ -1372,10 +1386,7 @@ fn keytip_nsp_() {
 fn keytip_nst_() {
     let mut h = harness(blank());
     sequence(&mut h, "NST", false);
-    assert!(h.state().dialog.is_none(), "NST must not open a dialog");
-    assert!(h.state().message.is_none(), "NST must not open a message box");
-    assert!(h.state().toast.is_none(), "NST must not raise a toast");
-    assert!(h.state().session.journal.is_empty(), "NST must not journal");
+    assert!(h.state().message.is_some() || h.state().toast.is_some(), "NST must invoke insert.timeline and surface its missing-params error");
 }
 
 #[test]
@@ -1908,6 +1919,168 @@ fn keytip_mxp_() {
 }
 
 #[test]
+fn keytip_my_() {
+    let mut h = harness(blank());
+    sequence(&mut h, "MY", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "MY must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_mzr_() {
+    let mut h = harness(blank());
+    sequence(&mut h, "MZR", false);
+    assert!(h.state().message.is_some() || h.state().toast.is_some(), "MZR must invoke python.reset and surface its missing-params error");
+}
+
+#[test]
+fn keytip_mzi_() {
+    let mut h = harness(blank());
+    sequence(&mut h, "MZI", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "MZI must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_mzd_() {
+    let mut h = harness(blank());
+    sequence(&mut h, "MZD", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "MZD must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_ya_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YA", false);
+    assert!(h.state().message.is_some() || h.state().toast.is_some(), "YA must invoke python.runAll and surface its missing-params error");
+}
+
+#[test]
+fn keytip_yb_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YB", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YB must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yc_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YC", false);
+    assert!(h.state().message.is_some() || h.state().toast.is_some(), "YC must invoke python.run and surface its missing-params error");
+}
+
+#[test]
+fn keytip_ye_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YE", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YE must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yi_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YI", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YI must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yk_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YK", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YK must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yl_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YL", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YL must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_ym_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YM", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YM must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yn_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YN", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YN must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yo_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YO", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YO must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yp_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YP", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YP must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yr_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YR", false);
+    assert!(h.state().message.is_some() || h.state().toast.is_some(), "YR must invoke python.reset and surface its missing-params error");
+}
+
+#[test]
+fn keytip_ys_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YS", false);
+    assert!(h.state().session.journal.iter().any(|(id, _)| id == "python.stop"), "YS must journal python.stop");
+}
+
+#[test]
+fn keytip_yt_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YT", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YT must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yv_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YV", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YV must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yw_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YW", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "YW must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_yx_() {
+    let mut h = harness(python_cell());
+    sequence(&mut h, "YX", false);
+    assert!(h.state().session.journal.iter().any(|(id, _)| id == "python.clearRunLog"), "YX must journal python.clearRunLog");
+}
+
+#[test]
 fn keytip_ab_() {
     let mut h = harness(blank());
     sequence(&mut h, "AB", false);
@@ -2107,10 +2280,7 @@ fn keytip_apnc_() {
 fn keytip_apnd_() {
     let mut h = harness(blank());
     sequence(&mut h, "APND", false);
-    assert!(h.state().dialog.is_none(), "APND must not open a dialog");
-    assert!(h.state().message.is_none(), "APND must not open a message box");
-    assert!(h.state().toast.is_none(), "APND must not raise a toast");
-    assert!(h.state().session.journal.is_empty(), "APND must not journal");
+    assert!(h.state().session.journal.iter().any(|(id, _)| id == "data.fromDatabase"), "APND must journal data.fromDatabase");
 }
 
 #[test]
@@ -2127,7 +2297,7 @@ fn keytip_apne_() {
 fn keytip_apng_() {
     let mut h = harness(blank());
     sequence(&mut h, "APNG", false);
-    assert!(h.state().session.journal.iter().any(|(id, _)| id == "data.getData"), "APNG must journal data.getData");
+    assert!(h.state().message.is_some() || h.state().toast.is_some(), "APNG must invoke data.getData and surface its missing-params error");
 }
 
 #[test]
@@ -3096,7 +3266,7 @@ fn keytip_q_() {
 
 #[test]
 fn generated_test_count_matches_the_table() {
-    const EXPECTED: usize = 414;
+    const EXPECTED: usize = 436;
     assert_eq!(gridcraft_ui_egui::keytips::keytip_table::SEQUENCES.len(), EXPECTED);
 }
 

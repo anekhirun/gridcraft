@@ -1475,6 +1475,18 @@ pub fn evaluate(wb: &Workbook, sheet: usize, at: CellRef, formula: &str) -> Valu
     evaluate_expr(wb, sheet, at, &expr)
 }
 
+/// What a reference expression names as seen from `at`: its areas, or a value when it names none
+/// (a defined name that holds a constant). Names and tables resolve as they do in a formula.
+pub fn evaluate_reference(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr) -> crate::eval::Ev {
+    let graph = Graph::default();
+    let in_pass = HashSet::default();
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let mut host = PassHost::new(wb, &graph, &in_pass, &mut rng, now_serial());
+    host.one_shot = true;
+    let mut ev = Evaluator::new(&mut host, sheet, at);
+    ev.eval(expr)
+}
+
 pub fn evaluate_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr) -> Value {
     evaluate_expr_at(wb, sheet, at, expr, true)
 }
@@ -2499,7 +2511,13 @@ pub(crate) mod tests {
             sh.cells.set(anchor, Cell::formula(Formula::new("=SEQUENCE(1)")));
             let mut py = Cell::value(Value::Number(1.0));
             py.py = Some(std::sync::Arc::new(PyCode {
-                output: Some(PyOutput { value: Value::Number(9.0), type_name: "int".into(), preview: String::new(), convertible: true }),
+                output: Some(PyOutput {
+                    value: Value::Number(9.0),
+                    type_name: "int".into(),
+                    preview: String::new(),
+                    convertible: true,
+                    ..Default::default()
+                }),
                 ..PyCode::new("9")
             }));
             sh.cells.set(CellRef::new(0, 25), py);
@@ -2832,7 +2850,13 @@ pub(crate) mod tests {
             let sh = wb.sheet_mut(0).unwrap();
             let mut py = Cell::value(Value::Number(1.0));
             py.py = Some(std::sync::Arc::new(PyCode {
-                output: Some(PyOutput { value: Value::Number(9.0), type_name: "int".into(), preview: String::new(), convertible: true }),
+                output: Some(PyOutput {
+                    value: Value::Number(9.0),
+                    type_name: "int".into(),
+                    preview: String::new(),
+                    convertible: true,
+                    ..Default::default()
+                }),
                 ..PyCode::new("9")
             }));
             sh.cells.set(CellRef::parse("A1").unwrap(), py);

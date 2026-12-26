@@ -25,6 +25,7 @@ pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<i32, CliError> {
         Command::Send(a) => send(&a, io),
         Command::Check(a) => return check::run(&a, io),
         Command::SandboxCheck(a) => return sandbox_check::run(&a, io),
+        Command::PythonCheck(a) => return crate::python_check::run(&a, io),
     }
     .map(|()| 0)
 }

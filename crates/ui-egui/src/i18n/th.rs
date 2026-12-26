@@ -1440,6 +1440,287 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Restore" => "กู้คืน",
         "Discard" => "ทิ้ง",
         "Open and Repair…" => "เปิดและซ่อมแซม…",
+        "Python|Off" => "ปิด",
+        "Python|Not Set Up" => "ยังไม่ได้ตั้งค่า",
+        "Python|Ready" => "พร้อม",
+        "Python|Running" => "กำลังทำงาน",
+        "Python|Blocked" => "ถูกบล็อก",
+        "Enable Python in cells" => "เปิดใช้ Python ในเซลล์",
+        "Waiting for Python cells to finish before saving..." => "กำลังรอเซลล์ Python ทำงานเสร็จก่อนบันทึก...",
+        "Save Now" => "บันทึกตอนนี้",
+        "The workbook was saved, but these Python cells weren't finished, so the file has their last results, if they had any: {cells}" => {
+            "บันทึกสมุดงานแล้ว แต่เซลล์ Python เหล่านี้ยังทำงานไม่เสร็จ ไฟล์จึงมีผลล่าสุด (ถ้ามี): {cells}"
+        }
+        "{cells} and {count} more" => "{cells} และอีก {count} รายการ",
+        "{version}, too old: Python cells need 3.11 or newer" => "{version} เก่าเกินไป: เซลล์ Python ต้องใช้ 3.11 ขึ้นไป",
+        "Looking for Python…" => "กำลังค้นหา Python…",
+        "Copied to the clipboard." => "คัดลอกไปยังคลิปบอร์ดแล้ว",
+        "This workbook has Python code. Enable it to run its cells; until then they keep the values saved in the file." => {
+            "สมุดงานนี้มีโค้ด Python เปิดใช้เพื่อรันเซลล์ จนกว่าจะเปิด เซลล์จะเก็บค่าที่บันทึกไว้ในไฟล์"
+        }
+        "Enable" => "เปิดใช้",
+        "Python: running {cell}, {seconds} s" => "Python: กำลังรัน {cell}, {seconds} วินาที",
+        "Python: {state}" => "Python: {state}",
+        "Open the Python environment" => "เปิดสภาพแวดล้อม Python",
+        "Nothing on this system: Python doesn't run here" => "ไม่มีบนระบบนี้: Python ไม่ทำงานที่นี่",
+        "GridCraft starts Python with an empty environment" => "GridCraft เริ่ม Python ด้วยสภาพแวดล้อมว่าง",
+        "macOS sandbox profile" => "โปรไฟล์แซนด์บ็อกซ์ macOS",
+        "Linux Landlock" => "Linux Landlock",
+        "Linux seccomp filter" => "ตัวกรอง Linux seccomp",
+        "Open Python Settings" => "เปิดการตั้งค่า Python",
+        "Choose Interpreter" => "เลือกตัวแปลภาษา",
+        "Copy Install Command" => "คัดลอกคำสั่งติดตั้ง",
+        "Run Again" => "รันอีกครั้ง",
+        "Reset" => "รีเซ็ต",
+        "Python Environment" => "สภาพแวดล้อม Python",
+        "Python Packages" => "แพ็กเกจ Python",
+        "Python Problems" => "ปัญหา Python",
+        "Python Run Log" => "บันทึกการรัน Python",
+        "What Python Can Do" => "สิ่งที่ Python ทำได้",
+        "GridCraft is checking Python." => "GridCraft กำลังตรวจสอบ Python",
+        "Check Again" => "ตรวจสอบอีกครั้ง",
+        "Interpreter" => "ตัวแปลภาษา",
+        "Chosen by you:" => "คุณเลือกเอง:",
+        "Automatic found:" => "ระบบพบอัตโนมัติ:",
+        "What runs:" => "สิ่งที่รัน:",
+        "None found yet." => "ยังไม่พบ",
+        "Sandbox" => "แซนด์บ็อกซ์",
+        "Package folders" => "โฟลเดอร์แพ็กเกจ",
+        "What Python can read" => "สิ่งที่ Python อ่านได้",
+        "uv manages Python versions and packages. To get it, run:" => "uv จัดการเวอร์ชันและแพ็กเกจ Python หากต้องการติดตั้ง ให้รัน:",
+        "Reading files outside Python: blocked" => "การอ่านไฟล์นอก Python: ถูกบล็อก",
+        "Writing files: blocked" => "การเขียนไฟล์: ถูกบล็อก",
+        "Using the network: blocked" => "การใช้เครือข่าย: ถูกบล็อก",
+        "Starting other programs: blocked" => "การเริ่มโปรแกรมอื่น: ถูกบล็อก",
+        "Each time Python starts, GridCraft tries each of these first, and doesn't run Python unless every one is refused." => {
+            "ทุกครั้งที่ Python เริ่ม GridCraft จะลองแต่ละรายการก่อน และจะไม่รัน Python เว้นแต่ทุกอย่างถูกปฏิเสธ"
+        }
+        "Install a package with uv. GridCraft only copies the command; you run it in a terminal, then choose Check Again." => {
+            "ติดตั้งแพ็กเกจด้วย uv GridCraft คัดลอกเฉพาะคำสั่ง คุณต้องรันในเทอร์มินัล แล้วเลือกตรวจสอบอีกครั้ง"
+        }
+        "Package name" => "ชื่อแพ็กเกจ",
+        "Other package managers" => "ตัวจัดการแพ็กเกจอื่น",
+        "For people who manage Python another way: choose any interpreter by path in File › Options › Python. With pip:" => {
+            "สำหรับผู้จัดการ Python ด้วยวิธีอื่น: เลือกตัวแปลภาษาใดก็ได้ตามพาธใน ไฟล์ › ตัวเลือก › Python ด้วย pip:"
+        }
+        "Packages: {count}" => "แพ็กเกจ: {count}",
+        "No problems." => "ไม่มีปัญหา",
+        "No runs yet." => "ยังไม่มีการรัน",
+        "Go To Cell" => "ไปยังเซลล์",
+        "This run printed nothing." => "การรันนี้ไม่ได้พิมพ์อะไร",
+        "Python cells can" => "เซลล์ Python ทำได้",
+        "Read cells through xl()" => "อ่านเซลล์ผ่าน xl()",
+        "GridCraft sends only the cells that xl() names" => "GridCraft ส่งเฉพาะเซลล์ที่ xl() ระบุ",
+        "Import installed packages" => "นำเข้าแพ็กเกจที่ติดตั้งแล้ว",
+        "The sandbox lets Python read its own installation" => "แซนด์บ็อกซ์อนุญาตให้ Python อ่านการติดตั้งของตัวเอง",
+        "Compute" => "คำนวณ",
+        "Within the time and memory limits in File › Options › Python" => "ภายในขีดจำกัดเวลาและหน่วยความจำใน ไฟล์ › ตัวเลือก › Python",
+        "Printed output is kept in the Run Log" => "ผลลัพธ์ที่พิมพ์ถูกเก็บในบันทึกการรัน",
+        "Use threads" => "ใช้เธรด",
+        "Threads stay inside the one Python process" => "เธรดอยู่ในโปรเซส Python เดียว",
+        "Python cells cannot" => "เซลล์ Python ไม่สามารถ",
+        "Read your files" => "อ่านไฟล์ของคุณ",
+        "Write files" => "เขียนไฟล์",
+        "Use the network" => "ใช้เครือข่าย",
+        "Start programs" => "เริ่มโปรแกรม",
+        "See environment variables" => "เห็นตัวแปรสภาพแวดล้อม",
+        "Open windows" => "เปิดหน้าต่าง",
+        "Draw plots. The data goes to a sheet and a chart is built from it." => "วาดกราฟ ข้อมูลจะไปยังแผ่นงานและสร้างแผนภูมิจากข้อมูลนั้น",
+        "Run this workbook's Python cells" => "รันเซลล์ Python ของสมุดงานนี้",
+        "Off by default. Only you can turn this on, here: no file, macro or agent can. A workbook opened from a file also needs its own Enable." => {
+            "ปิดเป็นค่าเริ่มต้น มีแต่คุณเท่านั้นที่เปิดได้ที่นี่: ไฟล์ มาโคร หรือเอเจนต์เปิดไม่ได้ สมุดงานที่เปิดจากไฟล์ก็ต้องเปิดใช้เองด้วย"
+        }
+        "Limits" => "ขีดจำกัด",
+        "While Python is off, GridCraft starts nothing, so it can't yet say which version it would use." => {
+            "ขณะ Python ปิด GridCraft ไม่เริ่มอะไร จึงยังบอกไม่ได้ว่าจะใช้เวอร์ชันใด"
+        }
+        "Automatic would try first:" => "โหมดอัตโนมัติจะลองก่อน:",
+        "Set up Python with uv" => "ตั้งค่า Python ด้วย uv",
+        "Run these in a terminal, in order. GridCraft looks in this environment first, so there is nothing more to choose. It only copies the commands; it never runs them." => {
+            "รันคำสั่งเหล่านี้ในเทอร์มินัลตามลำดับ GridCraft จะดูสภาพแวดล้อมนี้ก่อน จึงไม่ต้องเลือกเพิ่ม มันคัดลอกเฉพาะคำสั่งและไม่รันให้"
+        }
+        "Any Python 3.11 or newer can be chosen by path with Browse…. To add packages to it with pip:" => {
+            "เลือก Python 3.11 หรือใหม่กว่าตามพาธได้ด้วย เรียกดู… หากต้องการเพิ่มแพ็กเกจด้วย pip:"
+        }
+        "Time limit for one cell" => "ขีดจำกัดเวลาสำหรับหนึ่งเซลล์",
+        " seconds" => " วินาที",
+        "Memory limit" => "ขีดจำกัดหน่วยความจำ",
+        " MB" => " MB",
+        "At a limit Python is restarted and its variables are cleared; the next run starts fresh." => {
+            "เมื่อถึงขีดจำกัด Python จะรีสตาร์ตและล้างตัวแปร การรันครั้งถัดไปจะเริ่มใหม่"
+        }
+        "On macOS the memory limit is a check twice a second, not a hard cap." => "บน macOS ขีดจำกัดหน่วยความจำเป็นการตรวจสองครั้งต่อวินาที ไม่ใช่ขีดจำกัดตายตัว",
+        "Editor" => "ตัวแก้ไข",
+        "Initialization" => "การเริ่มต้น",
+        "The code that runs before this workbook's Python cells" => "โค้ดที่รันก่อนเซลล์ Python ของสมุดงานนี้",
+        "Open Initialization" => "เปิดการเริ่มต้น",
+        "The initialization code has unsaved changes." => "โค้ดเริ่มต้นมีการเปลี่ยนแปลงที่ยังไม่บันทึก",
+        "The initialization code of {workbook} has unsaved changes." => "โค้ดเริ่มต้นของ {workbook} มีการเปลี่ยนแปลงที่ยังไม่บันทึก",
+        "The code can't be longer: initialization code holds {max} characters." => "โค้ดยาวกว่านี้ไม่ได้: โค้ดเริ่มต้นเก็บได้ {max} อักขระ",
+        "The initialization code changed while it was open in the editor. Copy your code, or close the editor and open it again." => {
+            "โค้ดเริ่มต้นเปลี่ยนไปขณะเปิดในตัวแก้ไข คัดลอกโค้ดของคุณ หรือปิดตัวแก้ไขแล้วเปิดใหม่อีกครั้ง"
+        }
+        "The initialization code changed while it was open in the editor, so your code was not applied. Copy it, or close the editor and open it again." => {
+            "โค้ดเริ่มต้นเปลี่ยนไปขณะเปิดในตัวแก้ไข โค้ดของคุณจึงไม่ได้ถูกใช้ คัดลอกไว้ หรือปิดตัวแก้ไขแล้วเปิดใหม่อีกครั้ง"
+        }
+        "The initialization code uses a package this Python doesn't have. GridCraft skipped the lines that need it and ran the rest." => {
+            "โค้ดเริ่มต้นใช้แพ็กเกจที่ Python นี้ไม่มี GridCraft ข้ามบรรทัดที่ต้องใช้และรันส่วนที่เหลือ"
+        }
+        "Select a Python cell first." => "เลือกเซลล์ Python ก่อน",
+        "Output As" => "ผลลัพธ์เป็น",
+        "Run\nCell" => "รัน\nเซลล์",
+        "Run the selected Python cell" => "รันเซลล์ Python ที่เลือก",
+        "Run\nAll" => "รัน\nทั้งหมด",
+        "Run every Python cell in the workbook, in order" => "รันทุกเซลล์ Python ในสมุดงานตามลำดับ",
+        "Nothing is running." => "ไม่มีอะไรกำลังรัน",
+        "Stop the running cell" => "หยุดเซลล์ที่กำลังรัน",
+        "Clear Python's variables and run every cell again" => "ล้างตัวแปร Python และรันทุกเซลล์อีกครั้ง",
+        "Python Calculation" => "การคำนวณ Python",
+        "When this workbook's Python cells run" => "เมื่อเซลล์ Python ของสมุดงานนี้รัน",
+        "A Python cell is running." => "มีเซลล์ Python กำลังรัน",
+        "Python is ready." => "Python พร้อมแล้ว",
+        "Which Python runs cells" => "Python ใดรันเซลล์",
+        "Packages" => "แพ็กเกจ",
+        "What this Python has installed" => "สิ่งที่ Python นี้ติดตั้งไว้",
+        "Check Sandbox" => "ตรวจสอบแซนด์บ็อกซ์",
+        "Check Python and the sandbox again, and show the report" => "ตรวจสอบ Python และแซนด์บ็อกซ์อีกครั้ง แล้วแสดงรายงาน",
+        "What Python\nCan Do" => "สิ่งที่ Python\nทำได้",
+        "What Python cells can and can't do here" => "สิ่งที่เซลล์ Python ทำได้และทำไม่ได้ที่นี่",
+        "This Workbook: Enabled" => "สมุดงานนี้: เปิดใช้",
+        "This Workbook: Disabled" => "สมุดงานนี้: ปิดใช้",
+        "Only a person can change this." => "มีแต่บุคคลเท่านั้นที่เปลี่ยนได้",
+        "Run Log" => "บันทึกการรัน",
+        "Each run's cell, time and printed output" => "เซลล์ เวลา และผลลัพธ์ที่พิมพ์ของแต่ละการรัน",
+        "Clear the Run Log" => "ล้างบันทึกการรัน",
+        "Problems" => "ปัญหา",
+        "Every Python cell with something to say" => "ทุกเซลล์ Python ที่มีเรื่องแจ้ง",
+        "Diagnostics" => "การวินิจฉัย",
+        "uv environment" => "สภาพแวดล้อม uv",
+        "uv Python" => "uv Python",
+        "virtual environment" => "สภาพแวดล้อมเสมือน",
+        "conda environment" => "สภาพแวดล้อม conda",
+        "system" => "ระบบ",
+        "Python cells need a sandbox, and GridCraft has none for this system." => "เซลล์ Python ต้องใช้แซนด์บ็อกซ์ และ GridCraft ไม่มีสำหรับระบบนี้",
+        "The sandbox didn't hold when GridCraft checked it, so Python won't run." => "แซนด์บ็อกซ์ไม่คงอยู่เมื่อ GridCraft ตรวจสอบ Python จึงไม่รัน",
+        "Python is off. Turn it on in Settings to run Python cells." => "Python ปิดอยู่ เปิดในการตั้งค่าเพื่อรันเซลล์ Python",
+        "GridCraft can't find Python 3.11 or newer. Set one up with uv, or choose one." => {
+            "GridCraft หา Python 3.11 หรือใหม่กว่าไม่พบ ตั้งค่าด้วย uv หรือเลือกตัวหนึ่ง"
+        }
+        "This Python is too old: Python cells need 3.11 or newer." => "Python นี้เก่าเกินไป: เซลล์ Python ต้องใช้ 3.11 ขึ้นไป",
+        "This is Apple's placeholder for Python, which GridCraft doesn't use. Set up Python with uv, or choose another." => {
+            "นี่เป็นตัวแทน Python ของ Apple ซึ่ง GridCraft ไม่ใช้ ตั้งค่า Python ด้วย uv หรือเลือกตัวอื่น"
+        }
+        "GridCraft couldn't work out what this Python needs to run." => "GridCraft ตรวจไม่ได้ว่า Python นี้ต้องใช้อะไรในการรัน",
+        "Python didn't start." => "Python ไม่ได้เริ่ม",
+        "Python isn't on for this workbook, so its cells keep the values saved in the file." => "Python ไม่ได้เปิดสำหรับสมุดงานนี้ เซลล์จึงเก็บค่าที่บันทึกไว้ในไฟล์",
+        "This session doesn't run Python: cells keep the values saved in the file." => "เซสชันนี้ไม่รัน Python: เซลล์เก็บค่าที่บันทึกไว้ในไฟล์",
+        "This workbook imports packages this Python doesn't have." => "สมุดงานนี้นำเข้าแพ็กเกจที่ Python นี้ไม่มี",
+        "pandas isn't installed in this Python, so ranges come back as lists of rows." => "pandas ไม่ได้ติดตั้งใน Python นี้ ช่วงข้อมูลจึงกลับมาเป็นรายการแถว",
+        "The initialization code failed, so Python cells can't run." => "โค้ดเริ่มต้นล้มเหลว เซลล์ Python จึงรันไม่ได้",
+        "This code isn't valid Python." => "โค้ดนี้ไม่ใช่ Python ที่ถูกต้อง",
+        "The code raised an error." => "โค้ดทำให้เกิดข้อผิดพลาด",
+        "The code uses a name that isn't defined." => "โค้ดใช้ชื่อที่ไม่ได้กำหนด",
+        "This name is defined in a later cell. Python cells run in row order, sheet by sheet." => {
+            "ชื่อนี้กำหนดไว้ในเซลล์ถัดไป เซลล์ Python รันตามลำดับแถวทีละแผ่นงาน"
+        }
+        "This Python doesn't have that package." => "Python นี้ไม่มีแพ็กเกจนั้น",
+        "This package needs a library outside what the sandbox lets Python read." => "แพ็กเกจนี้ต้องใช้ไลบรารีที่อยู่นอกสิ่งที่แซนด์บ็อกซ์ให้ Python อ่าน",
+        "Python cells can't read or write files on your computer. Put the data on a sheet and read it with xl()." => {
+            "เซลล์ Python อ่านหรือเขียนไฟล์ในคอมพิวเตอร์ไม่ได้ ใส่ข้อมูลในแผ่นงานแล้วอ่านด้วย xl()"
+        }
+        "Python cells can't use the network. Put the data on a sheet and read it with xl()." => {
+            "เซลล์ Python ใช้เครือข่ายไม่ได้ ใส่ข้อมูลในแผ่นงานแล้วอ่านด้วย xl()"
+        }
+        "Python cells can't start other programs or processes." => "เซลล์ Python เริ่มโปรแกรมหรือโปรเซสอื่นไม่ได้",
+        "This picture is too large to draw. Make figsize or dpi smaller." => "ภาพนี้ใหญ่เกินกว่าจะวาด ลด figsize หรือ dpi",
+        "The picture appears in the cell by itself. Python cells can't write files, so this line would fail." => {
+            "ภาพจะปรากฏในเซลล์เอง เซลล์ Python เขียนไฟล์ไม่ได้ บรรทัดนี้จึงจะล้มเหลว"
+        }
+        "This package draws in a web browser, which Python cells can't open. Use matplotlib or seaborn." => {
+            "แพ็กเกจนี้วาดในเว็บเบราว์เซอร์ ซึ่งเซลล์ Python เปิดไม่ได้ ใช้ matplotlib หรือ seaborn"
+        }
+        "Python Output" => "เอาต์พุต Python",
+        "Display Plot over Cells" => "แสดงกราฟทับเซลล์",
+        "Create Reference" => "สร้างการอ้างอิง",
+        "Copy Image" => "คัดลอกภาพ",
+        "Save Image…" => "บันทึกภาพ…",
+        "The image is saved." => "บันทึกภาพแล้ว",
+        "The image is on the clipboard." => "ภาพอยู่ในคลิปบอร์ด",
+        "Image" => "ภาพ",
+        "size" => "ขนาด",
+        "Resize" => "ปรับขนาด",
+        "This picture shows the last result that cell gave." => "ภาพนี้แสดงผลล่าสุดที่เซลล์นั้นให้",
+        "Select a Python cell that gave a picture first." => "เลือกเซลล์ Python ที่ให้ภาพก่อน",
+        "xl() needs its reference written as text in the code, such as xl(\"A1:B5\")." => "xl() ต้องการการอ้างอิงที่เขียนเป็นข้อความในโค้ด เช่น xl(\"A1:B5\")",
+        "This range is too large to send to Python." => "ช่วงนี้ใหญ่เกินกว่าจะส่งให้ Python",
+        "xl() names something that isn't a cell, range, table or defined name here." => "xl() ระบุสิ่งที่ 아닌 เซลล์ ช่วง ตาราง หรือชื่อที่กำหนดไว้ที่นี่",
+        "The code ran past the time limit. Python was restarted, so its variables were cleared." => "โค้ดรันเกินขีดจำกัดเวลา Python ถูกเริ่มใหม่ ตัวแปรจึงถูกล้าง",
+        "The code went over the memory limit. Python was restarted, so its variables were cleared." => {
+            "โค้ดใช้หน่วยความจำเกินขีดจำกัด Python ถูกเริ่มใหม่ ตัวแปรจึงถูกล้าง"
+        }
+        "The result is too large to bring back to the sheet." => "ผลลัพธ์ใหญ่เกินกว่าจะนำกลับไปยังแผ่นงาน",
+        "The printed output was cut off at its limit." => "ผลลัพธ์ที่พิมพ์ถูกตัดเมื่อถึงขีดจำกัด",
+        "Python stopped unexpectedly and was restarted, so its variables were cleared." => "Python หยุดโดยไม่คาดคิดและถูกเริ่มใหม่ ตัวแปรจึงถูกล้าง",
+        "The result is empty." => "ผลลัพธ์ว่างเปล่า",
+        "The result needs cells that aren't empty." => "ผลลัพธ์ต้องใช้เซลล์ที่ไม่ว่าง",
+        "The result isn't a number a cell can hold." => "ผลลัพธ์ไม่ใช่ตัวเลขที่เซลล์เก็บได้",
+        "This date or length of time is outside what a cell can hold." => "วันที่หรือระยะเวลานี้อยู่นอกเหนือสิ่งที่เซลล์เก็บได้",
+        "This cell is running." => "เซลล์นี้กำลังรัน",
+        "What this cell reads has changed since it last ran." => "สิ่งที่เซลล์นี้อ่านเปลี่ยนไปตั้งแต่รันครั้งล่าสุด",
+        "This cell was stopped before it finished." => "เซลล์นี้ถูกหยุดก่อนทำงานเสร็จ",
+        "xl() needs its reference written as text, such as xl(\"A1:B5\"). A computed reference can't be read." => {
+            "xl() ต้องการการอ้างอิงที่เขียนเป็นข้อความ เช่น xl(\"A1:B5\") การอ้างอิงที่คำนวณได้จะอ่านไม่ได้"
+        }
+        "This module needs the network or other programs, which Python cells can't use." => "โมดูลนี้ต้องใช้เครือข่ายหรือโปรแกรมอื่น ซึ่งเซลล์ Python ใช้ไม่ได้",
+        "This Python doesn't have this package." => "Python นี้ไม่มีแพ็กเกจนี้",
+        "Python cells can't open windows or ask for input." => "เซลล์ Python เปิดหน้าต่างหรือขอข้อมูลป้อนเข้าไม่ได้",
+        "Python cells don't see your environment variables." => "เซลล์ Python ไม่เห็นตัวแปรสภาพแวดล้อมของคุณ",
+        "Open Settings" => "เปิดการตั้งค่า",
+        "Show Printed Output" => "แสดงผลลัพธ์ที่พิมพ์",
+        "Hide Printed Output" => "ซ่อนผลลัพธ์ที่พิมพ์",
+        "Line {line}" => "บรรทัด {line}",
+        "Line {line}: {message}" => "บรรทัด {line}: {message}",
+        "Python {version}, ready" => "Python {version} พร้อม",
+        "Python {version}, running" => "Python {version} กำลังทำงาน",
+        "Python Object" => "ออบเจกต์ Python",
+        "Excel Value" => "ค่า Excel",
+        "Convert to Normal Cell" => "แปลงเป็นเซลล์ปกติ",
+        "Copy as CSV" => "คัดลอกเป็น CSV",
+        "Copy as Markdown" => "คัดลอกเป็น Markdown",
+        "Save as .csv…" => "บันทึกเป็น .csv…",
+        "Spill Here" => "กระจายที่นี่",
+        "Spill One Line per Row" => "กระจายหนึ่งบรรทัดต่อแถว",
+        "The table isn't kept in the file. Run the cell to see it." => "ตารางไม่ได้ถูกเก็บในไฟล์ รันเซลล์เพื่อดู",
+        "This table is empty." => "ตารางนี้ว่างเปล่า",
+        "This table has no rows." => "ตารางนี้ไม่มีแถว",
+        "Copied only what is shown: the rest of the table isn't in the copy." => "คัดลอกเฉพาะที่แสดง: ส่วนที่เหลือของตารางไม่ได้อยู่ในสำเนา",
+        "Saved only what is shown: the rest of the table isn't in the file." => "บันทึกเฉพาะที่แสดง: ส่วนที่เหลือของตารางไม่ได้อยู่ในไฟล์",
+        "The table is saved." => "บันทึกตารางแล้ว",
+        "Only the first {rows} of {total} rows are shown." => "แสดงเฉพาะ {rows} แถวแรกจากทั้งหมด {total} แถว",
+        "Only the first {cols} of {total} columns are shown." => "แสดงเฉพาะ {cols} คอลัมน์แรกจากทั้งหมด {total} คอลัมน์",
+        "Some long text is cut." => "ข้อความยาวบางส่วนถูกตัด",
+        "Copying and saving take only what is shown. Spill Here gives the whole table." => "การคัดลอกและบันทึกใช้เฉพาะที่แสดง กระจายที่นี่ให้ทั้งตาราง",
+        "Save Python Table as CSV" => "บันทึกตาราง Python เป็น CSV",
+        "Python Table" => "ตาราง Python",
+        "Show Card" => "แสดงการ์ด",
+        "Insert\nPython" => "แทรก\nPython",
+        "Insert Python (Ctrl+Alt+Shift+P)" => "แทรก Python (Ctrl+Alt+Shift+P)",
+        "Python Editor" => "ตัวแก้ไข Python",
+        "Edit in Python Editor" => "แก้ไขในตัวแก้ไข Python",
+        "Unsaved changes" => "การเปลี่ยนแปลงที่ยังไม่บันทึก",
+        "The code for {cell} has unsaved changes." => "โค้ดของ {cell} มีการเปลี่ยนแปลงที่ยังไม่บันทึก",
+        "The code for {cell} in {workbook} has unsaved changes." => "โค้ดของ {cell} ใน {workbook} มีการเปลี่ยนแปลงที่ยังไม่บันทึก",
+        "{cell} changed while it was open in the Python editor. Copy the code, or close the editor and open it again on the cell." => {
+            "{cell} เปลี่ยนไปขณะเปิดในตัวแก้ไข Python คัดลอกโค้ดไว้ หรือปิดตัวแก้ไขแล้วเปิดที่เซลล์อีกครั้ง"
+        }
+        "{cell} changed while it was open in the Python editor, so the code was not applied. Copy the code, or close the editor and open it again on the cell." => {
+            "{cell} เปลี่ยนไปขณะเปิดในตัวแก้ไข Python โค้ดจึงไม่ได้ถูกใช้ คัดลอกโค้ดไว้ หรือปิดตัวแก้ไขแล้วเปิดที่เซลล์อีกครั้ง"
+        }
+        "{apply} applies the code. Esc closes the editor." => "{apply} ใช้โค้ดนี้ Esc ปิดตัวแก้ไข",
+        "The Python editor's unsaved code was copied to the clipboard." => "คัดลอกโค้ดที่ยังไม่บันทึกของตัวแก้ไข Python ไปยังคลิปบอร์ดแล้ว",
+        "The code can't be longer: a Python cell holds {max} characters, counted as a PY formula." => {
+            "โค้ดยาวกว่านี้ไม่ได้: เซลล์ Python เก็บได้ {max} อักขระ นับเป็นสูตร PY"
+        }
         _ => return None,
     })
 }

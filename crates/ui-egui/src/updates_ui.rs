@@ -61,7 +61,7 @@ fn result_window_shows(status: &Status, prompt_open: bool) -> bool {
 /// updater has something to report.
 pub(crate) fn show(app: &mut SheetApp, ctx: &egui::Context) {
     // The close for a ready update waits until no workbook holds unsaved work.
-    let clean = !app.session.documents().iter().any(|d| d.is_dirty());
+    let clean = !app.session.documents().iter().any(|d| d.is_dirty()) && !crate::python_window::is_dirty(app);
     // Answered before the dialog is kept open below, so a dismissed outcome does not open again at once.
     match app.framework_dialogs.take::<UpdateCheckDialog>() {
         Some(DialogResult::Ok(CheckChoice::CheckNow | CheckChoice::CheckAgain)) => app.updates_rt.manual = true,

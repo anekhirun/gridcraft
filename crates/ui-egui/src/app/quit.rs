@@ -18,6 +18,11 @@ impl SheetApp {
         if self.native_windows {
             return CloseDecision::Hold;
         }
+        // Unsaved code in the Python editor: the editor asks first, and the quit goes on after.
+        if crate::python_window::ask_before_quit(self) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return CloseDecision::Hold;
+        }
         // A cell still being edited is part of the workbook, as for File › Close.
         if !self.commit_edit(0, 0, false, false) {
             return CloseDecision::Hold;
@@ -28,7 +33,7 @@ impl SheetApp {
             crate::macro_editor::request_close(self, true);
             return CloseDecision::Hold;
         }
-        if !self.session.documents().iter().any(|d| d.is_dirty()) {
+        if !self.session.documents().iter().any(|d| d.is_dirty() || self.save_waits.waiting(d.uid)) {
             return CloseDecision::Close;
         }
         match self.dialog.as_mut() {
@@ -44,7 +49,7 @@ impl SheetApp {
     /// Asks about the next unsaved workbook before quitting, in its window, or closes the app
     /// once none is left.
     pub(crate) fn continue_quit(&mut self, ctx: &egui::Context) {
-        let dirty = self.session.documents().iter().find(|d| d.is_dirty()).map(|d| d.uid);
+        let dirty = self.session.documents().iter().find(|d| self.must_ask_before_closing(d)).map(|d| d.uid);
         match dirty.and_then(|uid| self.session.doc_window(uid)) {
             Some(window) => {
                 // Its window comes forward (the native window too: see `doc_windows`).
@@ -53,6 +58,8 @@ impl SheetApp {
                 self.open_dialog("saveChanges", json!({"title": title, "quit": true}));
                 self.bring_forward = true;
             }
+            // A workbook still saving closes once it is done, and the quit goes on from there.
+            None if self.save_waits.quit_waits(&self.session) => {}
             None => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -78,8 +85,13 @@ impl SheetApp {
                 if !self.commit_edit(0, 0, false, false) {
                     return false;
                 }
+                let doc = self.session.active().map(|d| d.uid);
                 let request = SaveRequest::Command { id: "file.save".into(), params: json!({}) };
                 self.save_then(request, AfterSave { close: true, quit: quitting }, ctx);
+                // A save that is waiting for Python cells closes the workbook when it is done.
+                if doc.is_some_and(|doc| self.save_waits.close_after(doc, quitting)) {
+                    return true;
+                }
             }
         }
         true
@@ -109,7 +121,14 @@ impl SheetApp {
         if let Some(after) = self.after_save.take()
             && after.close
         {
-            self.close_if_saved(after.quit, ctx);
+            let doc = self.session.active().map(|d| d.uid);
+            if doc.is_some_and(|doc| self.save_waits.waiting(doc)) {
+                if let Some(doc) = doc {
+                    self.save_waits.close_after(doc, after.quit);
+                }
+            } else {
+                self.close_if_saved(after.quit, ctx);
+            }
         }
     }
 
@@ -215,6 +234,9 @@ impl SheetApp {
     /// window; Cancel on any of them stops the quit. A draft its
     /// workbook refuses stops the quit too, with its window in front and the reason shown.
     pub fn request_quit(&mut self, ctx: &egui::Context) {
+        if crate::python_window::ask_before_quit(self) {
+            return;
+        }
         while let Some(window) = self.parked_window_with_draft() {
             self.enter_window(window);
             if self.settle_drafts().is_err() {

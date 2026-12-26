@@ -371,6 +371,7 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 fn save(s: &mut Session, p: &Json) -> Result<Json> {
+    let bound = crate::python::wait_asked(p).map_err(|e| bad("file.save", e))?;
     let path = match str_param(p, "path").map(str::to_string).or_else(|| s.active().and_then(|d| d.path.clone())) {
         Some(p) => p,
         None => {
@@ -381,10 +382,13 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     if s.active().and_then(|d| d.read_only_source.as_deref()).is_some_and(|src| same_file(src, &path)) {
         return Err(bad("file.save", "is reserved by its author and open read-only. Save As to another file."));
     }
+    let unfinished = s.python_settle_for_save(bound);
     // A PDF is a print of the sheet (Page Setup applies), not a copy of the workbook: the
     // document keeps its file and its unsaved changes.
     if std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-        return super::print::export_pdf(s, &json!({"path": path}));
+        let mut reply = super::print::export_pdf(s, &json!({"path": path}))?;
+        crate::python::note_unfinished(&mut reply, bound.is_some(), &unfinished);
+        return Ok(reply);
     }
     let d = s.doc_mut()?;
     // Relative paths to linked workbooks are rewritten for the new folder.
@@ -420,7 +424,9 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     }
     // Saving removes this workbook's crash-recovery copy now, not only at the next frame.
     s.flush_recovery();
-    Ok(json!({"path": path, "bytes": bytes.len()}))
+    let mut reply = json!({"path": path, "bytes": bytes.len()});
+    crate::python::note_unfinished(&mut reply, bound.is_some(), &unfinished);
+    Ok(reply)
 }
 
 /// The format saving `d` at `path` writes: the document's own file keeps the format its content

@@ -23,6 +23,8 @@ gridcraft-datasource = { workspace = true, features = ["sqlite"] }
 gridcraft-sandbox = { workspace = true }
 gridcraft-engine = { workspace = true }
 gridcraft-mcp = { workspace = true }
+gridcraft-core = { workspace = true }
+gridcraft-python = { workspace = true }
 # `mcp`: the closed-app choice and starting the desktop app beside the CLI.
 craft-control = { workspace = true, features = ["agents"] }
 serde_json = { workspace = true }

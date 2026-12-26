@@ -10,8 +10,8 @@ use crate::IoError;
 use crate::package::normalize;
 use crate::write::{Out, Rels};
 
-const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
-pub(super) const CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+pub(crate) const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
+pub(crate) const CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
 const PART: &str = "docProps/custom.xml";
 
 fn valid_xml(data: &[u8]) -> bool {
@@ -65,6 +65,36 @@ pub struct SourceProperties {
 /// ECMA-376 Part 1, Custom File Properties Part: at most one internal part, with no outgoing
 /// relationships to standard parts. Only complete leaves can be promoted to native data.
 pub fn promote(wb: &mut Workbook, source: SourceProperties) {
+    let mut source = source;
+    // Older writers can repeat the custom-properties relationship to the same part. That is one
+    // part, not ambiguity: keep one root and treat it as complete when the part is a leaf.
+    if let PropertyRoots::Complete(n) = source.roots
+        && n > 1
+        && let Some(p) = wb.preserved.as_deref()
+    {
+        let roots: Vec<_> = p.package_rels.iter().filter(|r| crate::passthrough::is_kind(r, &["custom-properties"])).collect();
+        let first = roots.first().filter(|r| r.rel_type == REL && !r.external).map(|r| normalize(&r.target));
+        let same = roots.len() == n
+            && first.as_ref().is_some_and(|target| roots.iter().all(|r| r.rel_type == REL && !r.external && normalize(&r.target) == *target));
+        let leaf = first.as_ref().and_then(|target| p.parts.iter().find(|q| normalize(&q.name) == *target)).is_some_and(|q| q.rels.is_empty());
+        if same && leaf {
+            if let Some(p) = wb.preserved.as_mut() {
+                let p = Arc::make_mut(p);
+                let mut kept_target = false;
+                p.package_rels.retain(|r| {
+                    if crate::passthrough::is_kind(r, &["custom-properties"]) {
+                        if kept_target {
+                            return false;
+                        }
+                        kept_target = true;
+                    }
+                    true
+                });
+            }
+            source.roots = PropertyRoots::Complete(1);
+            source.leaf = true;
+        }
+    }
     // Only evidence of custom properties can block native save. Record that refusal before
     // inspecting storage: missing attributes, parts or dependencies can leave no graph at all.
     if matches!(source.roots, PropertyRoots::Unknown | PropertyRoots::Complete(0)) {
@@ -110,7 +140,11 @@ pub fn promote(wb: &mut Workbook, source: SourceProperties) {
     let p = Arc::make_mut(p);
     p.parts.remove(index);
     p.package_rels.retain(|r| r.id != id);
-    wb.props.custom_properties = Some(CustomProperties::Xml(data));
+    wb.props.custom_properties = match crate::custom_props::without_notices(&data) {
+        crate::custom_props::Stripped::Unchanged => Some(CustomProperties::Xml(data)),
+        crate::custom_props::Stripped::Part(data) => Some(CustomProperties::Xml(Arc::from(data))),
+        crate::custom_props::Stripped::Nothing => None,
+    };
 }
 
 /// Validate the native trust boundary and reserve the sole output name before pass-through parts
@@ -133,8 +167,30 @@ pub fn prepare_write(wb: &Workbook, out: &mut Out) -> Result<(), IoError> {
 
 /// Called by the one package-root relationship writer, for both direct and native workbooks.
 pub fn write(wb: &Workbook, root: &mut Rels, out: &mut Out) {
-    if let Some(CustomProperties::Xml(data)) = &wb.props.custom_properties {
-        root.add_raw(REL, PART, false);
-        out.part(PART, Some(CONTENT_TYPE), data.to_vec());
+    let has_python = !out.python_scripts.is_empty();
+    match &wb.props.custom_properties {
+        Some(CustomProperties::Xml(data)) => {
+            let (write, bytes) = if has_python {
+                (true, crate::custom_props::with_notices_part(Some(data)).unwrap_or_else(|| data.to_vec()))
+            } else {
+                match crate::custom_props::without_notices(data) {
+                    crate::custom_props::Stripped::Unchanged => (true, data.to_vec()),
+                    crate::custom_props::Stripped::Part(part) => (true, part),
+                    crate::custom_props::Stripped::Nothing => (false, Vec::new()),
+                }
+            };
+            if write {
+                root.add_raw(REL, &format!("/{PART}"), false);
+                out.part(PART, Some(CONTENT_TYPE), bytes);
+            }
+        }
+        None if has_python => {
+            if let Some(bytes) = crate::custom_props::with_notices_part(None) {
+                let name = out.kept.claim(PART);
+                root.add_raw(REL, &format!("/{name}"), false);
+                out.part(&name, Some(CONTENT_TYPE), bytes);
+            }
+        }
+        _ => {}
     }
 }

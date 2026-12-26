@@ -90,6 +90,21 @@ pub enum Support {
     Unsupported(String),
 }
 
+/// The working set in bytes of the process `pid`, where this system can read it. `None` when it
+/// can't. The Python worker's memory watch uses this on Windows (on Linux and macOS it reads
+/// `/proc` or `ps` directly).
+pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::process_memory_bytes(pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Whether this system can confine a program. A [`launch_command`] can still be refused when the
 /// running kernel turns out not to enforce a restriction: the launcher checks again.
 pub fn support() -> Support {

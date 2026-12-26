@@ -73,6 +73,15 @@ pub(crate) enum Command {
     /// launch included), 2 when GridCraft has no sandbox for this kind of system.
     #[command(name = "sandbox-check", after_help = EXIT_STATUS)]
     SandboxCheck(SandboxCheckArgs),
+    /// Which Python cells would use on this machine, and what it can do
+    ///
+    /// Prints the interpreter found, what runs and what the sandbox lets it read, and the packages it can import,
+    /// listed from inside the sandbox. Each `--code` runs through the same worker and sandbox as a Python cell, in
+    /// one shared set of variables, and prints its result. The code comes from this command line, never from a
+    /// workbook: the CLI doesn't run Python cells. Exit status: 0 when Python started and all the code ran, 1
+    /// otherwise, 2 when GridCraft has no sandbox for this kind of system.
+    #[command(name = "python-check", after_help = EXIT_STATUS)]
+    PythonCheck(PythonCheckArgs),
 }
 
 #[derive(Args, Debug)]
@@ -418,6 +427,16 @@ pub(crate) struct SendArgs {
 
 fn json_value(text: &str) -> Result<Value, UsageError> {
     serde_json::from_str(text).map_err(|e| UsageError::Json(e.to_string()))
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct PythonCheckArgs {
+    /// Use this interpreter by path instead of searching
+    #[arg(long, value_name = "PATH")]
+    pub(crate) python: Option<PathBuf>,
+    /// Code to run in the shared worker; repeatable
+    #[arg(long, value_name = "CODE")]
+    pub(crate) code: Vec<String>,
 }
 
 #[derive(Args, Debug)]

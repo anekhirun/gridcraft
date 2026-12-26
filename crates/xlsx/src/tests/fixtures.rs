@@ -1009,6 +1009,29 @@ fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
     assert_eq!(chart.series[1].values, "_xlchart.v1.3");
 }
 
+/// A Python cell written by `gridcraft_xlsx::write_xlsx` from an in-code workbook (our own
+/// programmatic fixture): `_xlfn._xlws.PY(0,0)` with the code in the Python part and its cached 3.
+#[test]
+fn python_cells_fixture_reads_its_code_and_cached_value_and_round_trips() {
+    let bytes = include_bytes!("../../tests/fixtures/python_cells.xlsx");
+    let (wb, report) = read_xlsx(bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let cell = wb.sheet(0).unwrap().cell(CellRef::new(0, 0)).unwrap();
+    assert_eq!(cell.value, Value::Number(3.0));
+    let py = cell.py.as_ref().expect("the fixture's A1 is a Python cell");
+    assert_eq!(py.code, "1+2");
+    let out = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&out).unwrap();
+    let sheet = pkg.read("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let sheet = String::from_utf8(sheet).unwrap();
+    assert!(sheet.contains("<f>_xlfn._xlws.PY(0,0)</f><v>3</v>"), "{sheet}");
+    let part = String::from_utf8(pkg.read("xl/python.xml").unwrap().unwrap()).unwrap();
+    assert!(part.contains("<pythonScript><code>1+2</code></pythonScript>"), "{part}");
+    let (again, _) = read_xlsx(&out).unwrap();
+    let cell = again.sheet(0).unwrap().cell(CellRef::new(0, 0)).unwrap();
+    assert_eq!((cell.value.clone(), cell.py.as_ref().map(|p| p.code.as_str())), (Value::Number(3.0), Some("1+2")));
+}
+
 #[test]
 fn inline_dxf_number_formats_are_shared() {
     let code = format!("0.00{}", " \"x\"".repeat(50));

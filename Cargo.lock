@@ -3364,10 +3364,12 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "craft-control",
+ "gridcraft-core",
  "gridcraft-datasource",
  "gridcraft-dax",
  "gridcraft-engine",
  "gridcraft-mcp",
+ "gridcraft-python",
  "gridcraft-sandbox",
  "log",
  "quick-xml 0.42.0",
@@ -3440,6 +3442,7 @@ dependencies = [
  "gridcraft-numfmt",
  "gridcraft-parquet",
  "gridcraft-pdf",
+ "gridcraft-python",
  "gridcraft-xlsx",
  "image",
  "log",
@@ -3543,6 +3546,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gridcraft-python"
+version = "0.20.0"
+dependencies = [
+ "gridcraft-core",
+ "gridcraft-sandbox",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gridcraft-sandbox"
 version = "0.20.0"
 dependencies = [
@@ -3575,6 +3588,7 @@ dependencies = [
  "epaint_default_fonts",
  "gridcraft-chart",
  "gridcraft-engine",
+ "gridcraft-python",
  "gridcraft-xlsx",
  "image",
  "log",

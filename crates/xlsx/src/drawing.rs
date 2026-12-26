@@ -6,6 +6,7 @@
 //! text. Both carry the source in `descr="gridcraft:latex:…"`, which wins on reading; without it,
 //! Office Math in the subset `omml` reads is converted back to LaTeX.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use craft_xlsx::{Anchor as CraftAnchor, Drawing as CraftDrawing, Item as CraftItem, Marker as CraftMarker, Placement as CraftPlacement};
@@ -165,6 +166,8 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
     };
     let dr = CraftDrawing::read(&root);
     let rels = cx.pkg.rels(part)?;
+    // The Python cells that have their companion pictures: a second one on a cell is a floating picture.
+    let mut python_cells = HashSet::new();
     let mut anchors: Vec<&CraftAnchor> = Vec::new();
     let mut alt_anchors: Vec<CraftAnchor> = Vec::new();
     for item in &dr.items {
@@ -180,7 +183,7 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
         let anchor = placement_to_anchor(&craft_a.placement, sheet);
         let n = n + 1;
         let obj_el = from_craft_el(&craft_a.object);
-        let mut at = ObjectAt { cx: &mut *cx, part, n, rels: &rels, in_group: false };
+        let mut at = ObjectAt { cx: &mut *cx, part, n, rels: &rels, in_group: false, python_cells: &mut python_cells };
         for obj in alternatives_or_warn(&mut at, &obj_el) {
             // A group before this object in the same branch has set it.
             at.in_group = false;
@@ -232,12 +235,14 @@ struct ObjectAt<'a, 'c> {
     rels: &'a [crate::package::Rel],
     /// Reading a group's members.
     in_group: bool,
+    /// The Python cells of this sheet that already took a companion picture.
+    python_cells: &'a mut HashSet<CellRef>,
 }
 
 /// Reads one picture, chart or shape placed at `anchor` onto `sheet`, and returns its object id;
 /// `None` when it was skipped (with a message) or is of a kind not read.
 fn read_object(at: &mut ObjectAt<'_, '_>, obj: &El, anchor: Anchor, sheet: &mut Sheet) -> Result<Option<u32>, IoError> {
-    let (cx, part, n, rels, in_group) = (&mut *at.cx, at.part, at.n, at.rels, at.in_group);
+    let (cx, part, n, rels, in_group, python_cells) = (&mut *at.cx, at.part, at.n, at.rels, at.in_group, &mut *at.python_cells);
     match obj.name.as_str() {
         "pic" => {
             let Some(rid) = obj.path(&["blipFill", "blip"]).and_then(|b| b.attr("embed")) else { return Ok(None) };
@@ -250,9 +255,27 @@ fn read_object(at: &mut ObjectAt<'_, '_>, obj: &El, anchor: Anchor, sheet: &mut 
                 cx.warn(format!("missing picture {target}"));
                 return Ok(None);
             };
-            let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
+            let descr = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("");
+            let (python_source, alt) = match crate::python_pictures::read_link(descr) {
+                Some((reference, alt)) => (Some(reference.to_string()), alt),
+                None => (None, descr),
+            };
+            let companion = crate::python_pictures::read_cell_marker(descr);
+            let alt = match &companion {
+                Some(marker) => {
+                    let first = !python_cells.contains(&anchor.cell);
+                    if first && crate::python_pictures::take_for_cell(sheet, anchor.cell, marker, &data) {
+                        python_cells.insert(anchor.cell);
+                        return Ok(None);
+                    }
+                    cx.python_pictures_without_cell = cx.python_pictures_without_cell.saturating_add(1);
+                    marker.alt
+                }
+                None => alt,
+            };
             let id = cx.next_object_id();
-            sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
+            let mime = mime_for(&target).to_string();
+            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt: alt.to_string(), python_source, rendered: None });
             return Ok(Some(id));
         }
         "graphicFrame" => {
@@ -876,6 +899,8 @@ pub enum Obj<'a> {
     Image(&'a Image, String),
     Chart(&'a gridcraft_model::Chart, String),
     Shape(&'a Shape),
+    /// The companion picture of the Python cell at a place.
+    PythonCell(&'a crate::write::PythonImage, String),
     /// A table slicer, positioned by its anchor and bound by its Excel slicer name.
     Slicer(String, &'a Anchor),
     /// A PivotTable timeline, positioned by its anchor and bound by its timeline name.
@@ -888,18 +913,27 @@ impl Obj<'_> {
             Obj::Image(img, _) => img.id,
             Obj::Chart(ch, _) => ch.id,
             Obj::Shape(sh) => sh.id,
+            Obj::PythonCell(..) => 0,
             Obj::Slicer(..) => 0,
             Obj::Timeline(..) => 0,
         }
     }
 
-    fn anchor(&self) -> &Anchor {
+    fn anchor(&self) -> Anchor {
         match self {
-            Obj::Image(img, _) => &img.anchor,
-            Obj::Chart(ch, _) => &ch.anchor,
-            Obj::Shape(sh) => &sh.anchor,
-            Obj::Slicer(_, a) => a,
-            Obj::Timeline(_, a) => a,
+            Obj::Image(img, _) => img.anchor,
+            Obj::Chart(ch, _) => ch.anchor,
+            Obj::Shape(sh) => sh.anchor,
+            Obj::PythonCell(python, _) => Anchor {
+                cell: python.at,
+                dx: 0.0,
+                dy: 0.0,
+                width: python.image.width as f32,
+                height: python.image.height as f32,
+                mode: AnchorMode::MoveOnly,
+            },
+            Obj::Slicer(_, a) => **a,
+            Obj::Timeline(_, a) => **a,
         }
     }
 }
@@ -952,7 +986,17 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
             Some(_) => {}
             None => {
                 if let Some(object) = els[i].take() {
-                    items.push(CraftItem::Anchor(CraftAnchor { placement: to_placement(sheet, o.anchor()), object, client_data: None }));
+                    let placement = match o {
+                        // A Python cell's companion is anchored to its cell alone, with the image's
+                        // own size, so another application moving the cell moves the picture with it.
+                        Obj::PythonCell(python, _) => CraftPlacement::OneCell {
+                            from: CraftMarker { col: python.at.col, col_off: 0, row: python.at.row, row_off: 0 },
+                            cx: emu(f64::from(python.image.width)),
+                            cy: emu(f64::from(python.image.height)),
+                        },
+                        _ => to_placement(sheet, &o.anchor()),
+                    };
+                    items.push(CraftItem::Anchor(CraftAnchor { placement, object, client_data: None }));
                 }
             }
         }
@@ -966,11 +1010,31 @@ fn object_el(o: &Obj<'_>, id: usize, theme: &Theme) -> Option<craft_xml::El> {
     let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
     match o {
         Obj::Image(img, rid) => {
-            let mut anchor =
-                CraftAnchor::picture(CraftPlacement::Absolute { x: 0, y: 0, cx: 0, cy: 0 }, id as u32, &format!("Picture {}", id - 1), &img.alt, rid);
+            let linked = img.python_source.as_deref().and_then(|r| crate::python_pictures::linked_descr(r, &img.alt));
+            let mut anchor = CraftAnchor::picture(
+                CraftPlacement::Absolute { x: 0, y: 0, cx: 0, cy: 0 },
+                id as u32,
+                &format!("Picture {}", id - 1),
+                linked.as_deref().unwrap_or(&img.alt),
+                rid,
+            );
             if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
                 ext.set_attr("cx", e(img.anchor.width));
                 ext.set_attr("cy", e(img.anchor.height));
+            }
+            Some(anchor.object)
+        }
+        Obj::PythonCell(python, rid) => {
+            let (at, image) = (&python.at, &python.image);
+            let descr = crate::python_pictures::cell_descr(*at, image, python.stands_in);
+            let mut anchor =
+                CraftAnchor::picture(CraftPlacement::Absolute { x: 0, y: 0, cx: 0, cy: 0 }, id as u32, &format!("Python {}", at.a1()), &descr, rid);
+            if let Some(cnv) = anchor.object.child_mut("xdr:nvPicPr").and_then(|p| p.child_mut("xdr:cNvPr")) {
+                cnv.set_attr("hidden", "1");
+            }
+            if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
+                ext.set_attr("cx", e(image.width as f32));
+                ext.set_attr("cy", e(image.height as f32));
             }
             Some(anchor.object)
         }
@@ -1098,7 +1162,7 @@ fn collect_members(cx: &mut GroupWrite<'_, '_>, g: &ObjectGroup, depth: usize, o
                 let Some(mut el) = cx.els[i].take() else { continue };
                 // Clipped to the sheet, as an object on its own is when saved: the group's anchor
                 // cannot start before it, and its child space must start where the anchor does.
-                let f = frame_of(cx.sheet, cx.objs[i].anchor());
+                let f = frame_of(cx.sheet, &cx.objs[i].anchor());
                 let frame = Frame { x: f.x.max(0.0), y: f.y.max(0.0), ..f };
                 place(&mut el, emu(frame.x), emu(frame.y));
                 out.push((frame, el));

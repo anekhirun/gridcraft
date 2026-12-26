@@ -23,6 +23,7 @@ use crate::theme::{self, Tokens};
 
 mod options;
 mod print;
+mod python;
 
 use options::{options, platform};
 use print::{page_range_fields, print};
@@ -31,6 +32,14 @@ use print::{page_range_fields, print};
 const NAV_W: f32 = 196.0;
 /// Width of the content column (pages are left-aligned like a document, not stretched).
 const CONTENT_W: f32 = 760.0;
+
+/// What File › Options shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptionsTab {
+    #[default]
+    General,
+    Python,
+}
 
 /// A Backstage page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +180,8 @@ pub struct Backstage {
     recent: RecentFiles,
     /// Open: the recovery copy whose Discard is waiting to be confirmed.
     confirm_discard: Option<String>,
+    /// Options: which of its pages shows.
+    pub options_tab: OptionsTab,
 }
 
 /// Save As file types: (extension, label). The first is the workbook itself; the others are
@@ -199,6 +210,7 @@ impl Backstage {
             save_as_explicit: true,
             recent: RecentFiles::default(),
             confirm_discard: None,
+            options_tab: OptionsTab::default(),
         }
     }
 
@@ -279,8 +291,22 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.ribbon)).show(ui, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin { left: 44, right: 32, top: 26, bottom: 32 }).show(ui, |ui| {
-                ui.set_max_width(CONTENT_W);
-                ui.label(RichText::new(lang.tr(bs.page.label())).font(theme::ui_font(28.0)).color(t.text));
+                // Narrower in a narrow window: the page wraps instead of running off its edge.
+                ui.set_max_width(CONTENT_W.min(ui.available_width()));
+                if bs.page == Page::Options {
+                    // Options keeps its tabs on the title row, so the page's controls fit without scrolling.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(lang.tr(bs.page.label())).font(theme::ui_font(28.0)).color(t.text));
+                        ui.add_space(24.0);
+                        for (tab, label) in [(OptionsTab::General, "Options|General"), (OptionsTab::Python, "Python")] {
+                            if ui.selectable_label(bs.options_tab == tab, lang.tr(label)).clicked() {
+                                bs.options_tab = tab;
+                            }
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new(lang.tr(bs.page.label())).font(theme::ui_font(28.0)).color(t.text));
+                }
                 ui.add_space(18.0);
                 match bs.page {
                     Page::Home => home(app, ui, &mut bs, &mut out, &mut clear_recent),
@@ -290,7 +316,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     Page::SaveAs => save_as(app, ui, &mut bs, &mut out),
                     Page::Print => print(app, ui, &mut bs, &mut out),
                     Page::Export => export(app, ui, &mut bs, &mut out),
-                    Page::Options => options(app, ui),
+                    Page::Options => match bs.options_tab {
+                        OptionsTab::General => options(app, ui),
+                        OptionsTab::Python => python::python_options(app, ui),
+                    },
                     Page::Account => account(app, ui),
                 }
             });
@@ -864,9 +893,10 @@ fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcom
     let label = if web { format!("{} (.{fmt})", lang.tr("Download")) } else { lang.tr("Browse…").to_string() };
     if square_button(ui, Icon::OpenFolder, &label).clicked() && app.commit_edit(0, 0, false, false) {
         if fmt == "xlsx" {
-            let before = app.session.active().map(|d| (d.path.clone(), d.is_dirty()));
+            let state = |app: &SheetApp| app.session.active().map(|d| (d.path.clone(), d.is_dirty(), app.save_waits.saves_of(d.uid)));
+            let before = state(app);
             app.open_dialog("saveAs", json!({"saveAs": bs.save_as_explicit}));
-            let after = app.session.active().map(|d| (d.path.clone(), d.is_dirty()));
+            let after = state(app);
             // A question about what the save would lose shows over the sheet.
             let asking = app.dialog.as_ref().is_some_and(|d| d.name() == "saveLoss");
             if after != before || asking || app.services.pick_save.is_none() {

@@ -35,6 +35,8 @@ mod passthrough_tests;
 mod phonetic_tests;
 mod pivot_model_tests;
 mod pivot_tests;
+mod python_notices;
+mod python_pictures;
 mod richdata_tests;
 mod roundtrip;
 mod shape_outline;

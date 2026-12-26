@@ -27,7 +27,7 @@ pub use features::*;
 pub use macros::*;
 pub use password::PasswordHash;
 pub use preserved::{DroppedPart, Preserved, PreservedChart, PreservedPart, PreservedRel, PreservedSheet, PreservedXml};
-pub use python::{PyCode, PyOutput};
+pub use python::{PyCode, PyDateKind, PyDates, PyEnvironment, PyEnvironmentXml, PyImage, PyOutput, PyTable};
 pub use sheet::{
     DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, PaneView, Sheet, SheetUid, SheetViewMode, SheetViewZooms, SplitPane, Visibility,
     points_to_chars,

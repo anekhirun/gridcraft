@@ -268,6 +268,7 @@ fn print_calls_for_another_window_use_its_page_range() {
     ) {
         Outcome::Done(v) => v,
         Outcome::Screenshot { .. } => panic!("{command} took a screenshot"),
+        Outcome::Hold(_) => panic!("{command} waited for Python"),
     };
     let read = call(&mut app, "ui.printSettings", json!({}));
     assert_eq!(read["result"]["from"], 4, "{read}");

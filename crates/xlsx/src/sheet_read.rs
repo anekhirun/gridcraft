@@ -36,6 +36,8 @@ struct Shared {
     anchor: CellRef,
     expr: Option<Expr>,
     text: String,
+    /// The master formula as the file has it, before parsing or printing changed it.
+    raw: String,
     unwrapped: bool,
     /// Approximate bytes one dependent cell costs (its printed text plus its expression tree);
     /// what exceeds [`SHARED_FORMULA_FREE_COST`] is charged against [`MAX_SHARED_FORMULA_BYTES`].
@@ -1377,11 +1379,16 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
         }
         picture
     });
-    if let Some(picture) = picture {
+    // The file's formula text as written: a follower of a shared formula reads its master's.
+    let raw_formula = c.formula.as_ref().map(|f| formula_raw_text(st, f)).unwrap_or_default();
+    let python_formula = c.formula.is_some() && gridcraft_model::python::is_py_formula(&raw_formula);
+    // A rich value on a Python cell is the picture its code gave. A plain cell picture is one with no
+    // code: `Sheet::input_text`, the formula bar and editing take it to be that.
+    if let Some(picture) = picture.as_ref().filter(|_| !python_formula) {
         if c.formula.is_some() {
             cx.warn("formula-generated cell pictures were imported as static pictures; their formulas were not retained");
         }
-        sheet.set_picture(pos, picture);
+        sheet.set_picture(pos, picture.clone());
         sheet.set_style(pos, style);
         return;
     }
@@ -1389,7 +1396,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     st.shared_copy_refused = false;
     let formula = c.formula.as_ref().and_then(|f| read_craft_formula(cx, st, f, pos, dynamic));
     let py = match (&formula, &c.formula) {
-        (Some(fm), Some(f)) => crate::python_part::cell_code(&mut cx.python, fm, &f.text),
+        (Some(fm), Some(_)) => crate::python_part::cell_code(&mut cx.python, fm, &raw_formula),
         _ => crate::python_part::PyFormula::Not,
     };
     let (formula, py) = match py {
@@ -1400,6 +1407,25 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
             (None, None)
         }
     };
+    // With code that can't stay, as with no code, the picture is what is left of the cell.
+    let in_cell = match (&py, &picture) {
+        (Some(py), Some(picture)) => py.fits().then(|| crate::python_pictures::with_cell_picture(py, picture.clone())).flatten(),
+        _ => None,
+    };
+    if let Some(picture) = picture.filter(|_| in_cell.is_none()) {
+        cx.warn("formula-generated cell pictures were imported as static pictures; their formulas were not retained");
+        forget_dynamic(st, pos);
+        sheet.set_picture(pos, picture);
+        sheet.set_style(pos, style);
+        return;
+    }
+    if let Some(py) = in_cell {
+        // A picture is the whole result: a range the file declares for it spills nothing.
+        forget_dynamic(st, pos);
+        let value = Value::text(crate::python_pictures::IMAGE);
+        sheet.cells.set(pos, Cell { value, formula: None, style, py: Some(Arc::new(py)) });
+        return;
+    }
     if py.is_some() {
         record_python_spill(st, sheet, pos);
     }
@@ -1441,6 +1467,20 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
 }
 
+/// The text a cell's formula element stands for, as the file has it: its own, or for a follower of a
+/// shared formula, that of the master cell.
+fn formula_raw_text(st: &RowState, f: &CraftFormula) -> String {
+    if !f.text.trim().is_empty() {
+        return f.text.trim().to_string();
+    }
+    if f.kind == CraftFormulaKind::Shared
+        && let Some(sh) = f.shared_index.and_then(|si| st.shared.get(&si))
+    {
+        return sh.raw.clone();
+    }
+    String::new()
+}
+
 fn read_craft_formula(cx: &mut Ctx<'_>, st: &mut RowState, f: &CraftFormula, pos: CellRef, dynamic: bool) -> Option<Formula> {
     let mut unwrapped = false;
     let fm = read_craft_formula_text(cx, st, f, pos, dynamic, &mut unwrapped)?;
@@ -1473,7 +1513,8 @@ fn read_craft_formula_text(
             if !text.is_empty() {
                 let expr = gridcraft_formula::parse(text).ok();
                 let cost = shared_cost(text, expr.as_ref());
-                st.shared.insert(si, Shared { anchor: pos, expr, text: text.to_string(), unwrapped: *unwrapped, cost });
+                let raw = f.text.trim().to_string();
+                st.shared.insert(si, Shared { anchor: pos, expr, text: text.to_string(), raw, unwrapped: *unwrapped, cost });
                 Some(Formula::new(text))
             } else {
                 let Some(sh) = st.shared.get(&si) else {
@@ -1853,6 +1894,7 @@ mod tests {
             known_function: None,
             google_sheets_fallbacks: Default::default(),
             python: Default::default(),
+            python_pictures_without_cell: 0,
             chart_parts: vec![],
             cells: 0,
             shared_formula_bytes: 0,

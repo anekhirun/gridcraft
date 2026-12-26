@@ -1199,6 +1199,8 @@ fn charts_and_images_are_drawn() {
         data: png.into(),
         mime: "image/png".into(),
         alt: String::new(),
+        python_source: None,
+        rendered: None,
     });
     let charts = s.doc().unwrap().wb.active().unwrap().charts.len();
     let (pdf, _) = pdf_of(&mut s, json!({}));
@@ -1271,6 +1273,8 @@ fn picture_copies_across_pages_stay_within_the_image_budget() {
         data: std::sync::Arc::new(png.clone()),
         mime: "image/png".into(),
         alt: String::new(),
+        python_source: None,
+        rendered: None,
     });
     // `set_picture` gives C1 the cell value `draw_block` needs to reach the picture at all.
     sh.set_picture(CellRef::new(0, 2), std::sync::Arc::new(CellPicture { data: png, mime: "image/png".into(), alt: String::new() }));
@@ -1322,6 +1326,8 @@ fn draft_print_omits_graphics_but_keeps_text_and_page_setup() {
         data: std::sync::Arc::new(png.clone()),
         mime: "image/png".into(),
         alt: String::new(),
+        python_source: None,
+        rendered: None,
     });
     sh.set_picture(CellRef::new(8, 2), std::sync::Arc::new(CellPicture { data: png, mime: "image/png".into(), alt: String::new() }));
     for draft in [false, true, false] {
@@ -1424,6 +1430,27 @@ fn workbook_draft_print_skips_object_only_sheets_and_keeps_one_blank_fallback() 
     assert_eq!(pages, 1);
     assert!(contains(&pdf, "(Visible sheet text) Tj"));
     assert_eq!(s.doc().unwrap().wb.sheet(0).unwrap().shapes.len(), 1);
+}
+
+#[test]
+fn a_picture_drawn_in_a_python_cell_prints_there() {
+    let mut s = s();
+    s.execute("python.set", json!({"cell": "A1", "code": "plot()", "output": "value"})).unwrap();
+    let mut png = Vec::new();
+    let img = image::RgbaImage::from_raw(1, 1, vec![255, 0, 0, 255]).unwrap();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let d = s.doc_mut().unwrap();
+        let wb = std::sync::Arc::make_mut(&mut d.wb);
+        let cell = wb.sheet_mut(0).unwrap().cells.get_mut(CellRef::new(0, 0)).unwrap();
+        // No cached value and no format: the picture alone is why it prints.
+        cell.value = gridcraft_core::Value::Empty;
+        let picture = gridcraft_model::CellPicture { data: png, mime: "image/png".into(), alt: "plot".into() };
+        let image = gridcraft_model::PyImage { picture: std::sync::Arc::new(picture), width: 1, height: 1, density: 1, floor: None, fitted: None };
+        std::sync::Arc::make_mut(cell.py.as_mut().unwrap()).output = Some(gridcraft_model::PyOutput { image: Some(image), ..Default::default() });
+    }
+    let (pdf, _) = pdf_of(&mut s, json!({}));
+    assert!(contains(&pdf, "/Subtype /Image"));
 }
 
 #[test]

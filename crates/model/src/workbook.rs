@@ -517,6 +517,10 @@ pub struct Workbook {
     /// Queries behind tables imported from a database (Data > From Database), for Refresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub db_queries: Vec<crate::DbQuery>,
+    /// The Python environment: the initialization code that runs before the workbook's Python
+    /// cells. Shared, so a copy of the workbook (every edit's undo step) doesn't copy the code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_env: Option<Arc<crate::python::PyEnvironment>>,
     /// GridCraft macros (typed command lists, not VBA), in the order the macro list shows them.
     /// The JSON format keeps them as this field; xlsx keeps them in hidden defined names.
     #[serde(default, skip_serializing_if = "crate::macros::Macros::is_empty", skip_deserializing)]
@@ -568,6 +572,12 @@ pub struct Workbook {
     /// the links in memory are still written for the old one. Not in JSON.
     #[serde(skip)]
     pub source_path: Option<std::path::PathBuf>,
+    /// The Python cell of the picture waiting on the object clipboard: the copy it belongs to, and a
+    /// reference that follows the cell as the ones in the sheets do, so a paste after a row insert or
+    /// a sheet rename links to the right cell. It is here and not with the clipboard so that Undo and
+    /// Redo bring back the reference that goes with their workbook. Not in JSON.
+    #[serde(skip)]
+    pub held_link: Option<(u64, String)>,
 }
 
 fn is_all(s: &ShowObjects) -> bool {
@@ -839,6 +849,14 @@ impl Workbook {
                 });
                 v
             });
+            // A floating picture linked to a Python cell names that cell as a reference.
+            let images = sh.images.iter().any(|i| i.python_source.as_deref().is_some_and(changes)).then(|| {
+                let mut v = sh.images.clone();
+                v.iter_mut().flat_map(|i| i.python_source.as_mut()).for_each(|t| {
+                    rewrite_text(t, &f);
+                });
+                v
+            });
             if cells.is_empty()
                 && cond_formats.is_none()
                 && validations.is_none()
@@ -846,6 +864,7 @@ impl Workbook {
                 && sparklines.is_none()
                 && pivots.is_none()
                 && controls.is_none()
+                && images.is_none()
             {
                 continue;
             }
@@ -873,6 +892,15 @@ impl Workbook {
             if let Some(v) = controls {
                 sh.controls = v;
             }
+            if let Some(v) = images {
+                sh.images = v;
+            }
+        }
+        // The picture on the object clipboard isn't on a sheet, and its reference names its own sheet.
+        if let Some((_, text)) = self.held_link.as_mut()
+            && let Ok(expr) = gridcraft_formula::parse(text)
+        {
+            *text = gridcraft_formula::print(&f(RefHost { sheet: None, name: NAME_HOST }, expr));
         }
     }
 
@@ -900,6 +928,8 @@ impl Workbook {
             vba_project: None,
             csv_delimiter: None,
             db_queries: vec![],
+            python_env: None,
+            held_link: None,
             macros: crate::macros::Macros::default(),
             macros_read: vec![],
             macros_unread: Arc::default(),
@@ -1365,7 +1395,15 @@ mod tests {
     #[test]
     fn object_ids_never_overflow_or_repeat() {
         let mut wb = Workbook::new();
-        let image = |id| crate::Image { id, anchor: Default::default(), data: Default::default(), mime: String::new(), alt: String::new() };
+        let image = |id| crate::Image {
+            id,
+            anchor: Default::default(),
+            data: Default::default(),
+            mime: String::new(),
+            alt: String::new(),
+            python_source: None,
+            rendered: None,
+        };
         assert_eq!(wb.next_object_id(), 1);
         if let Some(sh) = wb.sheet_mut(0) {
             sh.images.push(image(7));
@@ -1412,7 +1450,15 @@ mod tests {
     #[test]
     fn free_object_ids_come_from_below_when_nothing_is_free_above() {
         let mut wb = Workbook::new();
-        let image = |id| crate::Image { id, anchor: Default::default(), data: Default::default(), mime: String::new(), alt: String::new() };
+        let image = |id| crate::Image {
+            id,
+            anchor: Default::default(),
+            data: Default::default(),
+            mime: String::new(),
+            alt: String::new(),
+            python_source: None,
+            rendered: None,
+        };
         if let Some(sh) = wb.sheet_mut(0) {
             sh.images.push(image(u32::MAX));
             sh.images.push(image(u32::MAX - 1));

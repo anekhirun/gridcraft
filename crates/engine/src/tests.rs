@@ -6186,6 +6186,8 @@ fn add_image(s: &mut Session, cell: &str, mode: gridcraft_model::AnchorMode) -> 
         data: tiny_png().into(),
         mime: "image/png".into(),
         alt: String::new(),
+        python_source: None,
+        rendered: None,
     });
     id
 }
@@ -9578,9 +9580,11 @@ mod manual_mode;
 mod name_forms;
 mod name_recalc;
 mod name_trees;
+mod object_clipboard;
 mod objects;
 mod python_cells;
 mod python_commands;
+mod python_dates;
 mod python_files;
 
 #[test]
@@ -9592,6 +9596,11 @@ fn text_to_columns_keeps_a_mid_field_quote() {
     assert_eq!(v(&s, "B1"), Value::text("abc"));
 }
 
+mod python_images;
+mod python_init;
+mod python_output;
+mod python_run;
+mod python_wait;
 mod seams;
 
 #[test]
