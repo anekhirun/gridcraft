@@ -45,8 +45,23 @@ fn the_example_writes_the_files_the_packages_install() {
     let mut written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     written.sort();
     let completions = ["gridcraft-cli.bash", "_gridcraft-cli", "gridcraft-cli.fish", "gridcraft-cli.elv", "_gridcraft-cli.ps1"];
-    let subcommands =
-        ["cat", "check", "commands", "convert", "dax", "eval", "functions", "info", "mcp", "python-check", "run", "sandbox-check", "send", "vba"];
+    let subcommands = [
+        "assistant-check",
+        "cat",
+        "check",
+        "commands",
+        "convert",
+        "dax",
+        "eval",
+        "functions",
+        "info",
+        "mcp",
+        "python-check",
+        "run",
+        "sandbox-check",
+        "send",
+        "vba",
+    ];
     let dax_actions = ["bind", "eval", "format", "measures", "parse", "pivot"];
     let mut expected: Vec<String> = completions.map(String::from).into();
     expected.push("gridcraft-cli.1".into());

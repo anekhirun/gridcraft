@@ -29,6 +29,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 "watch" => "Watch Window",
                 "selection" => "Selection",
                 "formatChart" => "Format Chart Area",
+                "assistant" => "Assistant",
                 other => crate::python_ui::panes::title(other).unwrap_or(""),
             };
             ui.label(egui::RichText::new(app.ui.language.tr(title)).font(theme::ui_bold(15.0)));
@@ -42,7 +43,12 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             });
         });
         ui.separator();
-        // The Python panes scroll on their own, so that a long list draws only the rows in view.
+        // The Assistant and Python panes scroll on their own, so that a long list draws only the
+        // rows in view.
+        if pane == crate::assistant::PANE {
+            crate::assistant::pane(app, ui);
+            return;
+        }
         if crate::python_ui::panes::title(&pane).is_some() {
             crate::python_ui::panes::body(app, ui, &pane);
             return;

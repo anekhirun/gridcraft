@@ -17,6 +17,7 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod assistant;
 pub mod backstage;
 mod border_preview;
 mod capture;
@@ -282,6 +283,8 @@ pub struct SheetApp {
     pub py_window: Option<python_window::PyWindow>,
     /// Python: what the session was given, the panes' state (see [`python_ui`]).
     pub python: python_ui::PythonUi,
+    /// The Assistant sidebar: provider settings and its running turn.
+    pub assistant: assistant::Assistant,
     /// Saves waiting for Python cells, and control replies held for them (see [`save_wait`]).
     pub save_waits: save_wait::SaveWaits,
     pub dialog: Option<dialogs::Dialog>,

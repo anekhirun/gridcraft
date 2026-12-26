@@ -41,6 +41,7 @@ impl SheetApp {
             text_box_editor: None,
             py_window: None,
             python: Default::default(),
+            assistant: Default::default(),
             save_waits: Default::default(),
             dialog: None,
             backstage: None,
@@ -176,6 +177,7 @@ impl SheetApp {
         control::poll(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         control::poll_agents(self, ctx);
+        crate::assistant::poll(self, ctx);
         crate::python_ui::tick(self, ctx);
         // A save that waited, once Python has taken this frame's result.
         crate::save_wait::poll(self, ctx);

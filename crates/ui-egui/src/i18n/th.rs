@@ -1750,6 +1750,41 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
             "สมุดงานนี้มีโครงการ VBA ด้วย GridCraft เก็บไว้เมื่อบันทึกแต่ไม่เรียกใช้งาน"
         }
         "There is no such VBA module." => "ไม่มีโมดูล VBA ชื่อนี้",
+        "Assistant" => "ผู้ช่วย",
+        "Assistant: ask for changes to this workbook" => "ผู้ช่วย: ขอให้แก้ไขสมุดงานนี้",
+        "Assistant settings" => "การตั้งค่าผู้ช่วย",
+        "Provider" => "ผู้ให้บริการ",
+        "OpenAI-compatible" => "ที่เข้ากันได้กับ OpenAI",
+        "Local Ollama" => "Ollama ในเครื่อง",
+        "Base URL" => "URL หลัก",
+        "Model" => "โมเดล",
+        "API key" => "คีย์ API",
+        "Saved in the system credential store; leave empty to keep the saved key" => "บันทึกในที่เก็บข้อมูลรับรองของระบบ เว้นว่างไว้เพื่อใช้คีย์ที่บันทึกไว้",
+        "Save provider" => "บันทึกผู้ให้บริการ",
+        "Status" => "สถานะ",
+        "Not configured" => "ยังไม่ได้กำหนดค่า",
+        "Allow sending workbook text to this provider" => "อนุญาตให้ส่งข้อความจากสมุดงานไปยังผู้ให้บริการนี้",
+        "Allowed folders for file commands" => "โฟลเดอร์ที่อนุญาตสำหรับคำสั่งไฟล์",
+        "Read folder" => "โฟลเดอร์สำหรับอ่าน",
+        "Write folder" => "โฟลเดอร์สำหรับเขียน",
+        "Save folders" => "บันทึกโฟลเดอร์",
+        "Ask anything about this workbook" => "ถามอะไรก็ได้เกี่ยวกับสมุดงานนี้",
+        "Send (Enter)" => "ส่ง (Enter)",
+        "The Assistant is still answering the last message." => "ผู้ช่วยยังตอบข้อความล่าสุดอยู่",
+        "The Assistant stopped" => "ผู้ช่วยหยุดแล้ว",
+        "The Assistant answered" => "ผู้ช่วยตอบแล้ว",
+        "The Assistant stopped unexpectedly; ask again." => "ผู้ช่วยหยุดโดยไม่คาดคิด โปรดถามอีกครั้ง",
+        "The Assistant is available in the desktop app." => "ผู้ช่วยใช้ได้ในแอปเดสก์ท็อป",
+        "Assistant settings are unavailable." => "ไม่สามารถใช้การตั้งค่าผู้ช่วยได้",
+        "Failed action" => "การทำงานล้มเหลว",
+        "Assistant tools run through GridCraft commands; every change from one request is one Undo step." => {
+            "เครื่องมือผู้ช่วยทำงานผ่านคำสั่งของ GridCraft การเปลี่ยนแปลงทั้งหมดจากคำขอหนึ่งครั้งจะเป็นการเลิกทำหนึ่งขั้น"
+        }
+        "Sending needs your agreement first. Allow it above." => "การส่งต้องได้รับความยินยอมก่อน โปรดอนุญาตด้านบน",
+        "Stopped." => "หยุดแล้ว",
+        "The window is not available." => "หน้าต่างไม่พร้อมใช้งาน",
+        "The window did not answer in time." => "หน้าต่างไม่ตอบกลับภายในเวลา",
+        "The Assistant could not start: {e}" => "ผู้ช่วยเริ่มทำงานไม่ได้: {e}",
         _ => return None,
     })
 }

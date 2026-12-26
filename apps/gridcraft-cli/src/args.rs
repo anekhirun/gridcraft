@@ -90,6 +90,22 @@ pub(crate) enum Command {
     /// project is preserved unchanged when the workbook is saved.
     #[command(after_help = EXIT_STATUS)]
     Vba(VbaArgs),
+    /// Check the Assistant provider settings and secret store (no network unless an opencode-go key is in the environment)
+    ///
+    /// Saves temporary OpenAI-compatible and local Ollama settings through the shared Craft AI
+    /// layer (secret store and connection file), confirms the API key never reaches the connection
+    /// file, and removes the temporary files. If `OPENCODE_GO_API_KEY` (or `OPENCODE_API_KEY`) is
+    /// set, tests connectivity to the configured endpoint without logging the key; otherwise that
+    /// part is skipped.
+    #[command(name = "assistant-check", after_help = EXIT_STATUS)]
+    AssistantCheck(AssistantCheckArgs),
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct AssistantCheckArgs {
+    /// JSON alone on stdout
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(Args, Debug)]

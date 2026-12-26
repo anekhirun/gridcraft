@@ -35,6 +35,13 @@ gridcraft-python = { path = "crates/python" }
 # Every craft-libs crate (craft-update, craft-window and the file-format crates here, craft-ui in
 # ui-egui, craft-print in the app, craft-web-api and craft-web-host in the web app) comes from one
 # craft-libs revision.
+# The shared AI layer: the contract (`craft-ai-core`), desktop secret stores and shared store
+# (`craft-ai-native`) and the app-facing client/OpenAI-compatible adapter (`craft-ai-client`).
+# `storytold/craft-libs` pins `craft-ai-agents` from this same reviewed revision; the local
+# `craft-ai-core` copy in this workspace is the one `craft-ai-client` speaks to (CORE-SYNC).
+craft-ai-core = { git = "https://github.com/storytold/craft-ai-integrations", rev = "d94a3593adcff504eaaad9e5aee4c84fd2f07a72", version = "0.1.0" }
+craft-ai-native = { git = "https://github.com/storytold/craft-ai-integrations", rev = "d94a3593adcff504eaaad9e5aee4c84fd2f07a72", version = "0.1.0" }
+craft-ai-client = { git = "https://github.com/storytold/craft-ai-integrations", rev = "d94a3593adcff504eaaad9e5aee4c84fd2f07a72", version = "0.1.0" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436", version = "=0.1.0", features = ["ui"] }
 # PDF RunLength encoding; this revision also fixes the vendored JBIG2 dependency for Git consumers.

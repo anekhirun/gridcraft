@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod assistant_check;
 mod check;
 mod commands;
 mod dax;

@@ -27,6 +27,7 @@ pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<i32, CliError> {
         Command::SandboxCheck(a) => return sandbox_check::run(&a, io),
         Command::PythonCheck(a) => return crate::python_check::run(&a, io),
         Command::Vba(a) => return crate::vba::run(&a, io).map(|()| 0),
+        Command::AssistantCheck(a) => return crate::assistant_check::run(&a, io).map(|()| 0),
     }
     .map(|()| 0)
 }

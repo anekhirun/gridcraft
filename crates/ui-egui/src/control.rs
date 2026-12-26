@@ -434,6 +434,13 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                     "Agents",
                     "{controlPort?: int, readRoot?: string, writeRoot?: string, whenAppClosed?: launch|headless|error} saves those settings → {settings, status, allowed, mcpFlag}",
                 ),
+                ("assistant.toggle", "Assistant", "{} opens or closes the Assistant sidebar; {open}"),
+                (
+                    "assistant.ask",
+                    "Ask the Assistant",
+                    "{text} opens the sidebar and sends a message; refused while busy or before a provider is configured; {sent}",
+                ),
+                ("assistant.inspect", "Assistant State", "{} returns {open, busy, ready, provider, form, transcript}"),
                 ("view.interfaceScale", "Interface Size", "{percent: 75–200 | \"auto\"} (100 = auto; clamped)"),
                 ("ui.window.minimize", "Minimize Window", ""),
                 ("ui.window.maximize", "Maximize Window", "{on: bool}"),
@@ -471,6 +478,12 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
         }
         "engine.journal" => ok(json!(app.session.journal.iter().map(|(id, p)| json!({"command": id, "params": p})).collect::<Vec<_>>())),
         "document.inspect" | "sheet.read" | "cell.get" | "selection.stats" => wrap(direct(app, method, p, false)),
+        "assistant.toggle" => {
+            crate::assistant::toggle(app);
+            ok(json!({"open": app.grid.pane.as_deref() == Some(crate::assistant::PANE)}))
+        }
+        "assistant.ask" => wrap(crate::assistant::ask(app, ctx, p)),
+        "assistant.inspect" => ok(crate::assistant::inspect(app)),
         "ui.inspect" => ok(inspect(app, ctx)),
         "view.scrollTo" => scroll_to(app, p),
         "ui.ribbon" => {
@@ -802,7 +815,7 @@ pub fn poll_agents(app: &mut SheetApp, ctx: &egui::Context) {
 
 /// Each open workbook by document uid, to see later which ones changed.
 #[cfg(not(target_arch = "wasm32"))]
-fn workbooks(app: &SheetApp) -> Vec<(u64, std::sync::Arc<gridcraft_engine::model::Workbook>)> {
+pub(crate) fn workbooks(app: &SheetApp) -> Vec<(u64, std::sync::Arc<gridcraft_engine::model::Workbook>)> {
     app.session.documents().iter().map(|d| (d.uid, d.wb.clone())).collect()
 }
 
@@ -810,7 +823,7 @@ fn workbooks(app: &SheetApp) -> Vec<(u64, std::sync::Arc<gridcraft_engine::model
 /// `roots` until they are saved (`SheetApp::agent_changed`). While queued agent input remains, the
 /// current state is kept for the next look.
 #[cfg(not(target_arch = "wasm32"))]
-fn mark_agent_changes(
+pub(crate) fn mark_agent_changes(
     app: &mut SheetApp,
     before: &[(u64, std::sync::Arc<gridcraft_engine::model::Workbook>)],
     roots: &std::sync::Arc<gridcraft_engine::file_access::AutomationRoots>,
