@@ -9,8 +9,8 @@ use crate::icons::{self, Icon};
 use crate::keytips::keytip_table;
 use crate::theme::{self, Cat, Tokens};
 use crate::widgets::{
-    big_button, big_button_accent, big_split_button, color_palette, icon_button, small_button, small_split_button, small_toggle_button, split_button,
-    toggle_button,
+    big_button, big_button_accent, big_split_button, color_palette, icon_button, small_button, small_split_button, small_split_button_accent,
+    small_toggle_button, split_button, toggle_button,
 };
 
 mod automate;
@@ -31,7 +31,7 @@ mod view;
 use automate::automate;
 use contextual::{chart_design, table_design};
 pub(crate) use controls::{ComboResult, editable_combo};
-use controls::{act, keytip};
+use controls::{act, keytip, ribbon_card_width_id};
 use data::data;
 use formulas::formulas;
 pub use home::FONTS;
@@ -67,7 +67,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     }
     egui::Panel::top("ribbon")
         .exact_size(h)
-        .frame(egui::Frame::NONE.fill(t.window).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
+        .frame(egui::Frame::NONE.fill(t.window).inner_margin(egui::Margin { left: 6, right: 6, top: 0, bottom: 6 }))
         .show(ui, |ui| {
             // Tabs row. In a narrow window the contextual tabs stay in view at its end, and the others
             // scroll beside them: a tab that comes and goes with what is selected must be reachable.
@@ -132,10 +132,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             let screen = ui.ctx().content_rect();
             let fits = (screen.right() - left - (left - screen.left()).max(0.0)).max(0.0);
             let card = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().min(fits), RIBBON_CARD_H));
+            ui.ctx().data_mut(|d| d.insert_temp(ribbon_card_width_id(), card.width()));
             ui.painter().rect_filled(card, 10.0, t.ribbon);
             ui.painter().rect_stroke(card, 10.0, Stroke::new(1.0, t.ribbon_border), StrokeKind::Inside);
-            // Leave the bottom-right corner free for the collapse chevron.
-            let inner = Rect::from_min_max(pos2(card.left() + 10.0, card.top() + 3.0), pos2(card.right() - 20.0, card.bottom() - 3.0));
+            // Inset the groups; the collapse chevron sits at the card's bottom-right corner.
+            let inner = card.shrink2(vec2(6.0, 3.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 // One scroll state per tab: a tab opened after scrolling another starts at its
                 // left edge, and a tab keeps its own offset while others are used.
@@ -153,7 +154,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 }
                 let scroll = area.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                         match app.ui.ribbon_tab.as_str() {
                             "Home" => home(app, ui),
                             "Insert" => insert(app, ui),

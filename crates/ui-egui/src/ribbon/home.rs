@@ -1,11 +1,12 @@
 use super::controls::{
-    ComboResult, Launcher, act, active_style, anchor_keytip, control_keytip, editable_combo, invoke, keytip, list_combo, menu_items, popup_command,
-    ribbon_group, sub_sep, theme_colors,
+    ComboResult, Launcher, act, active_style, anchor_keytip, compact_home, control_keytip, editable_combo, invoke, keytip, list_combo, menu_items,
+    popup_command, ribbon_group, sub_sep, theme_colors,
 };
 use super::galleries::{cell_style_gallery, table_gallery};
 use super::{
     HAlign, Icon, Key, Modifiers, Rect, Sense, SheetApp, StrokeKind, Style, Tokens, Ui, VAlign, big_button, big_split_button, color_palette,
-    icon_button, icons, json, keytip_table, pos2, small_button, small_split_button, small_toggle_button, split_button, theme, toggle_button, vec2,
+    icon_button, icons, json, keytip_table, pos2, small_button, small_split_button, small_split_button_accent, small_toggle_button, split_button,
+    theme, toggle_button, vec2,
 };
 
 /// The Borders menu: label and the preset the item applies.
@@ -180,6 +181,11 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                         ],
                     );
                 });
+                let strike = toggle_button(ui, Icon::Strike, st.font.strike, "Strikethrough");
+                control_keytip(app, ui, &strike, "home.strikethrough");
+                if strike.clicked() {
+                    act(app, "home.strikethrough", json!({}));
+                }
                 sub_sep(ui);
                 // The face shows the preset a click applies, so its name is part of the control's state.
                 let border_state = BORDER_MENU
@@ -219,9 +225,11 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                         app.open_dialog("formatCells", json!({"tab": "Border"}));
                     }
                 });
-                sub_sep(ui);
+            });
+            ui.horizontal(|ui| {
                 let fill = app.grid.last_fill.clone();
-                let (f, fa) = small_split_button(ui, Icon::Fill, "Fill", "Fill Color");
+                let fill_color = crate::widgets::parse_hex_color(&fill);
+                let (f, fa) = small_split_button_accent(ui, Icon::Fill, fill_color, "Fill", "Fill Color");
                 control_keytip(app, ui, &fa, "home.fillColor");
                 if f.clicked() {
                     act(app, "home.fillColor", json!({"color": fill}));
@@ -240,7 +248,8 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                         }
                     });
                 let fc = app.grid.last_font_color.clone();
-                let (c, ca) = small_split_button(ui, Icon::FontColor, "Font Color", "Font Color");
+                let fc_color = crate::widgets::parse_hex_color(&fc);
+                let (c, ca) = small_split_button_accent(ui, Icon::FontColor, fc_color, "Font Color", "Font Color");
                 control_keytip(app, ui, &ca, "home.fontColor");
                 if c.clicked() {
                     act(app, "home.fontColor", json!({"color": fc}));
@@ -296,11 +305,6 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                         ],
                     );
                 });
-                let wrap = small_toggle_button(ui, Icon::Wrap, "Wrap Text", "Wrap Text", st.align.wrap);
-                control_keytip(app, ui, &wrap, "home.wrapText");
-                if wrap.clicked() {
-                    act(app, "home.wrapText", json!({}));
-                }
             });
             ui.horizontal(|ui| {
                 for (icon, h, id, tip) in [
@@ -316,6 +320,7 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                         act(app, id, json!({}));
                     }
                 }
+                sub_sep(ui);
                 let dec = icon_button(ui, Icon::IndentDec, t.text, "Decrease Indent", vec2(24.0, 24.0));
                 control_keytip(app, ui, &dec, "home.decreaseIndent");
                 if dec.clicked() {
@@ -325,6 +330,13 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                 control_keytip(app, ui, &inc, "home.increaseIndent");
                 if inc.clicked() {
                     act(app, "home.increaseIndent", json!({}));
+                }
+            });
+            ui.horizontal(|ui| {
+                let wrap = small_toggle_button(ui, Icon::Wrap, "Wrap Text", "Wrap Text", st.align.wrap);
+                control_keytip(app, ui, &wrap, "home.wrapText");
+                if wrap.clicked() {
+                    act(app, "home.wrapText", json!({}));
                 }
                 let (m, ma) = small_split_button(ui, Icon::Merge, "Merge & Center", "Merge & Center");
                 control_keytip(app, ui, &ma, "home.mergeCenter");
@@ -387,115 +399,22 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
             });
         });
     });
+    let compact = compact_home(ui.ctx());
     // Styles
     ribbon_group(ui, app, "Styles", Launcher::None, |ui, app| {
-        let cf = big_button(ui, Icon::CondFormat, "Conditional\nFormatting", "Conditional Formatting", true);
-        anchor_keytip(app, ui, &cf, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]);
-        egui::Popup::menu(&cf).show(|ui| cf_menu(app, ui));
-        let ft = big_button(ui, Icon::FormatTable, "Format\nas Table", "Format as Table", true);
-        anchor_keytip(app, ui, &ft, &["table.style"]);
-        egui::Popup::menu(&ft).show(|ui| table_gallery(app, ui, "home.formatAsTable"));
-        let cs = big_button(ui, Icon::CellStyles, "Cell\nStyles", "Cell Styles", true);
-        anchor_keytip(app, ui, &cs, &["home.newCellStyle"]);
-        egui::Popup::menu(&cs).show(|ui| cell_style_gallery(app, ui));
+        if compact {
+            ui.vertical(|ui| styles_controls(app, ui, true));
+        } else {
+            styles_controls(app, ui, false);
+        }
     });
     // Cells
     ribbon_group(ui, app, "Cells", Launcher::None, |ui, app| {
-        let ins = big_button(ui, Icon::Insert, "Insert", "Insert", true);
-        for sequence in keytip_table::group_extension(
-            app.keytips.prefix().unwrap_or_default(),
-            &["dialog:insertCells", "home.insertRows", "home.insertColumns", "home.insertSheet"],
-        ) {
-            keytip(app, ui, sequence, ins.rect.center_bottom());
+        if compact {
+            ui.vertical(|ui| cells_controls(app, ui, true));
+        } else {
+            cells_controls(app, ui, false);
         }
-        egui::Popup::menu(&ins).show(|ui| {
-            menu_items(
-                app,
-                ui,
-                &[
-                    ("Insert Cells…", "dialog:insertCells", json!({})),
-                    ("Insert Sheet Rows", "home.insertRows", json!({})),
-                    ("Insert Sheet Columns", "home.insertColumns", json!({})),
-                    ("Insert Sheet", "home.insertSheet", json!({})),
-                ],
-            );
-        });
-        let del = big_button(ui, Icon::Delete, "Delete", "Delete", true);
-        for sequence in keytip_table::group_extension(
-            app.keytips.prefix().unwrap_or_default(),
-            &["dialog:deleteCells", "home.deleteRows", "home.deleteColumns", "home.deleteSheet"],
-        ) {
-            keytip(app, ui, sequence, del.rect.center_bottom());
-        }
-        egui::Popup::menu(&del).show(|ui| {
-            menu_items(
-                app,
-                ui,
-                &[
-                    ("Delete Cells…", "dialog:deleteCells", json!({})),
-                    ("Delete Sheet Rows", "home.deleteRows", json!({})),
-                    ("Delete Sheet Columns", "home.deleteColumns", json!({})),
-                    ("Delete Sheet", "home.deleteSheet", json!({})),
-                ],
-            );
-        });
-        let fmt = big_button(ui, Icon::Format, "Format", "Format", true);
-        for sequence in keytip_table::group_extension(
-            app.keytips.prefix().unwrap_or_default(),
-            &[
-                "dialog:rowHeight",
-                "home.autofitRowHeight",
-                "dialog:columnWidth",
-                "home.autofitColumnWidth",
-                "dialog:defaultWidth",
-                "home.hideRows",
-                "home.hideColumns",
-                "home.unhideRows",
-                "home.unhideColumns",
-                "sheet.hide",
-                "sheet.unhide",
-                "dialog:renameSheet",
-                "dialog:moveSheet",
-                "dialog:protectSheet",
-                "home.lockCell",
-                "dialog:formatCells",
-            ],
-        ) {
-            keytip(app, ui, sequence, fmt.rect.center_bottom());
-        }
-        let format_keys = matches!(app.keytips.prefix(), Some("HO" | "OC"));
-        let mut format_popup = egui::Popup::menu(&fmt);
-        if format_keys {
-            format_popup = format_popup.open_memory(egui::SetOpenCommand::Bool(true));
-        }
-        let protect_label = if app.active_sheet_protected() { "Unprotect Sheet…" } else { "Protect Sheet…" };
-        format_popup.show(|ui| {
-            menu_items(
-                app,
-                ui,
-                &[
-                    ("Row Height…", "dialog:rowHeight", json!({})),
-                    ("AutoFit Row Height", "home.autofitRowHeight", json!({})),
-                    ("Column Width…", "dialog:columnWidth", json!({})),
-                    ("AutoFit Column Width", "home.autofitColumnWidth", json!({})),
-                    ("Default Width…", "dialog:defaultWidth", json!({})),
-                    ("-", "", json!(null)),
-                    ("Hide Rows", "home.hideRows", json!({})),
-                    ("Hide Columns", "home.hideColumns", json!({})),
-                    ("Unhide Rows", "home.unhideRows", json!({})),
-                    ("Unhide Columns", "home.unhideColumns", json!({})),
-                    ("Hide Sheet", "sheet.hide", json!({})),
-                    ("Unhide Sheet…", "sheet.unhide", json!({})),
-                    ("-", "", json!(null)),
-                    ("Rename Sheet", "dialog:renameSheet", json!({})),
-                    ("Move or Copy Sheet…", "dialog:moveSheet", json!({})),
-                    ("-", "", json!(null)),
-                    (protect_label, "dialog:protectSheet", json!({})),
-                    ("Lock Cell", "home.lockCell", json!({})),
-                    ("Format Cells…", "dialog:formatCells", json!({})),
-                ],
-            );
-        });
     });
     // Editing
     ribbon_group(ui, app, "Editing", Launcher::None, |ui, app| {
@@ -595,6 +514,124 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                 ],
             );
         });
+    });
+}
+
+/// A Home group button: a full-size big button normally, or a small one in a narrow window.
+fn home_group_button(ui: &mut Ui, compact: bool, icon: Icon, big_label: &str, small_label: &str, tip: &str) -> egui::Response {
+    if compact { small_button(ui, icon, small_label, tip, true) } else { big_button(ui, icon, big_label, tip, true) }
+}
+
+/// Styles › Conditional Formatting, Format as Table and Cell Styles, big or stacked small in a
+/// narrow window.
+fn styles_controls(app: &mut SheetApp, ui: &mut Ui, compact: bool) {
+    let cf = home_group_button(ui, compact, Icon::CondFormat, "Conditional\nFormatting", "Conditional Formatting", "Conditional Formatting");
+    anchor_keytip(app, ui, &cf, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]);
+    egui::Popup::menu(&cf).show(|ui| cf_menu(app, ui));
+    let ft = home_group_button(ui, compact, Icon::FormatTable, "Format\nas Table", "Format as Table", "Format as Table");
+    anchor_keytip(app, ui, &ft, &["table.style"]);
+    egui::Popup::menu(&ft).show(|ui| table_gallery(app, ui, "home.formatAsTable"));
+    let cs = home_group_button(ui, compact, Icon::CellStyles, "Cell\nStyles", "Cell Styles", "Cell Styles");
+    anchor_keytip(app, ui, &cs, &["home.newCellStyle"]);
+    egui::Popup::menu(&cs).show(|ui| cell_style_gallery(app, ui));
+}
+
+/// Cells › Insert, Delete and Format, big or stacked small in a narrow window.
+fn cells_controls(app: &mut SheetApp, ui: &mut Ui, compact: bool) {
+    let ins = home_group_button(ui, compact, Icon::Insert, "Insert", "Insert", "Insert");
+    for sequence in keytip_table::group_extension(
+        app.keytips.prefix().unwrap_or_default(),
+        &["dialog:insertCells", "home.insertRows", "home.insertColumns", "home.insertSheet"],
+    ) {
+        keytip(app, ui, sequence, ins.rect.center_bottom());
+    }
+    egui::Popup::menu(&ins).show(|ui| {
+        menu_items(
+            app,
+            ui,
+            &[
+                ("Insert Cells…", "dialog:insertCells", json!({})),
+                ("Insert Sheet Rows", "home.insertRows", json!({})),
+                ("Insert Sheet Columns", "home.insertColumns", json!({})),
+                ("Insert Sheet", "home.insertSheet", json!({})),
+            ],
+        );
+    });
+    let del = home_group_button(ui, compact, Icon::Delete, "Delete", "Delete", "Delete");
+    for sequence in keytip_table::group_extension(
+        app.keytips.prefix().unwrap_or_default(),
+        &["dialog:deleteCells", "home.deleteRows", "home.deleteColumns", "home.deleteSheet"],
+    ) {
+        keytip(app, ui, sequence, del.rect.center_bottom());
+    }
+    egui::Popup::menu(&del).show(|ui| {
+        menu_items(
+            app,
+            ui,
+            &[
+                ("Delete Cells…", "dialog:deleteCells", json!({})),
+                ("Delete Sheet Rows", "home.deleteRows", json!({})),
+                ("Delete Sheet Columns", "home.deleteColumns", json!({})),
+                ("Delete Sheet", "home.deleteSheet", json!({})),
+            ],
+        );
+    });
+    let fmt = home_group_button(ui, compact, Icon::Format, "Format", "Format", "Format");
+    for sequence in keytip_table::group_extension(
+        app.keytips.prefix().unwrap_or_default(),
+        &[
+            "dialog:rowHeight",
+            "home.autofitRowHeight",
+            "dialog:columnWidth",
+            "home.autofitColumnWidth",
+            "dialog:defaultWidth",
+            "home.hideRows",
+            "home.hideColumns",
+            "home.unhideRows",
+            "home.unhideColumns",
+            "sheet.hide",
+            "sheet.unhide",
+            "dialog:renameSheet",
+            "dialog:moveSheet",
+            "dialog:protectSheet",
+            "home.lockCell",
+            "dialog:formatCells",
+        ],
+    ) {
+        keytip(app, ui, sequence, fmt.rect.center_bottom());
+    }
+    let format_keys = matches!(app.keytips.prefix(), Some("HO" | "OC"));
+    let mut format_popup = egui::Popup::menu(&fmt);
+    if format_keys {
+        format_popup = format_popup.open_memory(egui::SetOpenCommand::Bool(true));
+    }
+    let protect_label = if app.active_sheet_protected() { "Unprotect Sheet…" } else { "Protect Sheet…" };
+    format_popup.show(|ui| {
+        menu_items(
+            app,
+            ui,
+            &[
+                ("Row Height…", "dialog:rowHeight", json!({})),
+                ("AutoFit Row Height", "home.autofitRowHeight", json!({})),
+                ("Column Width…", "dialog:columnWidth", json!({})),
+                ("AutoFit Column Width", "home.autofitColumnWidth", json!({})),
+                ("Default Width…", "dialog:defaultWidth", json!({})),
+                ("-", "", json!(null)),
+                ("Hide Rows", "home.hideRows", json!({})),
+                ("Hide Columns", "home.hideColumns", json!({})),
+                ("Unhide Rows", "home.unhideRows", json!({})),
+                ("Unhide Columns", "home.unhideColumns", json!({})),
+                ("Hide Sheet", "sheet.hide", json!({})),
+                ("Unhide Sheet…", "sheet.unhide", json!({})),
+                ("-", "", json!(null)),
+                ("Rename Sheet", "dialog:renameSheet", json!({})),
+                ("Move or Copy Sheet…", "dialog:moveSheet", json!({})),
+                ("-", "", json!(null)),
+                (protect_label, "dialog:protectSheet", json!({})),
+                ("Lock Cell", "home.lockCell", json!({})),
+                ("Format Cells…", "dialog:formatCells", json!({})),
+            ],
+        );
     });
 }
 

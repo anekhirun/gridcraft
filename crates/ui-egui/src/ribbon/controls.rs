@@ -32,6 +32,17 @@ impl Launcher {
     }
 }
 
+/// The width of the ribbon card laid out this frame, recorded before its groups are drawn so
+/// tabs can compact themselves in a narrow window.
+pub(super) fn ribbon_card_width_id() -> egui::Id {
+    egui::Id::unique("ribbon_card_width")
+}
+
+/// Whether the ribbon is narrow enough that the Home tab should use compact columns.
+pub(super) fn compact_home(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<f32>(ribbon_card_width_id())).unwrap_or(f32::INFINITY) < 1360.0
+}
+
 /// One ribbon group: its controls on top, its compact caption centred underneath, a full-height
 /// vertical rule after it and, when `launcher` is set, a `[↘]` dialog box launcher at its
 /// bottom-right corner.
@@ -44,7 +55,7 @@ pub(super) fn ribbon_group(ui: &mut Ui, app: &mut SheetApp, name: &str, launcher
     let left_x = ui.cursor().min.x;
     let content = ui
         .allocate_ui_with_layout(vec2(10000.0, RIBBON_TOP_H), egui::Layout::left_to_right(egui::Align::Min), |ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.spacing_mut().item_spacing = vec2(2.5, 1.5);
             add(ui, app);
         })
         .response
@@ -86,9 +97,9 @@ pub(super) fn ribbon_group(ui: &mut Ui, app: &mut SheetApp, name: &str, launcher
             }
         }
     }
-    let sep_x = left_x + width + 5.0;
+    let sep_x = left_x + width + 4.0;
     ui.painter().line_segment([pos2(sep_x, top_y + 2.0), pos2(sep_x, top_y + RIBBON_GROUP_H - 2.0)], Stroke::new(1.0, t.separator));
-    ui.add_space(11.0);
+    ui.add_space(8.0);
 }
 
 /// A full-height vertical rule between two top-level ribbon groups (used by contextual and Python

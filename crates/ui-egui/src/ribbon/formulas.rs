@@ -1,5 +1,7 @@
 use super::controls::{Launcher, act, anchor_keytip, control_keytip, invoke, keytip, menu_items, popup_command, ribbon_group};
-use super::{Cat, Icon, SheetApp, Tokens, Ui, big_button, big_button_accent, big_split_button, json, keytip_table, small_button, small_split_button};
+use super::{
+    Cat, Icon, SheetApp, Tokens, Ui, big_button, big_button_accent, big_split_button, json, keytip_table, small_button, small_split_button, theme,
+};
 use crate::function_library;
 use crate::icons::FnGlyph;
 
@@ -56,12 +58,90 @@ const LIBRARY: [LibraryItem; 8] = [
     LibraryItem::new("More Functions", LibraryMenu::More, (FnGlyph::Dots, Cat::Slate), "formulas.moreFunctions"),
 ];
 
+/// Whether splitting before `next` (after `prev`) would break a combining cluster or a Thai
+/// leading vowel from its consonant.
+fn unsafe_line_break(prev: char, next: char) -> bool {
+    let thai_leading = ('\u{0E40}'..='\u{0E44}').contains(&prev);
+    let combining = matches!(next,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{0E30}' | '\u{0E31}' | '\u{0E33}'..='\u{0E3A}' | '\u{0E45}' | '\u{0E47}'..='\u{0E4E}'
+    );
+    thai_leading || combining
+}
+
+/// Wraps a translated Function Library label onto at most two lines. The catalog key is always
+/// the original single-line label; the break is chosen here so no extra translation keys are
+/// needed and long scripts (Thai, CJK) stay compact too.
+fn library_label(app: &SheetApp, ui: &Ui, key: &str) -> String {
+    let label = app.ui.language.tr(key);
+    if label.contains('\n') {
+        return label.to_owned();
+    }
+    let font = theme::ui_font(12.0);
+    let text_color = Tokens::get(ui.ctx()).text;
+    let width = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), text_color).size().x;
+    if width(label) <= 58.0 {
+        return label.to_owned();
+    }
+    if let Some(i) = label.find(" & ") {
+        let left = label[..i + 2].trim_end();
+        let right = label[i + 2..].trim_start();
+        if !left.is_empty() && !right.is_empty() {
+            return format!("{left}\n{right}");
+        }
+    }
+    let mut best: Option<(f32, usize)> = None;
+    for (idx, ch) in label.char_indices() {
+        if ch != ' ' {
+            continue;
+        }
+        let left = label[..idx].trim_end();
+        let right = label[idx..].trim_start();
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        let score = width(left).max(width(right));
+        if best.is_none_or(|(s, _)| score < s) {
+            best = Some((score, idx));
+        }
+    }
+    if let Some((_, idx)) = best {
+        return format!("{}\n{}", label[..idx].trim_end(), label[idx..].trim_start());
+    }
+    // No spaces: use the dictionary/UAX line-break opportunities (Thai word boundaries included),
+    // and fall back to a cluster-safe split when the script offers none.
+    let mut candidates: Vec<usize> =
+        crate::text_thai::bounded_line_breaks(label, None).0.into_iter().map(|brk| brk.offset).filter(|idx| *idx > 0 && *idx < label.len()).collect();
+    if candidates.is_empty() {
+        let chars: Vec<(usize, char)> = label.char_indices().collect();
+        for (n, &(idx, _)) in chars.iter().enumerate().skip(1) {
+            if !unsafe_line_break(chars[n - 1].1, chars[n].1) {
+                candidates.push(idx);
+            }
+        }
+    }
+    for idx in candidates {
+        let score = width(&label[..idx]).max(width(&label[idx..]));
+        if best.is_none_or(|(s, _)| score < s) {
+            best = Some((score, idx));
+        }
+    }
+    match best {
+        Some((_, idx)) if idx > 0 && idx < label.len() => format!("{}\n{}", &label[..idx], &label[idx..]),
+        _ => label.to_owned(),
+    }
+}
+
 /// One Function Library category button: a large vertical button with a coloured book and label
 /// that opens the category's menu.
 fn library_button(app: &mut SheetApp, ui: &mut Ui, item: &LibraryItem) {
     let (glyph, cat) = item.book;
     let accent = Some(Tokens::get(ui.ctx()).cat(cat));
-    let anchor = big_button_accent(ui, Icon::FnBook(glyph), accent, item.label, item.label, true);
+    let label = library_label(app, ui, item.label);
+    let anchor = big_button_accent(ui, Icon::FnBook(glyph), accent, &label, item.label, false);
     control_keytip(app, ui, &anchor, item.keytip);
     let forced = invoke(app, item.keytip);
     egui::Popup::menu(&anchor).open_memory(popup_command(forced, anchor.clicked())).show(|ui| match item.menu {
@@ -75,6 +155,8 @@ fn library_button(app: &mut SheetApp, ui: &mut Ui, item: &LibraryItem) {
 /// vertical buttons, the Python group, defined names, auditing and calculation.
 pub(super) fn formulas(app: &mut SheetApp, ui: &mut Ui) {
     ribbon_group(ui, app, "Function Library", Launcher::None, |ui, app| {
+        // Ten big books share this group: keep their gaps slightly tighter than other groups.
+        ui.spacing_mut().item_spacing.x = 1.5;
         let __k = big_button(ui, Icon::Function, "Insert\nFunction", "Insert Function (⇧F3)", false);
         control_keytip(app, ui, &__k, "dialog:insertFunction");
         if __k.clicked() {

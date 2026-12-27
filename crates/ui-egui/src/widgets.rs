@@ -102,6 +102,9 @@ pub fn toggle_button(ui: &mut Ui, icon: Icon, on: bool, tip: &str) -> Response {
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
     icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(SMALL_ICON, SMALL_ICON)), icon, t.text);
+    let name = tr(ui, tip);
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name));
     resp.on_hover_text(tip_text(ui, tip))
 }
 
@@ -313,6 +316,11 @@ pub fn split_button_with_icon(
 /// A small ribbon split button with a label (Error Checking): the icon and label run the default
 /// action, the arrow at the right opens a menu. Returns (main response, arrow response).
 pub fn small_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (Response, Response) {
+    small_split_button_accent(ui, icon, None, label, tip)
+}
+
+/// [`small_split_button`] whose icon carries a live colour strip beneath it (Fill, Font Color).
+pub fn small_split_button_accent(ui: &mut Ui, icon: Icon, accent: Option<Color32>, label: &str, tip: &str) -> (Response, Response) {
     let t = Tokens::get(ui.ctx());
     let font = theme::ui_font(SMALL_LABEL);
     let label = tr(ui, label);
@@ -335,7 +343,11 @@ pub fn small_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (R
         }
         ui.painter().line_segment([pos2(main.right(), rect.top() + 3.0), pos2(main.right(), rect.bottom() - 3.0)], Stroke::new(1.0, t.separator));
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(SMALL_ICON, SMALL_ICON)), icon, t.text);
+    let icon_cy = if accent.is_some() { rect.center().y - 1.0 } else { rect.center().y };
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, icon_cy), vec2(SMALL_ICON, SMALL_ICON)), icon, t.text);
+    if let Some(c) = accent {
+        ui.painter().rect_filled(Rect::from_min_size(pos2(rect.left() + 4.0, rect.bottom() - 4.0), vec2(16.0, 2.5)), 1.0, c);
+    }
     ui.painter().text(pos2(rect.left() + 23.0, rect.center().y), Align2::LEFT_CENTER, label, font, t.text);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(arrow.center().x, rect.center().y + 1.0), vec2(10.0, 10.0)), Icon::Chevron, t.text_dim);
     let tip = tip_text(ui, tip);
@@ -380,6 +392,11 @@ pub fn parse_hex(text: &str) -> Option<[u8; 3]> {
         [r1, r2, g1, g2, b1, b2] => Some([byte(r1, r2)?, byte(g1, g2)?, byte(b1, b2)?]),
         _ => None,
     }
+}
+
+/// The same colour forms as [`parse_hex`], as a [`Color32`].
+pub fn parse_hex_color(text: &str) -> Option<Color32> {
+    parse_hex(text).map(|c| Color32::from_rgb(c[0], c[1], c[2]))
 }
 
 /// Puts `hex` first in the recent colours, once, keeping at most [`RECENT_COLORS`].
