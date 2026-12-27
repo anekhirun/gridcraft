@@ -8,6 +8,7 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use gridcraft_engine::Session;
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_ui_egui::formula_bar::{BarLayout, MAX_LINES, one_line};
+use gridcraft_ui_egui::theme::Tokens;
 use gridcraft_ui_egui::widgets::{Lang, code_editor};
 use gridcraft_ui_egui::{SheetApp, theme};
 use serde_json::json;
@@ -590,4 +591,34 @@ fn code_editor_indents_and_keeps_indentation() {
     h.input_mut().events.push(Event::Text("z".into()));
     h.run_steps(1);
     assert_eq!(h.state().text, "if x:\n    y = 1\n        z");
+}
+
+fn shape_has_stroke(shape: &egui::Shape, region: Rect, color: egui::Color32) -> bool {
+    match shape {
+        egui::Shape::LineSegment { points, stroke } => stroke.color == color && points.iter().any(|p| region.contains(*p)),
+        egui::Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(color) && p.points.iter().any(|p| region.contains(*p)),
+        egui::Shape::Rect(r) => r.stroke.color == color && r.stroke.width > 0.0 && r.rect.intersects(region),
+        egui::Shape::Vec(v) => v.iter().any(|s| shape_has_stroke(s, region, color)),
+        _ => false,
+    }
+}
+
+#[test]
+fn editing_shows_a_red_cancel_and_green_enter_inside_the_button_capsule() {
+    let mut h = harness(blank());
+    h.state_mut().begin_edit(None, true);
+    h.run_steps(3);
+    let l = layout(&h);
+    let t = Tokens::light();
+    let capsule = h.output().shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(r) => {
+            r.fill == t.input_bg && r.rect.contains(l.buttons.center()) && (r.rect.height() - 24.0).abs() < 0.5 && r.rect.width() >= 78.0
+        }
+        _ => false,
+    });
+    assert!(capsule, "the Cancel/Enter/Fx buttons sit in a rounded white capsule: {:?}", l.buttons);
+    let cancel = Rect::from_min_size(l.buttons.min, vec2(22.0, 24.0)).expand(2.0);
+    let enter = Rect::from_min_size(l.buttons.min + vec2(26.0, 0.0), vec2(22.0, 24.0)).expand(2.0);
+    assert!(h.output().shapes.iter().any(|s| shape_has_stroke(&s.shape, cancel, t.danger)), "the Cancel button is red while editing");
+    assert!(h.output().shapes.iter().any(|s| shape_has_stroke(&s.shape, enter, t.accent)), "the Enter button is green while editing");
 }

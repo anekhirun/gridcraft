@@ -340,10 +340,11 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                     }
                                     let r = r.shrink2(vec2(0.0, 1.0));
                                     if active {
-                                        ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), r.top() - 2.0), r.max), 4.0, t.tab_active);
+                                        let card = Rect::from_min_max(pos2(r.left(), r.top() - 2.0), r.max);
+                                        ui.painter().rect_filled(card, egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, t.tab_active);
                                         ui.painter().rect_stroke(
-                                            Rect::from_min_max(pos2(r.left(), r.top() - 2.0), r.max),
-                                            4.0,
+                                            card,
+                                            egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 },
                                             Stroke::new(1.0, t.ribbon_border),
                                             StrokeKind::Inside,
                                         );
@@ -351,11 +352,13 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                         ui.painter().rect_filled(r, 4.0, t.hover);
                                     }
                                     if let Some(c) = color {
-                                        let band = Rect::from_min_size(pos2(r.left() + 6.0, r.bottom() - 4.0), vec2(r.width() - 12.0, 3.0));
-                                        ui.painter().rect_filled(band, 1.0, theme::color32(c));
+                                        let band =
+                                            Rect::from_min_size(pos2(r.left() + 6.0, r.bottom() - 4.5), vec2((r.width() - 12.0).max(8.0), 3.0));
+                                        ui.painter().rect_filled(band, 1.5, theme::color32(c));
                                     } else if active {
-                                        let band = Rect::from_center_size(pos2(r.center().x, r.bottom() - 3.0), vec2(tw.min(48.0), 2.5));
-                                        ui.painter().rect_filled(band, 1.0, t.accent);
+                                        let band =
+                                            Rect::from_min_size(pos2(r.left() + 6.0, r.bottom() - 3.5), vec2((r.width() - 12.0).max(8.0), 3.0));
+                                        ui.painter().rect_filled(band, 1.5, t.accent);
                                     }
                                     if renaming {
                                         let mut text = app.grid.rename_text.clone();
@@ -506,7 +509,9 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
         |ui| {
             // A right-click anywhere on the status bar opens the statistics menu, the text included, so its labels are not
             // selectable. The zoom and view controls sense clicks and handle their own.
-            let background = ui.interact(ui.max_rect(), egui::Id::unique("gridcraft.status_bar"), Sense::click());
+            let bar_rect = ui.max_rect();
+            ui.painter().line_segment([bar_rect.left_top(), bar_rect.right_top()], Stroke::new(1.0, t.status_border));
+            let background = ui.interact(bar_rect, egui::Id::unique("gridcraft.status_bar"), Sense::click());
             background.context_menu(|ui| status_bar_menu(app, ui));
             let text = |ui: &mut Ui, rich: egui::RichText| {
                 ui.add(egui::Label::new(rich).selectable(false));
@@ -586,15 +591,21 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                         (Icon::PageLayout, "Page Layout", "pageLayout", "view.pageLayout"),
                         (Icon::Normal, "Normal", "normal", "view.normal"),
                     ] {
-                        let (r, resp) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(vec2(30.0, 22.0), Sense::click());
                         let cur = app.session.active().and_then(|d| d.wb.active().map(|s| s.view.as_str())).unwrap_or("normal");
-                        if cur == mode {
-                            ui.painter().rect_filled(r, 3.0, t.pressed);
+                        let selected = cur == mode;
+                        if selected {
+                            ui.painter().rect_filled(r, 4.0, t.pressed);
+                            let bar = Rect::from_min_size(pos2(r.left() + 5.0, r.bottom() - 2.0), vec2(r.width() - 10.0, 2.0));
+                            ui.painter().rect_filled(bar, 1.0, t.accent);
                         } else if resp.hovered() {
-                            ui.painter().rect_filled(r, 3.0, t.hover);
+                            ui.painter().rect_filled(r, 4.0, t.hover);
                         }
-                        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, t.text_dim);
-                        if resp.on_hover_text(tip).clicked() {
+                        let ink = if selected { t.accent } else { t.text_dim };
+                        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, ink);
+                        let label = app.ui.language.tr(tip);
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
+                        if resp.on_hover_text(label).clicked() {
                             app.run_or_alert(cmd, json!({}));
                         }
                     }

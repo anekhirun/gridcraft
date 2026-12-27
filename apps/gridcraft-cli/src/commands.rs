@@ -191,17 +191,21 @@ fn info(a: &InfoArgs, io: &mut Io) -> Result<(), CliError> {
 /// link (the same device and inode). An `out` that doesn't exist yet can't be the input.
 fn names_the_same_file(input: &Path, out: &Path) -> bool {
     let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(out)) else { return false };
-    if a == b {
-        return true;
+    #[cfg(not(unix))]
+    {
+        a == b
     }
     #[cfg(unix)]
     {
+        if a == b {
+            return true;
+        }
         use std::os::unix::fs::MetadataExt;
         if let (Ok(a), Ok(b)) = (std::fs::metadata(&a), std::fs::metadata(&b)) {
             return (a.dev(), a.ino()) == (b.dev(), b.ino());
         }
+        false
     }
-    false
 }
 
 fn refuse_replace(input: &Path, out: &Path, overwrite: bool) -> Result<(), CliError> {

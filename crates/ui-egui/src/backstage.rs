@@ -28,8 +28,8 @@ mod python;
 use options::{options, platform};
 use print::{page_range_fields, print};
 
-/// Width of the navigation column.
-const NAV_W: f32 = 196.0;
+/// Width of the navigation column (TASK-700 measured 200 px at 125% = 160 pt).
+const NAV_W: f32 = 160.0;
 /// Width of the content column (pages are left-aligned like a document, not stretched).
 const CONTENT_W: f32 = 760.0;
 
@@ -187,7 +187,7 @@ pub struct Backstage {
 /// Save As file types: (extension, label). The first is the workbook itself; the others are
 /// exports that leave the workbook's own file and unsaved state alone.
 pub const SAVE_TYPES: [(&str, &str); 4] =
-    [("xlsx", "Excel Workbook (*.xlsx)"), ("csv", "CSV UTF-8 (Comma delimited) (*.csv)"), ("html", "Web Page (*.html)"), ("pdf", "PDF (*.pdf)")];
+    [("xlsx", "GridCraft Workbook (*.xlsx)"), ("csv", "CSV UTF-8 (Comma delimited) (*.csv)"), ("html", "Web Page (*.html)"), ("pdf", "PDF (*.pdf)")];
 
 impl Backstage {
     pub(crate) fn clear_recent_metadata(&mut self) {
@@ -240,8 +240,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let mut out = Outcome::default();
     #[cfg(not(target_arch = "wasm32"))]
     let mut exit = false;
-    let (nav_bg, nav_text, nav_sel) =
-        if t.dark { (t.accent_soft, t.text, Color32::from_white_alpha(30)) } else { (t.accent, Color32::WHITE, Color32::from_black_alpha(46)) };
+    let (nav_bg, nav_text, nav_sel) = (t.backstage_nav_bg, t.text, t.accent_soft);
     egui::Panel::left("backstage_nav")
         .exact_size(NAV_W)
         .resizable(false)
@@ -288,7 +287,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 }
             });
         });
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.ribbon)).show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.window)).show(ui, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin { left: 44, right: 32, top: 26, bottom: 32 }).show(ui, |ui| {
                 // Narrower in a narrow window: the page wraps instead of running off its edge.
@@ -367,19 +366,23 @@ fn save(app: &mut SheetApp, out: &mut Outcome) {
 
 // ---------------------------------------------------------------- navigation
 
-/// Allocates and paints one Backstage navigation row: selected or hover fill, icon, label and button semantics. Returns the row's click response.
+/// Allocates and paints one Backstage navigation row: selected or hover fill, green accent bar,
+/// icon, label and button semantics. Returns the row's click response.
 fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool, text: Color32, sel: Color32) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(NAV_W, 38.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 0.0, sel);
-        p.rect_filled(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), 0.0, text);
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(NAV_W, 38.0)), 0.0, sel);
+        p.rect_filled(Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), vec2(4.0, rect.height() - 8.0)), 2.0, t.accent);
     } else if resp.hovered() {
-        p.rect_filled(rect, 0.0, sel.gamma_multiply(0.55));
+        p.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 4.0, t.hover);
     }
-    icons::paint(p, Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(17.0, 17.0)), icon, text);
-    p.text(pos2(rect.left() + 50.0, rect.center().y), Align2::LEFT_CENTER, label, theme::ui_font(14.0), text);
+    let ink = if selected { t.accent } else { text };
+    icons::paint(p, Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), vec2(17.0, 17.0)), icon, ink);
+    let font = if selected { theme::ui_bold(14.0) } else { theme::ui_font(14.0) };
+    p.text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, label, font, text);
     resp
 }
 
@@ -398,46 +401,68 @@ fn section(ui: &mut Ui, lang: Language, title: &str) {
     ui.add_space(8.0);
 }
 
+/// A section heading drawn as the measured emerald capsule (`Recent` on Home/Open).
+fn section_pill(ui: &mut Ui, lang: Language, title: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        egui::Frame::NONE.fill(t.accent).corner_radius(14.0).inner_margin(egui::Margin::symmetric(16, 5)).show(ui, |ui| {
+            ui.label(RichText::new(lang.tr(title)).font(theme::ui_bold(14.0)).color(t.on_accent));
+        });
+    });
+    ui.add_space(8.0);
+}
+
 fn dim(ui: &mut Ui, text: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(text).font(theme::ui_font(12.5)).color(t.text_dim))
 }
 
-/// A new-workbook tile: a small sheet drawn in code over its name.
+/// A new-workbook tile: a small sheet drawn in code over its name. The blank workbook has the
+/// green A1 cell border; samples show a header tint and deterministic value bars.
 fn tile(ui: &mut Ui, label: &str, sample: Option<usize>) -> egui::Response {
     let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 140.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(121.0, 117.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let p = ui.painter();
-    let thumb = Rect::from_min_size(rect.min, vec2(rect.width(), 104.0));
+    let thumb = Rect::from_min_size(rect.min, vec2(rect.width(), 88.0));
     p.rect_filled(thumb, 4.0, t.grid_bg);
     let edge = if resp.hovered() { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.ribbon_border) };
-    let inner = thumb.shrink(10.0);
-    let (rows, cols) = (7, 4);
-    let (rh, cw) = (inner.height() / rows as f32, inner.width() / cols as f32);
+    let inner = thumb.shrink2(vec2(9.0, 7.0));
+    let (head_h, head_w) = (9.0, 10.0);
+    let cells = Rect::from_min_max(pos2(inner.left() + head_w, inner.top() + head_h), inner.max);
+    p.rect_filled(Rect::from_min_max(pos2(inner.left(), inner.top()), pos2(inner.right(), inner.top() + head_h)), 0.0, t.header_bg);
+    p.rect_filled(Rect::from_min_max(pos2(inner.left(), inner.top()), pos2(inner.left() + head_w, inner.bottom())), 0.0, t.header_bg);
+    let (rows, cols) = (6, 4);
+    let (rh, cw) = (cells.height() / rows as f32, cells.width() / cols as f32);
     if let Some(i) = sample {
-        // A header band and a few "values" so each sample reads differently from a blank book.
-        p.rect_filled(Rect::from_min_size(inner.min, vec2(inner.width(), rh)), 0.0, t.accent_soft);
-        for r in 1..rows {
-            let len = ((r * (i + 2) * 7 + i * 3) % 10) as f32 / 10.0;
-            let bar = Rect::from_min_size(
-                pos2(inner.left() + cw + 3.0, inner.top() + r as f32 * rh + 3.0),
-                vec2((cw * 3.0 - 6.0) * (0.25 + 0.75 * len), rh - 6.0),
-            );
-            p.rect_filled(bar, 1.0, t.accent.gamma_multiply(0.75));
+        // A tinted header row and deterministic values so samples read differently from a blank book.
+        p.rect_filled(Rect::from_min_size(cells.min, vec2(cells.width(), rh)), 0.0, t.accent_soft);
+        for r in 0..rows {
+            let len = (((r + 1) * (i + 2) * 7 + i * 3) % 10) as f32 / 10.0;
+            let bar_w = ((cw * 2.0 - 4.0) * (0.25 + 0.75 * len)).max(1.0);
+            let bar = Rect::from_min_size(pos2(cells.left() + cw + 2.0, cells.top() + r as f32 * rh + rh * 0.25), vec2(bar_w, (rh * 0.5).max(1.0)));
+            p.rect_filled(bar, 0.5, t.accent.gamma_multiply(0.75));
         }
+    } else {
+        // Blank workbook: green border around the A1 cell of the miniature spreadsheet.
+        let a1 = Rect::from_min_size(cells.min, vec2(cw, rh));
+        p.rect_filled(a1, 0.0, t.accent_soft);
+        p.rect_stroke(a1.shrink(0.5), 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
     }
     for r in 0..=rows {
-        let y = inner.top() + r as f32 * rh;
-        p.line_segment([pos2(inner.left(), y), pos2(inner.right(), y)], Stroke::new(1.0, t.gridline));
+        let y = cells.top() + r as f32 * rh;
+        p.line_segment([pos2(cells.left(), y), pos2(cells.right(), y)], Stroke::new(1.0, t.gridline));
     }
     for c in 0..=cols {
-        let x = inner.left() + c as f32 * cw;
-        p.line_segment([pos2(x, inner.top()), pos2(x, inner.bottom())], Stroke::new(1.0, t.gridline));
+        let x = cells.left() + c as f32 * cw;
+        p.line_segment([pos2(x, cells.top()), pos2(x, cells.bottom())], Stroke::new(1.0, t.gridline));
     }
+    p.line_segment([pos2(cells.left(), inner.top()), pos2(cells.left(), cells.bottom())], Stroke::new(1.0, t.header_line));
+    p.line_segment([pos2(inner.left(), cells.top()), pos2(inner.right(), cells.top())], Stroke::new(1.0, t.header_line));
     p.rect_stroke(thumb, 4.0, edge, StrokeKind::Inside);
-    let galley = p.layout(label.to_string(), theme::ui_font(12.5), t.text, rect.width());
-    p.galley(pos2(rect.left(), thumb.bottom() + 6.0), galley, t.text);
+    let galley = p.layout(label.to_string(), theme::ui_font(12.0), t.text, rect.width());
+    p.galley(pos2(rect.left(), thumb.bottom() + 5.0), galley, t.text);
     resp
 }
 
@@ -518,7 +543,7 @@ fn recent_list(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Ou
         if resp.hovered() {
             p.rect_filled(rect, 4.0, t.hover);
         }
-        icons::paint(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(20.0, 20.0)), Icon::Book, t.text);
+        icons::paint(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(20.0, 20.0)), Icon::Sheet, t.accent);
         // A long name or folder stops short of the column instead of running under it.
         let room = if modified_w > 0.0 { rect.right() - modified_w - 14.0 } else { rect.right() };
         let text = p.with_clip_rect(Rect::from_min_max(rect.min, pos2(room, rect.bottom())).intersect(p.clip_rect()));
@@ -666,12 +691,39 @@ fn square_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
 
 // ---------------------------------------------------------------- pages
 
+/// The greeting shown at the top of File › Home for an hour of the day (0–23).
+pub fn greeting_for_hour(hour: u32) -> &'static str {
+    match hour {
+        5..12 => "Good morning",
+        12..18 => "Good afternoon",
+        _ => "Good evening",
+    }
+}
+
+/// The greeting for the current local clock hour, using chrono's local clock natively and the
+/// shared UTC conversion in the browser (which has no host time zone API here).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn current_greeting() -> &'static str {
+    use chrono::Timelike;
+    greeting_for_hour(chrono::Local::now().hour())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn current_greeting() -> &'static str {
+    use gridcraft_engine::core::date::{DateSystem, datetime_from_serial, serial_from_unix_ms};
+    let hour = datetime_from_serial(DateSystem::D1900, serial_from_unix_ms(crate::now_ms())).map_or(12, |d| d.hour);
+    greeting_for_hour(hour)
+}
+
 fn home(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome, clear_recent: &mut bool) {
     let lang = app.ui.language;
+    let t = Tokens::get(ui.ctx());
+    ui.label(RichText::new(lang.tr(current_greeting())).font(theme::ui_bold(22.0)).color(t.text));
+    ui.add_space(12.0);
     section(ui, lang, "New");
     new_tiles(app, ui, out);
     ui.add_space(22.0);
-    section(ui, lang, "Recent");
+    section_pill(ui, lang, "Recent");
     clear_recent_button(app, ui, clear_recent);
     recent_list(app, ui, bs, out, 8);
     if app.ui.recent.len() > 8 {
@@ -710,7 +762,7 @@ fn open_page(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outc
     });
     ui.add_space(22.0);
     recovery_list(app, ui, bs, out);
-    section(ui, lang, "Recent");
+    section_pill(ui, lang, "Recent");
     clear_recent_button(app, ui, clear_recent);
     recent_list(app, ui, bs, out, usize::MAX);
 }
@@ -871,7 +923,7 @@ fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcom
     dim(ui, lang.tr("Save the workbook under another name or in another folder."));
     ui.add_space(14.0);
     let fmt = bs.save_format;
-    let current = SAVE_TYPES.iter().find(|(ext, _)| *ext == fmt).map_or("Excel Workbook (*.xlsx)", |(_, label)| *label);
+    let current = SAVE_TYPES.iter().find(|(ext, _)| *ext == fmt).map_or("GridCraft Workbook (*.xlsx)", |(_, label)| *label);
     ui.horizontal(|ui| {
         let label = ui.label(lang.tr("Save as type"));
         egui::ComboBox::from_id_salt("backstage_save_type")
@@ -1036,6 +1088,19 @@ fn account(app: &mut SheetApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greeting_follows_the_hour_in_english_and_thai() {
+        assert_eq!(greeting_for_hour(5), "Good morning");
+        assert_eq!(greeting_for_hour(11), "Good morning");
+        assert_eq!(greeting_for_hour(12), "Good afternoon");
+        assert_eq!(greeting_for_hour(17), "Good afternoon");
+        assert_eq!(greeting_for_hour(18), "Good evening");
+        assert_eq!(greeting_for_hour(4), "Good evening");
+        assert_eq!(Language::Th.tr("Good morning"), "สวัสดีตอนเช้า");
+        assert_eq!(Language::Th.tr("Good afternoon"), "สวัสดีตอนบ่าย");
+        assert_eq!(Language::Th.tr("Good evening"), "สวัสดีตอนเย็น");
+    }
 
     #[test]
     fn ages_are_told_in_words() {

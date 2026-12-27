@@ -3908,6 +3908,7 @@ dependencies = [
 name = "gridcraft-ui-egui"
 version = "0.20.0"
 dependencies = [
+ "chrono",
  "craft-automation",
  "craft-behavior",
  "craft-control",

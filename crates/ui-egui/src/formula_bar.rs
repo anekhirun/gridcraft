@@ -128,20 +128,39 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     let mut layout = BarLayout { height: h, ..Default::default() };
     let panel = egui::Panel::top("formula_bar")
         .exact_size(h)
-        .frame(egui::Frame::NONE.fill(t.window).inner_margin(egui::Margin { left: 8, right: 8, top: 3, bottom: 3 }))
+        .frame(egui::Frame::NONE.fill(t.formula_bar_bg).inner_margin(egui::Margin { left: 8, right: 8, top: 3, bottom: 3 }))
         .show(ui, |ui| {
             // Top-aligned: the Name Box and buttons stay on the first line as the field grows.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 layout.name_box = name_box(app, ui, &t);
+                // Vertical grip between the Name Box and the button capsule.
+                let grip_x = layout.name_box.right() + 6.0;
+                for dy in [-4.0, 0.0, 4.0] {
+                    ui.painter().circle_filled(pos2(grip_x, layout.name_box.center().y + dy), 1.15, t.text_dim);
+                }
                 ui.add_space(4.0);
                 let editing = app.editor.is_some();
-                let c = if editing { t.text } else { t.text_disabled };
-                let cancel = crate::widgets::icon_button(ui, Icon::Close, c, "Cancel", vec2(22.0, 24.0));
+                let cancel_color = if editing { t.danger } else { t.text_disabled };
+                let enter_color = if editing { t.accent } else { t.text_disabled };
+                // The capsule around Cancel, Enter and fx (normal cells); Python keeps its own strip.
+                if !python_here {
+                    let bx = ui.cursor().min.x;
+                    let by = ui.cursor().min.y;
+                    let capsule = Rect::from_min_size(pos2(bx - 2.0, by), vec2(22.0 + 4.0 + 22.0 + 4.0 + 26.0 + 4.0, 24.0));
+                    ui.painter().rect_filled(capsule, 6.0, t.input_bg);
+                    ui.painter().rect_stroke(capsule, 6.0, Stroke::new(1.0, if editing { t.accent } else { t.input_border }), StrokeKind::Inside);
+                    for dx in [22.0 + 2.0, 22.0 + 4.0 + 22.0 + 2.0] {
+                        let x = bx + dx;
+                        ui.painter().line_segment([pos2(x, by + 5.0), pos2(x, by + 19.0)], Stroke::new(1.0, t.separator));
+                    }
+                }
+                let cancel = crate::widgets::icon_button(ui, Icon::Close, cancel_color, "Cancel", vec2(22.0, 24.0));
                 if cancel.clicked() && editing {
                     app.cancel_edit();
                 }
-                if crate::widgets::icon_button(ui, Icon::Check, c, "Enter", vec2(22.0, 24.0)).clicked() && editing {
+                let enter = crate::widgets::icon_button(ui, Icon::Check, enter_color, "Enter", vec2(22.0, 24.0));
+                if enter.clicked() && editing {
                     // The Enter button is Enter: it takes the searched list's highlighted entry.
                     if let Some(ed) = app.editor.as_mut() {
                         ed.list_accept = true;
@@ -149,7 +168,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
                     app.commit_edit(0, 0, false, false);
                 }
                 // On a Python cell the PY badge takes fx's place, with Run Cell a line below it.
-                layout.buttons = cancel.rect;
+                layout.buttons = cancel.rect.union(enter.rect);
                 if python_here {
                     let menu = crate::python_plots::output_menu(app, ui);
                     layout.buttons = layout.buttons.union(menu);
@@ -175,8 +194,8 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
                 // The formula field fills the rest, as tall as the bar.
                 let avail = ui.available_width() - 24.0 - chip_width;
                 let field = Rect::from_min_size(ui.cursor().min, vec2(avail, ui.available_height()));
-                ui.painter().rect_filled(field, 4.0, t.input_bg);
-                ui.painter().rect_stroke(field, 4.0, Stroke::new(1.0, t.input_border), StrokeKind::Inside);
+                ui.painter().rect_filled(field, 5.0, t.input_bg);
+                ui.painter().rect_stroke(field, 5.0, Stroke::new(1.0, if editing { t.accent } else { t.input_border }), StrokeKind::Inside);
                 let inner = field.shrink2(vec2(6.0, 3.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 let id = egui::Id::unique("gridcraft.formula_bar");
@@ -641,8 +660,8 @@ fn name_box(app: &mut SheetApp, ui: &mut egui::Ui, t: &Tokens) -> Rect {
     let shown = app.name_box_text();
     let mut text = app.name_box.clone().unwrap_or(shown.clone());
     let rect = Rect::from_min_size(ui.cursor().min, vec2(118.0, 24.0));
-    ui.painter().rect_filled(rect, 4.0, t.input_bg);
-    ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, t.input_border), StrokeKind::Inside);
+    ui.painter().rect_filled(rect, 5.0, t.input_bg);
+    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, t.input_border), StrokeKind::Inside);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(6.0, 3.0), vec2(96.0, 18.0))));
     // The box has no visible label of its own: screen readers and the strict accessibility check
     // need a name (egui 0.37 makes unnamed text inputs a test failure).

@@ -48,6 +48,24 @@ pub struct Tokens {
     pub window: Color32,
     pub ribbon: Color32,
     pub ribbon_border: Color32,
+    /// Title bar fill and its white foreground (measured green in light mode).
+    pub title_bar_bg: Color32,
+    pub title_bar_fg: Color32,
+    pub title_bar_dim: Color32,
+    /// Translucent highlights for title-bar buttons (already alpha-blended over the bar).
+    pub title_bar_hover: Color32,
+    pub title_bar_pressed: Color32,
+    /// The centred command-search pill on the title bar.
+    pub title_bar_search_bg: Color32,
+    pub title_bar_search_fg: Color32,
+    pub title_bar_search_hint: Color32,
+    pub title_bar_search_border: Color32,
+    /// Formula-bar strip and the grey-green Select-All corner triangle.
+    pub formula_bar_bg: Color32,
+    pub select_all: Color32,
+    /// File Backstage navigation column and the status bar's top rule.
+    pub backstage_nav_bg: Color32,
+    pub status_border: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     pub text_disabled: Color32,
@@ -226,6 +244,19 @@ impl Tokens {
             window: pick(dark, Color32::from_rgb(0xF3, 0xF3, 0xF3), Color32::from_rgb(0x29, 0x29, 0x29)),
             ribbon: pick(dark, Color32::from_rgb(0xFF, 0xFF, 0xFF), Color32::from_rgb(0x33, 0x33, 0x33)),
             ribbon_border: pick(dark, Color32::from_rgb(0xE3, 0xE3, 0xE3), Color32::from_rgb(0x40, 0x40, 0x40)),
+            title_bar_bg: pick(dark, rgb(0x107C41), rgb(0x143D2B)),
+            title_bar_fg: Color32::WHITE,
+            title_bar_dim: pick(dark, rgb(0xEAF4EE), rgb(0xCFE5D8)),
+            title_bar_hover: Color32::from_white_alpha(36),
+            title_bar_pressed: Color32::from_white_alpha(60),
+            title_bar_search_bg: pick(dark, rgb(0xCFE2D8), rgb(0x214434)),
+            title_bar_search_fg: pick(dark, rgb(0x173E2C), rgb(0xEAF5EE)),
+            title_bar_search_hint: pick(dark, rgb(0x335544), rgb(0xB9D6C5)),
+            title_bar_search_border: pick(dark, rgb(0x8A8A8A), rgb(0x5C8A73)),
+            formula_bar_bg: pick(dark, rgb(0xE4E8EC), rgb(0x2A2A2A)),
+            select_all: pick(dark, rgb(0x6F8578), rgb(0x8FA99A)),
+            backstage_nav_bg: pick(dark, rgb(0xE5E8ED), rgb(0x232825)),
+            status_border: pick(dark, rgb(0xC8C6C4), rgb(0x454545)),
             text: pick(dark, Color32::from_rgb(0x24, 0x24, 0x24), Color32::from_rgb(0xEE, 0xEE, 0xEE)),
             text_dim: pick(dark, Color32::from_rgb(0x61, 0x61, 0x61), Color32::from_rgb(0xB0, 0xB0, 0xB0)),
             text_disabled: pick(dark, Color32::from_rgb(0xB0, 0xB0, 0xB0), Color32::from_rgb(0x70, 0x70, 0x70)),
@@ -239,10 +270,10 @@ impl Tokens {
             desk: pick(dark, Color32::from_rgb(0xDE, 0xDE, 0xDE), Color32::from_rgb(0x3A, 0x3A, 0x3A)),
             gridline: Color32::from_rgb(0xD4, 0xD4, 0xD4),
             page_break: Color32::from_rgb(0x61, 0x61, 0x61),
-            header_bg: pick(dark, Color32::from_rgb(0xF8, 0xF8, 0xF8), Color32::from_rgb(0x30, 0x30, 0x30)),
+            header_bg: pick(dark, rgb(0xF0F0F0), Color32::from_rgb(0x30, 0x30, 0x30)),
             header_text: pick(dark, Color32::from_rgb(0x42, 0x42, 0x42), Color32::from_rgb(0xCC, 0xCC, 0xCC)),
             header_line: pick(dark, Color32::from_rgb(0xD6, 0xD6, 0xD6), Color32::from_rgb(0x45, 0x45, 0x45)),
-            header_sel_bg: pick(dark, Color32::from_rgb(0xE1, 0xE1, 0xE1), Color32::from_rgb(0x45, 0x45, 0x45)),
+            header_sel_bg: pick(dark, rgb(0xD2D2D2), Color32::from_rgb(0x45, 0x45, 0x45)),
             header_sel_text: pick(dark, Color32::from_rgb(0x0B, 0x5E, 0x31), Color32::from_rgb(0x6F, 0xD3, 0x9A)),
             header_all_bg: pick(dark, Color32::from_rgb(0xC8, 0xE6, 0xD3), Color32::from_rgb(0x2E, 0x55, 0x3E)),
             sel_fill: pick(dark, Color32::from_rgba_unmultiplied(0x10, 0x7C, 0x41, 0x1C), Color32::from_rgba_unmultiplied(0x10, 0x7C, 0x41, 0x24)),
@@ -250,9 +281,9 @@ impl Tokens {
             sel_border: Color32::from_rgb(0x10, 0x7C, 0x41),
             input_bg: pick(dark, Color32::WHITE, Color32::from_rgb(0x1F, 0x1F, 0x1F)),
             input_border: pick(dark, Color32::from_rgb(0xD1, 0xD1, 0xD1), Color32::from_rgb(0x50, 0x50, 0x50)),
-            tab_bar: pick(dark, Color32::from_rgb(0xF3, 0xF3, 0xF3), Color32::from_rgb(0x29, 0x29, 0x29)),
+            tab_bar: pick(dark, rgb(0xE4E8EC), Color32::from_rgb(0x29, 0x29, 0x29)),
             tab_active: pick(dark, Color32::WHITE, Color32::from_rgb(0x3A, 0x3A, 0x3A)),
-            status_bar: pick(dark, Color32::from_rgb(0xF3, 0xF3, 0xF3), Color32::from_rgb(0x29, 0x29, 0x29)),
+            status_bar: pick(dark, rgb(0xF5F5F5), Color32::from_rgb(0x29, 0x29, 0x29)),
             cell_text: SHEET_TEXT,
             menu_bg: pick(dark, Color32::WHITE, Color32::from_rgb(0x30, 0x30, 0x30)),
             shadow: pick(dark, Color32::from_black_alpha(40), Color32::from_black_alpha(90)),
@@ -424,6 +455,23 @@ mod contrast_tests {
         }
         add("text on pressed", t.text, t.pressed, TEXT);
         add("accent text (File, contextual tabs) on window", t.accent, t.window, TEXT);
+        add("title bar text", t.title_bar_fg, t.title_bar_bg, TEXT);
+        add("title bar dim text", t.title_bar_dim, t.title_bar_bg, TEXT);
+        add("title bar search text", t.title_bar_search_fg, t.title_bar_search_bg, TEXT);
+        add("title bar search hint", t.title_bar_search_hint, t.title_bar_search_bg, TEXT);
+        add("title bar search icon", t.title_bar_search_fg, t.title_bar_search_bg, GLYPH);
+        add("select-all triangle on header", t.select_all, t.header_bg, GLYPH);
+        add("active tab text", t.accent, t.tab_active, TEXT);
+        add("text on formula bar", t.text, t.formula_bar_bg, TEXT);
+        add("dim text on formula bar", t.text_dim, t.formula_bar_bg, TEXT);
+        add("accent glyph on formula bar", t.accent, t.formula_bar_bg, GLYPH);
+        add("danger on formula bar", t.danger, t.formula_bar_bg, TEXT);
+        add("text on backstage navigation", t.text, t.backstage_nav_bg, TEXT);
+        add("dim text on backstage navigation", t.text_dim, t.backstage_nav_bg, TEXT);
+        add("accent glyph on backstage navigation", t.accent, t.backstage_nav_bg, GLYPH);
+        add("danger on backstage navigation", t.danger, t.backstage_nav_bg, TEXT);
+        add("selected navigation text", t.text, t.accent_soft, TEXT);
+        add("selected navigation accent glyph", t.accent, t.accent_soft, GLYPH);
         for (name, bg) in [("ribbon", t.ribbon), ("menu", t.menu_bg), ("hover", t.hover), ("pressed", t.pressed)] {
             for c in Cat::ALL {
                 add(&format!("{c:?} icon colour on {name}"), t.cat(c), bg, GLYPH);

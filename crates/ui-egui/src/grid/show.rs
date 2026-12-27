@@ -594,6 +594,9 @@ fn paint_split_headers(
     p.rect_filled(top, 0.0, t.header_bg);
     p.rect_filled(left, 0.0, t.header_bg);
     let col_sel = |c: u32| sel.ranges.iter().any(|r| c >= r.start.col && c <= r.end.col);
+    let full_col = |c: u32| sel.ranges.iter().any(|r| r.is_full_cols() && c >= r.start.col && c <= r.end.col);
+    let row_sel = |row: u32| sel.ranges.iter().any(|r| row >= r.start.row && row <= r.end.row);
+    let full_row = |row: u32| sel.ranges.iter().any(|r| r.is_full_rows() && row >= r.start.row && row <= r.end.row);
     for pane in layout.panes.iter().filter(|pane| (pane.rect.top() - cells.top()).abs() < 0.5) {
         let scroll = scrolls.get(pane.id).copied().unwrap_or(egui::Vec2::ZERO);
         let g = split_pane_geo(sh, pane.rect, scroll, lines, z, rtl);
@@ -611,14 +614,14 @@ fn paint_split_headers(
             let x = g.x(sh, c);
             let cr = Rect::from_min_size(pos2(x, top.top()), vec2(w, top.height()));
             if col_sel(c) {
-                pc.rect_filled(cr, 0.0, t.header_sel_bg);
+                pc.rect_filled(cr, 0.0, if full_col(c) { t.header_all_bg } else { t.header_sel_bg });
+                pc.line_segment([pos2(cr.left(), cr.bottom() - 1.0), pos2(cr.right(), cr.bottom() - 1.0)], Stroke::new(2.0, t.accent));
             }
             pc.line_segment([pos2(cr.right() - 0.5, cr.top() + 3.0), pos2(cr.right() - 0.5, cr.bottom())], Stroke::new(1.0, t.header_line));
             let color = if col_sel(c) { t.header_sel_text } else { t.header_text };
             pc.text(cr.center(), Align2::CENTER_CENTER, col_to_letters(c), font.clone(), color);
         }
     }
-    let row_sel = |row: u32| sel.ranges.iter().any(|r| row >= r.start.row && row <= r.end.row);
     for pane in layout.panes.iter().filter(|pane| (pane.rect.left() - cells.left()).abs() < 0.5) {
         let scroll = scrolls.get(pane.id).copied().unwrap_or(egui::Vec2::ZERO);
         let g = split_pane_geo(sh, pane.rect, scroll, lines, z, rtl);
@@ -636,13 +639,15 @@ fn paint_split_headers(
             let y = g.y(sh, row);
             let cr = Rect::from_min_size(pos2(left.left(), y), vec2(left.width(), h));
             if row_sel(row) {
-                pc.rect_filled(cr, 0.0, t.header_sel_bg);
+                pc.rect_filled(cr, 0.0, if full_row(row) { t.header_all_bg } else { t.header_sel_bg });
+                pc.line_segment([pos2(cr.right() - 1.0, cr.top()), pos2(cr.right() - 1.0, cr.bottom())], Stroke::new(2.0, t.accent));
             }
             pc.line_segment([pos2(cr.left() + 3.0, cr.bottom() - 0.5), pos2(cr.right(), cr.bottom() - 0.5)], Stroke::new(1.0, t.header_line));
             let color = if row_sel(row) { t.header_sel_text } else { t.header_text };
             pc.text(cr.center(), Align2::CENTER_CENTER, (u64::from(row) + 1).to_string(), font.clone(), color);
         }
     }
+    paint_select_all_corner(p, Rect::from_min_max(pos2(left.left(), top.top()), cells.min), t);
     p.line_segment([pos2(left.left(), cells.top() - 0.5), pos2(cells.right(), cells.top() - 0.5)], Stroke::new(1.0, t.header_line));
     p.line_segment([pos2(cells.left() - 0.5, top.top()), pos2(cells.left() - 0.5, cells.bottom())], Stroke::new(1.0, t.header_line));
 }
@@ -1121,15 +1126,20 @@ pub(crate) fn paint_headers(
     }
     // Corner (select all) and edges.
     let corner = Rect::from_min_max(r.min, geo.cells.min);
+    paint_select_all_corner(p, corner, t);
+    p.line_segment([pos2(r.left(), geo.cells.top() - 0.5), pos2(r.right(), geo.cells.top() - 0.5)], Stroke::new(1.0, t.header_line));
+    p.line_segment([pos2(geo.cells.left() - 0.5, r.top()), pos2(geo.cells.left() - 0.5, r.bottom())], Stroke::new(1.0, t.header_line));
+}
+
+/// Paints the Select-All corner square and its `◢` bottom-right triangle in the measured tint.
+fn paint_select_all_corner(p: &Painter, corner: Rect, t: &Tokens) {
     p.rect_filled(corner, 0.0, t.header_bg);
     let tri = vec![
         pos2(corner.right() - 3.0, corner.top() + 5.0),
         pos2(corner.right() - 3.0, corner.bottom() - 3.0),
         pos2(corner.left() + 7.0, corner.bottom() - 3.0),
     ];
-    p.add(egui::Shape::convex_polygon(tri, Color32::from_gray(190), Stroke::NONE));
-    p.line_segment([pos2(r.left(), geo.cells.top() - 0.5), pos2(r.right(), geo.cells.top() - 0.5)], Stroke::new(1.0, t.header_line));
-    p.line_segment([pos2(geo.cells.left() - 0.5, r.top()), pos2(geo.cells.left() - 0.5, r.bottom())], Stroke::new(1.0, t.header_line));
+    p.add(egui::Shape::convex_polygon(tri, t.select_all, Stroke::NONE));
 }
 
 /// Whether the line before / after visible line `i` is hidden (zero size), so its header edges

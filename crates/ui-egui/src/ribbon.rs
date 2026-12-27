@@ -71,8 +71,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         .show(ui, |ui| {
             // Tabs row. In a narrow window the contextual tabs stay in view at its end, and the others
             // scroll beside them: a tab that comes and goes with what is selected must be reachable.
+            // Share and Assistant stay at the right of the tab row, so the tabs keep their room clear.
             let tabs_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), RIBBON_TAB_ROW_H));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
+            let right_w = (share_button_width(app, ui) + 8.0 + assistant_button_width(app, ui) + 10.0).min(tabs_rect.width());
+            let left_rect = Rect::from_min_max(tabs_rect.min, pos2(tabs_rect.right() - right_w, tabs_rect.bottom()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.add_space(8.0);
@@ -96,6 +99,27 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     for tab in ctx_tabs {
                         tab_button(app, ui, tab, true, collapsed);
                     }
+                });
+            });
+            let right_rect = Rect::from_min_max(pos2(tabs_rect.right() - right_w, tabs_rect.top()), tabs_rect.max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(4.0);
+                    let share = share_button(app, ui);
+                    egui::Popup::menu(&share).show(|ui| {
+                        if ui.button(app.ui.language.tr("Export as PDF…")).clicked() {
+                            app.run_or_alert("file.exportPdf", json!({}));
+                        }
+                        for (label, fmt) in
+                            [("Save a Copy as Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
+                        {
+                            if ui.button(app.ui.language.tr(label)).clicked() {
+                                app.open_dialog("saveCopy", json!({"format": fmt}));
+                            }
+                        }
+                    });
+                    let _ = assistant_button(app, ui);
                 });
             });
             if collapsed {
@@ -314,6 +338,57 @@ fn file_menu(app: &mut SheetApp, ui: &mut Ui) {
     {
         keytip(app, ui, sequence, pos2(file.rect.center().x, file.rect.bottom() - 1.0));
     }
+}
+
+/// Height of the Share capsule and Assistant button on the right of the tab row.
+const TAB_ACTION_H: f32 = 26.0;
+
+/// Width the green Share capsule needs for its language's label.
+fn share_button_width(app: &SheetApp, ui: &Ui) -> f32 {
+    let t = Tokens::get(ui.ctx());
+    let tw = ui.painter().layout_no_wrap(app.ui.language.tr("Share").to_string(), theme::ui_bold(12.5), t.on_accent).size().x;
+    9.0 + 14.0 + 4.0 + tw + 3.0 + 8.0 + 9.0
+}
+
+/// Width the Assistant small button needs for its language's label.
+fn assistant_button_width(app: &SheetApp, ui: &Ui) -> f32 {
+    let t = Tokens::get(ui.ctx());
+    let tw = ui.painter().layout_no_wrap(app.ui.language.tr("Assistant").to_string(), theme::ui_font(12.5), t.text).size().x;
+    25.0 + tw + 6.0
+}
+
+/// The accent-green Share capsule at the right of the tab row.
+fn share_button(app: &mut SheetApp, ui: &mut Ui) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    let label = lang.tr("Share").to_string();
+    let font = theme::ui_bold(12.5);
+    let galley = ui.painter().layout_no_wrap(label.clone(), font, t.on_accent);
+    let (rect, resp) = ui.allocate_exact_size(vec2(share_button_width(app, ui), TAB_ACTION_H), Sense::click());
+    let fill = if resp.hovered() || resp.is_pointer_button_down_on() { t.accent_dark } else { t.accent };
+    let p = ui.painter();
+    p.rect_filled(rect, TAB_ACTION_H / 2.0, fill);
+    crate::icons::paint(p, Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(14.0, 14.0)), Icon::Share, t.on_accent);
+    p.galley(pos2(rect.left() + 27.0, rect.center().y - galley.size().y / 2.0), galley, t.on_accent);
+    crate::icons::paint(p, Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y + 0.5), vec2(8.0, 8.0)), Icon::Chevron, t.on_accent);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.clone()));
+    resp.on_hover_text(lang.tr("Share: export or save a copy"))
+}
+
+/// The Assistant sidebar toggle beside Share on the tab row.
+fn assistant_button(app: &mut SheetApp, ui: &mut Ui) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    let open = app.grid.pane.as_deref() == Some(crate::assistant::PANE);
+    let ai = small_button(ui, Icon::Sparkline, lang.tr("Assistant"), lang.tr("Assistant: ask for changes to this workbook"), false);
+    ai.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, lang.tr("Assistant")));
+    if open {
+        ui.painter().rect_stroke(ai.rect, TAB_ACTION_H / 2.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    if ai.clicked() {
+        crate::assistant::toggle(app);
+    }
+    ai
 }
 
 /// System / Light / Dark, as in the View tab's Display theme box (`view.theme`).

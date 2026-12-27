@@ -1,5 +1,7 @@
+use egui::{Align2, Rect};
+
 use super::controls::{act, control_keytip};
-use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, icon_button, json, pos2, small_button, theme, theme_choices, vec2};
+use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, json, pos2, theme, theme_choices, vec2};
 
 /// macOS draws the window into the title bar (`with_fullsize_content_view`) and AppKit paints the
 /// traffic lights itself, centred in its standard 28 pt title-bar band. Moving them would take
@@ -25,16 +27,24 @@ pub const MAC_CONTENT_LEFT: f32 = MAC_LIGHTS_LEFT + 2.0 * MAC_LIGHT_PITCH + MAC_
 /// Leave room for the macOS traffic lights when the content extends into the title bar.
 pub const TITLE_LEFT_PAD: f32 = if MAC { MAC_CONTENT_LEFT } else { 8.0 };
 
-pub(super) const TITLE_BAR_H: f32 = if MAC { MAC_TITLE_BAR } else { 38.0 };
+/// TASK-700 logical title bar height (48 pt) and control height (28 pt).
+pub(super) const TITLE_BAR_H: f32 = if MAC { MAC_TITLE_BAR } else { 48.0 };
 
 /// The tallest title-bar controls, smaller on macOS to keep a margin in the shorter bar.
-pub(super) const TITLE_CONTROL_H: f32 = if MAC { 22.0 } else { 26.0 };
+pub(super) const TITLE_CONTROL_H: f32 = if MAC { 22.0 } else { 28.0 };
 
-/// Draws the title bar: drag/maximize, AutoSave toggle, Home/Save/Undo/Redo/More, search, share, comments and theme controls, with a centered truncated title.
+/// The centred command-search pill (since 125% screenshots: 368 x 32 logical points).
+const SEARCH_PILL_W: f32 = 368.0;
+const SEARCH_PILL_H: f32 = 32.0;
+/// Below this window width the search box folds back into an icon button at the right.
+const SEARCH_PILL_BREAKPOINT: f32 = 860.0;
+
+/// Draws the title bar: drag/maximize, AutoSave toggle, Home/Save/Undo/Redo/More, the centred
+/// emerald search pill, comments/theme controls, window controls and the truncated workbook title.
 pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let ch = TITLE_CONTROL_H;
-    egui::Panel::top("title_bar").exact_size(TITLE_BAR_H).frame(egui::Frame::NONE.fill(t.window)).show(ui, |ui| {
+    egui::Panel::top("title_bar").exact_size(TITLE_BAR_H).frame(egui::Frame::NONE.fill(t.title_bar_bg)).show(ui, |ui| {
         let rect = ui.max_rect();
         // Dragging the empty title area moves the window.
         let bg = ui.interact(rect, ui.scope_id().with("drag_title"), Sense::click_and_drag());
@@ -45,26 +55,27 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
+        let wide = rect.width() >= SEARCH_PILL_BREAKPOINT;
         ui.horizontal_centered(|ui| {
             ui.add_space(TITLE_LEFT_PAD);
             // AutoSave toggle (saves after each change when the workbook has a file).
-            ui.label(egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim));
+            ui.label(egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.title_bar_fg));
             let on = app.ui.autosave;
             let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
-            ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
-            ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
+            ui.painter().rect_filled(r, 8.0, if on { t.title_bar_fg } else { Color32::TRANSPARENT });
+            ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, t.title_bar_fg), StrokeKind::Inside);
             let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
-            ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
+            ui.painter().circle_filled(knob, 5.0, if on { t.title_bar_bg } else { t.title_bar_fg });
             if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
                 app.toggle_autosave();
             }
             ui.add_space(6.0);
-            let __k = icon_button(ui, Icon::Home, t.text_dim, "Home", vec2(26.0, ch));
+            let __k = title_bar_button(ui, Icon::Home, t.title_bar_fg, "Home", vec2(26.0, ch), &t);
             control_keytip(app, ui, &__k, "start");
             if __k.clicked() {
                 app.open_dialog("start", json!({}));
             }
-            if icon_button(ui, Icon::Save, t.text_dim, "Save", vec2(26.0, ch)).clicked()
+            if title_bar_button(ui, Icon::Save, t.title_bar_fg, "Save", vec2(26.0, ch), &t).clicked()
                 // File operations must include the cell the user is still editing (as the File > Save menu item already does).
                 && app.commit_edit(0, 0, false, false)
             {
@@ -75,12 +86,13 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             let can_undo = gridcraft_engine::cmd::can_undo(&app.session).is_ok();
             let can_redo = gridcraft_engine::cmd::can_redo(&app.session).is_ok();
             // Named and marked enabled or not for assistive technology (and the UI tests).
-            let undo = icon_button(ui, Icon::Undo, if can_undo { t.text_dim } else { t.text_disabled }, "Undo", vec2(26.0, ch));
+            let undo_color = if can_undo { t.title_bar_fg } else { t.title_bar_dim };
+            let undo = title_bar_button(ui, Icon::Undo, undo_color, "Undo", vec2(26.0, ch), &t);
             undo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_undo, "Undo"));
             if undo.clicked() && can_undo {
                 app.run_or_alert("edit.undo", json!({}));
             }
-            let undo_list = icon_button(ui, Icon::Chevron, t.text_dim, "Undo list", vec2(14.0, ch));
+            let undo_list = title_bar_button(ui, Icon::Chevron, t.title_bar_fg, "Undo list", vec2(14.0, ch), &t);
             egui::Popup::menu(&undo_list).show(|ui| {
                 let labels: Vec<String> = if can_undo {
                     app.session.active().map(|d| d.undo.iter().rev().take(20).map(|e| e.label.clone()).collect()).unwrap_or_default()
@@ -96,12 +108,13 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                     }
                 }
             });
-            let redo = icon_button(ui, Icon::Redo, if can_redo { t.text_dim } else { t.text_disabled }, "Redo", vec2(26.0, ch));
+            let redo_color = if can_redo { t.title_bar_fg } else { t.title_bar_dim };
+            let redo = title_bar_button(ui, Icon::Redo, redo_color, "Redo", vec2(26.0, ch), &t);
             redo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_redo, "Redo"));
             if redo.clicked() && can_redo {
                 app.run_or_alert("edit.redo", json!({}));
             }
-            let more = icon_button(ui, Icon::More, t.text_dim, "More commands", vec2(26.0, ch));
+            let more = title_bar_button(ui, Icon::More, t.title_bar_fg, "More commands", vec2(26.0, ch), &t);
             egui::Popup::menu(&more).show(|ui| {
                 for (label, id) in [
                     ("New Workbook", "file.new"),
@@ -124,52 +137,17 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                     ui.add_space(3.0 * CONTROL_W);
                 }
                 ui.add_space(8.0);
-                let __k = icon_button(ui, Icon::Search, t.text_dim, "Search commands", vec2(28.0, ch));
-                control_keytip(app, ui, &__k, "commandSearch");
-                if __k.clicked() {
-                    app.open_dialog("commandSearch", json!({}));
-                }
-                // The Assistant sidebar, always in reach whatever the ribbon shows.
-                let lang = app.ui.language;
-                let open = app.grid.pane.as_deref() == Some(crate::assistant::PANE);
-                let ai = if ui.ctx().content_rect().width() < 1000.0 {
-                    crate::widgets::icon_button(
-                        ui,
-                        Icon::Sparkline,
-                        if open { t.accent } else { t.text_dim },
-                        lang.tr("Assistant: ask for changes to this workbook"),
-                        vec2(28.0, ch),
-                    )
-                } else {
-                    crate::widgets::small_button(
-                        ui,
-                        Icon::Sparkline,
-                        lang.tr("Assistant"),
-                        lang.tr("Assistant: ask for changes to this workbook"),
-                        false,
-                    )
-                };
-                ai.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, lang.tr("Assistant")));
-                if open {
-                    ui.painter().rect_stroke(ai.rect, 5.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
-                }
-                if ai.clicked() {
-                    crate::assistant::toggle(app);
-                }
-                let share = small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true);
-                egui::Popup::menu(&share).show(|ui| {
-                    if ui.button("Export as PDF…").clicked() {
-                        app.run_or_alert("file.exportPdf", json!({}));
+                if !wide {
+                    let __k = title_bar_button(ui, Icon::Search, t.title_bar_fg, "Search commands", vec2(28.0, ch), &t);
+                    let tip = app.ui.language.tr("Search commands");
+                    let enabled = ui.is_enabled();
+                    __k.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+                    control_keytip(app, ui, &__k, "commandSearch");
+                    if __k.clicked() {
+                        app.open_dialog("commandSearch", json!({}));
                     }
-                    for (label, fmt) in
-                        [("Save a Copy as Excel Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
-                    {
-                        if ui.button(label).clicked() {
-                            app.open_dialog("saveCopy", json!({"format": fmt}));
-                        }
-                    }
-                });
-                let __k = icon_button(ui, Icon::Comment, t.text_dim, "Comments", vec2(28.0, ch));
+                }
+                let __k = title_bar_button(ui, Icon::Comment, t.title_bar_fg, "Comments", vec2(28.0, ch), &t);
                 control_keytip(app, ui, &__k, "comments");
                 if __k.clicked() {
                     app.open_dialog("comments", json!({}));
@@ -177,7 +155,7 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 // Quick light/dark switch (#194); right-click offers System as well. The same
                 // choice lives in File › Display theme and the View tab.
                 let lang = app.ui.language;
-                let theme = icon_button(ui, Icon::Appearance, t.text_dim, "Dark Mode", vec2(28.0, 26.0));
+                let theme = title_bar_button(ui, Icon::Appearance, t.title_bar_fg, "Dark Mode", vec2(28.0, ch), &t);
                 let dark = ui.ctx().theme() == egui::Theme::Dark;
                 theme.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, dark, lang.tr("Dark Mode")));
                 if theme.clicked() {
@@ -186,13 +164,76 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 theme.context_menu(|ui| theme_choices(app, ui));
                 ui.min_rect().left()
             });
-            // Centred title, cut with "…" so it never runs under the controls on either side.
             let title = app.session.active().map(|d| d.display_title()).unwrap_or_default();
             let dirty = app.session.active().is_some_and(|d| d.is_dirty());
-            let max_w = title_max_width(rect.center().x, left_end, right.inner);
-            paint_title(ui, rect.center(), &title, dirty, max_w, t.text);
+            if wide {
+                let free = (right.inner - left_end).max(0.0);
+                let pill_w = SEARCH_PILL_W.min((free - 2.0 * TITLE_GAP).max(0.0));
+                if pill_w >= 120.0 {
+                    let min_x = left_end + TITLE_GAP;
+                    let max_x = (right.inner - TITLE_GAP - pill_w).max(min_x);
+                    let px = (rect.center().x - pill_w / 2.0).clamp(min_x, max_x);
+                    let pill = Rect::from_min_size(pos2(px, rect.center().y - SEARCH_PILL_H / 2.0), vec2(pill_w, SEARCH_PILL_H));
+                    paint_search_pill(app, ui, pill, &t);
+                    let left_gap = (pill.left() - TITLE_GAP) - (left_end + TITLE_GAP);
+                    let right_gap = (right.inner - TITLE_GAP) - (pill.right() + TITLE_GAP);
+                    if right_gap >= left_gap && right_gap >= 24.0 {
+                        paint_title_in(ui, pill.right() + TITLE_GAP, rect.center().y, &title, dirty, right_gap, t.title_bar_fg);
+                    } else if left_gap >= 24.0 {
+                        paint_title_in(ui, left_end + TITLE_GAP, rect.center().y, &title, dirty, left_gap, t.title_bar_fg);
+                    }
+                } else {
+                    let max_w = title_max_width(rect.center().x, left_end, right.inner);
+                    paint_title(ui, rect.center(), &title, dirty, max_w, t.title_bar_fg);
+                }
+            } else {
+                // Centred title, cut with "…" so it never runs under the controls on either side.
+                let max_w = title_max_width(rect.center().x, left_end, right.inner);
+                paint_title(ui, rect.center(), &title, dirty, max_w, t.title_bar_fg);
+            }
         });
     });
+}
+
+/// A title-bar icon button: crisp white glyphs on the emerald bar with a translucent white hover.
+fn title_bar_button(ui: &mut Ui, icon: Icon, color: Color32, tip: &str, size: egui::Vec2, t: &Tokens) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect, 4.0, t.title_bar_pressed);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, t.title_bar_hover);
+    }
+    crate::icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(18.0, 18.0)), icon, color);
+    let name = crate::i18n::current(ui.ctx()).tr(tip).replace('\n', " ");
+    let text = match crate::widgets::tooltip_shortcut(tip, ui.ctx().os() == egui::os::OperatingSystem::Mac) {
+        Some(keys) => format!("{name} ({keys})"),
+        None => name,
+    };
+    let text = if text.chars().any(|c| theme::symbol_fallback(c).is_some()) { theme::available_text(ui, &text) } else { text };
+    resp.on_hover_text(text)
+}
+
+/// Paints the centred white pill that opens the Command Search dialog on click.
+fn paint_search_pill(app: &mut SheetApp, ui: &mut Ui, pill: Rect, t: &Tokens) {
+    let resp = ui.interact(pill, ui.scope_id().with("title_bar_search"), Sense::click());
+    let radius = pill.height() / 2.0;
+    let p = ui.painter();
+    p.rect_filled(pill, radius, t.title_bar_search_bg);
+    if resp.hovered() {
+        p.rect_filled(pill, radius, Color32::from_white_alpha(36));
+    }
+    p.rect_stroke(pill, radius, Stroke::new(1.0, t.title_bar_search_border), StrokeKind::Inside);
+    let icon = Rect::from_center_size(pos2(pill.left() + 18.0, pill.center().y), vec2(16.0, 16.0));
+    crate::icons::paint(p, icon, Icon::Search, t.title_bar_search_fg);
+    let label = format!("{}…", app.ui.language.tr("Search"));
+    p.text(pos2(pill.left() + 34.0, pill.center().y), Align2::LEFT_CENTER, label, theme::ui_font(12.5), t.title_bar_search_hint);
+    let tip = app.ui.language.tr("Search commands");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    control_keytip(app, ui, &resp, "commandSearch");
+    let resp = resp.on_hover_text(tip);
+    if resp.clicked() {
+        app.open_dialog("commandSearch", json!({}));
+    }
 }
 
 /// Lay out the title truncated to fit `max_w` together with the unsaved marker (when `dirty`).
@@ -236,9 +277,21 @@ fn paint_title(ui: &Ui, center: egui::Pos2, title: &str, dirty: bool, max_w: f32
     }
 }
 
+/// Paint the workbook title left-aligned from `left`, truncated to `max_w` (wide title bar beside
+/// the centred search pill).
+fn paint_title_in(ui: &Ui, left: f32, center_y: f32, title: &str, dirty: bool, max_w: f32, color: Color32) {
+    let (galley, dot) = title_galleys(ui.painter(), title, dirty, max_w, color);
+    let top = center_y - galley.size().y / 2.0;
+    let galley_w = galley.size().x;
+    ui.painter().galley(pos2(left, top), galley, color);
+    if let Some(dot) = dot {
+        ui.painter().galley(pos2(left + galley_w, top), dot, color);
+    }
+}
+
 /// Width of one window-control button on the title bar.
 pub const CONTROL_W: f32 = 46.0;
-const CONTROL_TITLE_H: f32 = 38.0;
+const CONTROL_TITLE_H: f32 = TITLE_BAR_H;
 const RESIZE_BAND: f32 = 5.0;
 
 /// Draw application controls and edge resizing for frameless windows.
@@ -272,15 +325,15 @@ pub fn window_frame(app: &mut SheetApp, ctx: &egui::Context) {
                         if kind == "close" {
                             egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
                         } else if resp.is_pointer_button_down_on() {
-                            t.pressed
+                            t.title_bar_pressed
                         } else {
-                            t.hover
+                            t.title_bar_hover
                         },
                     );
                 }
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                 let m = r.center();
-                let stroke = egui::Stroke::new(1.0, if kind == "close" && hot { egui::Color32::WHITE } else { t.text });
+                let stroke = egui::Stroke::new(1.0, if kind == "close" && hot { egui::Color32::WHITE } else { t.title_bar_fg });
                 match kind {
                     "minimize" => {
                         ui.painter().line_segment([egui::pos2(m.x - 5.0, m.y), egui::pos2(m.x + 5.0, m.y)], stroke);

@@ -55,6 +55,8 @@ craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
 # The desktop's preferred language for the first-run interface language.
 sys-locale = { workspace = true }
+# The Backstage greeting follows the machine's local clock hour (not UTC).
+chrono = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Read the browser's preferred language for the first-run web interface language.
