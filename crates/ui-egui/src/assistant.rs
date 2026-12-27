@@ -639,34 +639,40 @@ mod native {
         let mut save_folders_clicked = false;
         {
             let a = &mut app.assistant.native;
-            ui.label(egui::RichText::new(lang.tr("Provider")).color(t.text_dim).small());
-            egui::ComboBox::from_id_salt("assistant-provider-kind").width(180.0).selected_text(lang.tr(a.provider_kind.label())).show_ui(ui, |ui| {
-                for kind in ProviderKind::ALL {
-                    if ui.selectable_value(&mut a.provider_kind, kind, lang.tr(kind.label())).clicked()
-                        && (!a.form_loaded || a.base_url == a.provider_kind.default_base_url() || a.base_url.is_empty())
-                    {
-                        a.base_url = kind.default_base_url().to_string();
-                        a.model = kind.default_model().to_string();
+            let provider_label = ui.label(egui::RichText::new(lang.tr("Provider")).color(t.text_dim).small());
+            egui::ComboBox::from_id_salt("assistant-provider-kind")
+                .width(180.0)
+                .selected_text(lang.tr(a.provider_kind.label()))
+                .show_ui(ui, |ui| {
+                    for kind in ProviderKind::ALL {
+                        if ui.selectable_value(&mut a.provider_kind, kind, lang.tr(kind.label())).clicked()
+                            && (!a.form_loaded || a.base_url == a.provider_kind.default_base_url() || a.base_url.is_empty())
+                        {
+                            a.base_url = kind.default_base_url().to_string();
+                            a.model = kind.default_model().to_string();
+                        }
                     }
-                }
+                })
+                .response
+                .labelled_by(provider_label.id);
+            ui.horizontal(|ui| {
+                let label = ui.label(egui::RichText::new(lang.tr("Base URL")).color(t.text_dim).small());
+                ui.add(egui::TextEdit::singleline(&mut a.base_url).desired_width(f32::INFINITY)).labelled_by(label.id);
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(lang.tr("Base URL")).color(t.text_dim).small());
-                ui.add(egui::TextEdit::singleline(&mut a.base_url).desired_width(f32::INFINITY));
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(lang.tr("Model")).color(t.text_dim).small());
-                ui.add(egui::TextEdit::singleline(&mut a.model).desired_width(f32::INFINITY));
+                let label = ui.label(egui::RichText::new(lang.tr("Model")).color(t.text_dim).small());
+                ui.add(egui::TextEdit::singleline(&mut a.model).desired_width(f32::INFINITY)).labelled_by(label.id);
             });
             if a.provider_kind.needs_key() {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(lang.tr("API key")).color(t.text_dim).small());
+                    let label = ui.label(egui::RichText::new(lang.tr("API key")).color(t.text_dim).small());
                     ui.add(
                         egui::TextEdit::singleline(&mut a.api_key)
                             .password(true)
                             .hint_text(lang.tr("Saved in the system credential store; leave empty to keep the saved key"))
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .labelled_by(label.id);
                 });
             }
             if ui.button(lang.tr("Save provider")).clicked() {
@@ -695,12 +701,12 @@ mod native {
             ui.separator();
             ui.label(egui::RichText::new(lang.tr("Allowed folders for file commands")).color(t.text_dim).small());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(lang.tr("Read folder")).color(t.text_dim).small());
-                ui.add(egui::TextEdit::singleline(&mut a.read_root).desired_width(f32::INFINITY));
+                let label = ui.label(egui::RichText::new(lang.tr("Read folder")).color(t.text_dim).small());
+                ui.add(egui::TextEdit::singleline(&mut a.read_root).desired_width(f32::INFINITY)).labelled_by(label.id);
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(lang.tr("Write folder")).color(t.text_dim).small());
-                ui.add(egui::TextEdit::singleline(&mut a.write_root).desired_width(f32::INFINITY));
+                let label = ui.label(egui::RichText::new(lang.tr("Write folder")).color(t.text_dim).small());
+                ui.add(egui::TextEdit::singleline(&mut a.write_root).desired_width(f32::INFINITY)).labelled_by(label.id);
             });
             if ui.button(lang.tr("Save folders")).clicked() {
                 save_folders_clicked = true;
