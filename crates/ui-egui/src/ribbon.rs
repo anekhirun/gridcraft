@@ -9,7 +9,8 @@ use crate::icons::{self, Icon};
 use crate::keytips::keytip_table;
 use crate::theme::{self, Cat, Tokens};
 use crate::widgets::{
-    big_button, big_split_button, color_palette, icon_button, small_button, small_split_button, small_toggle_button, split_button, toggle_button,
+    big_button, big_button_accent, big_split_button, color_palette, icon_button, small_button, small_split_button, small_toggle_button, split_button,
+    toggle_button,
 };
 
 mod automate;
@@ -46,13 +47,19 @@ use title_bar::{TITLE_BAR_H, TITLE_CONTROL_H};
 use view::view;
 
 pub const TABS: &[&str] = &["Home", "Insert", "Draw", "Page Layout", "Formulas", "Data", "Review", "View", "Automate"];
+/// Ribbon geometry in logical points (the values TASK-700 measured, converted from 125% pixels).
+/// `pixels_per_point` scales egui's output, so these must never be multiplied by a DPI factor.
+pub(crate) const RIBBON_TAB_ROW_H: f32 = 30.4;
+pub(crate) const RIBBON_TAB_H: f32 = 30.4;
+pub(crate) const RIBBON_CARD_H: f32 = 98.0;
+pub(crate) const ACTIVE_UNDERLINE_H: f32 = 2.4;
 const _: () = assert!(TITLE_CONTROL_H < TITLE_BAR_H, "title-bar controls keep a margin above and below");
 
 /// Draws the ribbon tabs and the active tab's horizontally scrollable card, resetting an unavailable contextual tab to Home.
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let collapsed = app.ui.ribbon_collapsed;
-    let h = if collapsed { 34.0 } else { 34.0 + 92.0 };
+    let h = if collapsed { RIBBON_TAB_ROW_H + 4.0 } else { RIBBON_TAB_ROW_H + RIBBON_CARD_H + 6.0 };
     // A contextual tab exists only while its object is selected (Excel hides Table Design once the
     // cell leaves the table); a remembered one that is gone would draw an empty ribbon.
     if CONTEXTUAL_TABS.contains(&app.ui.ribbon_tab.as_str()) && !contextual_tabs(app).contains(&app.ui.ribbon_tab.as_str()) {
@@ -64,7 +71,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         .show(ui, |ui| {
             // Tabs row. In a narrow window the contextual tabs stay in view at its end, and the others
             // scroll beside them: a tab that comes and goes with what is selected must be reachable.
-            let tabs_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 32.0));
+            let tabs_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), RIBBON_TAB_ROW_H));
             ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -100,10 +107,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             let left = ui.cursor().min.x;
             let screen = ui.ctx().content_rect();
             let fits = (screen.right() - left - (left - screen.left()).max(0.0)).max(0.0);
-            let card = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().min(fits), 88.0));
+            let card = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().min(fits), RIBBON_CARD_H));
             ui.painter().rect_filled(card, 10.0, t.ribbon);
             ui.painter().rect_stroke(card, 10.0, Stroke::new(1.0, t.ribbon_border), StrokeKind::Inside);
-            let inner = card.shrink2(vec2(10.0, 6.0));
+            // Leave the bottom-right corner free for the collapse chevron.
+            let inner = Rect::from_min_max(pos2(card.left() + 10.0, card.top() + 3.0), pos2(card.right() - 20.0, card.bottom() - 3.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 // One scroll state per tab: a tab opened after scrolling another starts at its
                 // left edge, and a tab keeps its own offset while others are used.
@@ -142,6 +150,19 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 });
                 scroll_arrows(ui, &t, tab.as_str(), scroll);
             });
+            // Collapse the ribbon to just its tabs.
+            let cr = Rect::from_min_size(pos2(card.right() - 18.0, card.bottom() - 16.0), vec2(14.0, 14.0));
+            let collapse = ui.interact(cr, ui.scope_id().with("ribbon_collapse"), Sense::click());
+            if collapse.hovered() {
+                ui.painter().rect_filled(cr, 3.0, t.hover);
+            }
+            icons::paint(ui.painter(), Rect::from_center_size(cr.center(), vec2(13.0, 13.0)), Icon::Chevron, t.text_dim);
+            let label = app.ui.language.tr("Collapse the ribbon");
+            collapse.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+            let collapse = collapse.on_hover_text(label);
+            if collapse.clicked() {
+                app.ui.ribbon_collapsed = true;
+            }
         });
 }
 
@@ -157,7 +178,7 @@ fn tab_button(app: &mut SheetApp, ui: &mut Ui, tab: &str, contextual: bool, coll
     let active = app.ui.ribbon_tab == tab;
     let label = app.ui.language.tr(tab);
     let width = tab_width(app, ui, tab);
-    let (r, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(width, RIBBON_TAB_H), Sense::click());
     if contextual {
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, label));
     }
@@ -174,8 +195,11 @@ fn tab_button(app: &mut SheetApp, ui: &mut Ui, tab: &str, contextual: bool, coll
     let font = if active { theme::ui_bold(13.5) } else { theme::ui_font(13.5) };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, color);
     if active {
-        let ul = Rect::from_center_size(pos2(r.center().x, r.bottom() - 3.0), vec2((width - 22.0).clamp(20.0, 40.0), 3.0));
-        ui.painter().rect_filled(ul, 1.5, t.accent);
+        let ul = Rect::from_center_size(
+            pos2(r.center().x, r.bottom() - ACTIVE_UNDERLINE_H / 2.0 - 0.5),
+            vec2((width - 22.0).clamp(20.0, 40.0), ACTIVE_UNDERLINE_H),
+        );
+        ui.painter().rect_filled(ul, 1.2, t.accent);
     }
     if resp.clicked() {
         if active && !collapsed {
@@ -281,7 +305,7 @@ fn scroll_arrows(ui: &mut Ui, t: &Tokens, tab: &str, scroll: egui::scroll_area::
 fn file_menu(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let label = egui::RichText::new(app.ui.language.tr("File")).font(theme::ui_font(13.5)).color(t.accent);
-    let file = ui.add(egui::Button::new(label).frame(false).min_size(vec2(46.0, 30.0)));
+    let file = ui.add(egui::Button::new(label).frame(false).min_size(vec2(46.0, RIBBON_TAB_H)));
     if file.clicked() {
         app.open_backstage(crate::backstage::Page::Home);
     }

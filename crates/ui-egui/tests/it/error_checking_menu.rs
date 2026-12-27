@@ -31,7 +31,7 @@ fn harness(loops: bool) -> Harness {
         s.execute("cell.set", json!({"cell": "C2", "input": "=C2+1"})).unwrap();
     }
     s.execute("selection.set", json!({"range": "H20"})).unwrap();
-    let mut h = crate::common::builder().with_size(vec2(1400.0, 800.0)).build_ui_state(
+    let mut h = crate::common::builder().with_size(vec2(1900.0, 800.0)).build_ui_state(
         |ui, app: &mut SheetApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -187,7 +187,7 @@ fn trace_harness(language: Language) -> Harness {
     app.ui.language = language;
     app.ui.ribbon_tab = "Formulas".into();
     // Wide enough for Formulas' long labels in German.
-    let mut h = crate::common::builder().with_size(vec2(1600.0, 800.0)).build_ui_state(
+    let mut h = crate::common::builder().with_size(vec2(2000.0, 800.0)).build_ui_state(
         |ui, app: &mut SheetApp| {
             app.logic(ui.ctx());
             app.ui(ui);

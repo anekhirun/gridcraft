@@ -55,6 +55,15 @@ fn tip_text(ui: &Ui, tip: &str) -> String {
     if text.chars().any(|c| theme::symbol_fallback(c).is_some()) { theme::available_text(ui, &text) } else { text }
 }
 
+/// Logical height of a large ribbon button and of a small ribbon/toolbar control.
+pub const BIG_BUTTON_H: f32 = 74.0;
+pub const SMALL_BUTTON_H: f32 = 24.0;
+/// Logical size of the square an icon is drawn in for big and small controls.
+pub const BIG_ICON: f32 = 32.0;
+pub const SMALL_ICON: f32 = 18.0;
+const SMALL_LABEL: f32 = 12.0;
+const BIG_LABEL: f32 = 12.0;
+
 /// A flat square icon button with hover highlight and tooltip.
 pub fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, tip: &str, size: egui::Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -64,7 +73,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, color: Color32, tip: &str, size: egu
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, color);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(SMALL_ICON, SMALL_ICON)), icon, color);
     resp.on_hover_text(tip_text(ui, tip))
 }
 
@@ -75,7 +84,7 @@ pub fn glyph_button(ui: &mut Ui, ch: char, tip: &str) -> Response {
     let font = theme::ui_font(13.0);
     let has_glyph = ui.ctx().fonts_mut(|f| f.has_glyph(&font, ch));
     if !has_glyph && let Some(icon) = icons::fallback_for_symbol(ch) {
-        return icon_button(ui, icon, Tokens::get(ui.ctx()).text, tip, vec2(24.0, 22.0));
+        return icon_button(ui, icon, Tokens::get(ui.ctx()).text, tip, vec2(SMALL_BUTTON_H, SMALL_BUTTON_H));
     }
     // An unknown future character without a fallback icon still gets a readable label.
     let label = if has_glyph { ch.to_string() } else { format!("U+{:04X}", ch as u32) };
@@ -84,7 +93,7 @@ pub fn glyph_button(ui: &mut Ui, ch: char, tip: &str) -> Response {
 
 /// A toggle-able small button (e.g. Bold) showing a checked state.
 pub fn toggle_button(ui: &mut Ui, icon: Icon, on: bool, tip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, SMALL_BUTTON_H), Sense::click());
     let t = Tokens::get(ui.ctx());
     if on {
         ui.painter().rect_filled(rect, 4.0, t.pressed);
@@ -92,22 +101,34 @@ pub fn toggle_button(ui: &mut Ui, icon: Icon, on: bool, tip: &str) -> Response {
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, t.text);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(SMALL_ICON, SMALL_ICON)), icon, t.text);
     resp.on_hover_text(tip_text(ui, tip))
 }
 
-/// Large ribbon button: 32px icon over a one- or two-line label.
+/// Large ribbon button: 32pt icon over a one- or two-line label.
 pub fn big_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str, dropdown: bool) -> Response {
+    big_button_accent(ui, icon, None, label, tip, dropdown)
+}
+
+/// [`big_button`] whose icon uses an accent colour of its own (for example a Function Library
+/// book's category spine and glyph).
+pub fn big_button_accent(ui: &mut Ui, icon: Icon, accent: Option<Color32>, label: &str, tip: &str, dropdown: bool) -> Response {
     let t = Tokens::get(ui.ctx());
     let label = tr(ui, label);
     let (lines, w) = big_label(ui, label, dropdown);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 72.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, BIG_BUTTON_H), Sense::click());
     if resp.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, 5.0, t.pressed);
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 5.0, t.hover);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.center().x, rect.top() + 21.0), vec2(30.0, 30.0)), icon, t.text);
+    icons::paint_accent(
+        ui.painter(),
+        Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0), vec2(BIG_ICON, BIG_ICON)),
+        icon,
+        t.text,
+        accent,
+    );
     paint_big_label(ui, rect, &lines, dropdown);
     let name = label.replace('\n', " ");
     let enabled = ui.is_enabled();
@@ -122,8 +143,8 @@ pub fn big_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (Res
     let t = Tokens::get(ui.ctx());
     let label = tr(ui, label);
     let (lines, w) = big_label(ui, label, true);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 72.0), Sense::hover());
-    let split = rect.top() + 38.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, BIG_BUTTON_H), Sense::hover());
+    let split = rect.top() + 40.0;
     let main_rect = Rect::from_min_max(rect.min, pos2(rect.right(), split));
     let arrow_rect = Rect::from_min_max(pos2(rect.left(), split), rect.max);
     let main = ui.interact(main_rect, ui.scope_id().with((label, "big-split-main")), Sense::click());
@@ -140,7 +161,7 @@ pub fn big_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (Res
             ui.painter().rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.center().x, rect.top() + 21.0), vec2(30.0, 30.0)), icon, t.text);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.center().x, rect.top() + 23.0), vec2(BIG_ICON, BIG_ICON)), icon, t.text);
     paint_big_label(ui, rect, &lines, true);
     let name = label.replace('\n', " ");
     let enabled = ui.is_enabled();
@@ -156,7 +177,7 @@ const BIG_ARROW: f32 = 10.0;
 /// A big button's label lines, laid out, and the width the button needs for them.
 fn big_label(ui: &Ui, label: &str, dropdown: bool) -> (Vec<std::sync::Arc<egui::Galley>>, f32) {
     let t = Tokens::get(ui.ctx());
-    let font = theme::ui_font(11.5);
+    let font = theme::ui_font(BIG_LABEL);
     let lines: Vec<_> = label.split('\n').map(|line| ui.painter().layout_no_wrap(line.to_string(), font.clone(), t.text)).collect();
     let arrow_space = if dropdown { 4.0 + BIG_ARROW } else { 0.0 };
     let text_w = lines.iter().enumerate().map(|(i, line)| line.size().x + if i + 1 == lines.len() { arrow_space } else { 0.0 }).fold(0.0, f32::max);
@@ -171,7 +192,7 @@ fn paint_big_label(ui: &Ui, rect: Rect, lines: &[std::sync::Arc<egui::Galley>], 
         let has_arrow = dropdown && i + 1 == lines.len();
         let line_w = line.size().x + if has_arrow { arrow_space } else { 0.0 };
         let left = rect.center().x - line_w / 2.0;
-        let y = rect.top() + 46.0 + i as f32 * 13.0;
+        let y = rect.top() + 50.0 + i as f32 * 14.0;
         ui.painter().galley(pos2(left, y - line.size().y / 2.0), line.clone(), t.text);
         if has_arrow {
             icons::paint(
@@ -193,19 +214,25 @@ pub fn small_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str, dropdown: b
 /// draws it like [`small_button`]. A labelled button reports its label to accessibility.
 pub fn small_button_accent(ui: &mut Ui, icon: Icon, accent: Option<Color32>, label: &str, tip: &str, dropdown: bool) -> Response {
     let t = Tokens::get(ui.ctx());
-    let font = theme::ui_font(12.5);
+    let font = theme::ui_font(SMALL_LABEL);
     let label = tr(ui, label);
     let tw = if label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x + 6.0 };
-    let w = 24.0 + tw + if dropdown { 12.0 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 23.0), Sense::click());
+    let w = 25.0 + tw + if dropdown { 12.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, SMALL_BUTTON_H), Sense::click());
     if resp.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, 4.0, t.pressed);
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
-    icons::paint_accent(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(16.0, 16.0)), icon, t.text, accent);
+    icons::paint_accent(
+        ui.painter(),
+        Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(SMALL_ICON, SMALL_ICON)),
+        icon,
+        t.text,
+        accent,
+    );
     if !label.is_empty() {
-        ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, label, font, t.text);
+        ui.painter().text(pos2(rect.left() + 23.0, rect.center().y), Align2::LEFT_CENTER, label, font, t.text);
     }
     if dropdown {
         icons::paint(
@@ -226,10 +253,10 @@ pub fn small_button_accent(ui: &mut Ui, icon: Icon, accent: Option<Color32>, lab
 /// accessible role is a checkbox, selected while `on`.
 pub fn small_toggle_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str, on: bool) -> Response {
     let t = Tokens::get(ui.ctx());
-    let font = theme::ui_font(12.5);
+    let font = theme::ui_font(SMALL_LABEL);
     let label = tr(ui, label);
     let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x + 6.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(24.0 + tw, 23.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(25.0 + tw, SMALL_BUTTON_H), Sense::click());
     if on || resp.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, 4.0, t.pressed);
         ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
@@ -237,8 +264,8 @@ pub fn small_toggle_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str, on: 
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
     let color = if ui.is_enabled() { t.text } else { t.text_disabled };
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(16.0, 16.0)), icon, color);
-    ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, label, font, color);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(SMALL_ICON, SMALL_ICON)), icon, color);
+    ui.painter().text(pos2(rect.left() + 23.0, rect.center().y), Align2::LEFT_CENTER, label, font, color);
     let enabled = ui.is_enabled();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
     resp.on_hover_text(tip_text(ui, tip))
@@ -261,8 +288,8 @@ pub fn split_button_with_icon(
     paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> (bool, Response) {
     let t = Tokens::get(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(38.0, 24.0), Sense::hover());
-    let main = Rect::from_min_size(rect.min, vec2(25.0, 24.0));
+    let (rect, _) = ui.allocate_exact_size(vec2(41.0, SMALL_BUTTON_H), Sense::hover());
+    let main = Rect::from_min_size(rect.min, vec2(27.0, SMALL_BUTTON_H));
     let arrow = Rect::from_min_max(pos2(main.right(), rect.top()), rect.max);
     let m = ui.interact(main, ui.scope_id().with((tip, "main")), Sense::click());
     let a = ui.interact(arrow, ui.scope_id().with((tip, "arrow")), Sense::click());
@@ -275,9 +302,9 @@ pub fn split_button_with_icon(
         ui.painter().rect_filled(rect, 4.0, t.hover);
         ui.painter().line_segment([pos2(main.right(), rect.top() + 3.0), pos2(main.right(), rect.bottom() - 3.0)], Stroke::new(1.0, t.separator));
     }
-    paint_icon(ui.painter(), Rect::from_center_size(main.center() - vec2(0.0, 2.0), vec2(16.0, 16.0)), t.text);
+    paint_icon(ui.painter(), Rect::from_center_size(main.center() - vec2(0.0, 2.0), vec2(SMALL_ICON, SMALL_ICON)), t.text);
     if let Some(c) = accent {
-        ui.painter().rect_filled(Rect::from_min_size(pos2(main.left() + 4.0, main.bottom() - 5.0), vec2(17.0, 3.0)), 0.0, c);
+        ui.painter().rect_filled(Rect::from_min_size(pos2(main.left() + 4.0, main.bottom() - 4.5), vec2(19.0, 2.5)), 0.0, c);
     }
     icons::paint(ui.painter(), Rect::from_center_size(arrow.center(), vec2(10.0, 10.0)), Icon::Chevron, t.text_dim);
     (m.on_hover_text(tip_text(ui, tip)).clicked(), a)
@@ -287,11 +314,11 @@ pub fn split_button_with_icon(
 /// action, the arrow at the right opens a menu. Returns (main response, arrow response).
 pub fn small_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (Response, Response) {
     let t = Tokens::get(ui.ctx());
-    let font = theme::ui_font(12.5);
+    let font = theme::ui_font(SMALL_LABEL);
     let label = tr(ui, label);
     let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x + 6.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(24.0 + tw + 14.0, 23.0), Sense::hover());
-    let main = Rect::from_min_size(rect.min, vec2(24.0 + tw, rect.height()));
+    let (rect, _) = ui.allocate_exact_size(vec2(25.0 + tw + 14.0, SMALL_BUTTON_H), Sense::hover());
+    let main = Rect::from_min_size(rect.min, vec2(25.0 + tw, rect.height()));
     let arrow = Rect::from_min_max(pos2(main.right(), rect.top()), rect.max);
     let m = ui.interact(main, ui.scope_id().with((tip, "main")), Sense::click());
     let a = ui.interact(arrow, ui.scope_id().with((tip, "arrow")), Sense::click());
@@ -308,8 +335,8 @@ pub fn small_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (R
         }
         ui.painter().line_segment([pos2(main.right(), rect.top() + 3.0), pos2(main.right(), rect.bottom() - 3.0)], Stroke::new(1.0, t.separator));
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(16.0, 16.0)), icon, t.text);
-    ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, label, font, t.text);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(SMALL_ICON, SMALL_ICON)), icon, t.text);
+    ui.painter().text(pos2(rect.left() + 23.0, rect.center().y), Align2::LEFT_CENTER, label, font, t.text);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(arrow.center().x, rect.center().y + 1.0), vec2(10.0, 10.0)), Icon::Chevron, t.text_dim);
     let tip = tip_text(ui, tip);
     (m.on_hover_text(tip.clone()), a.on_hover_text(tip))

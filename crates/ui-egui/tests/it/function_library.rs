@@ -50,33 +50,34 @@ fn close_menus(h: &mut Harness) {
 }
 
 #[test]
-fn autosum_is_a_big_split_button_then_the_categories_in_columns_of_three() {
-    let h = formulas_tab(1440.0);
-    let columns: [&[&str]; 3] =
-        [&["Recently Used", "Financial", "Logical"], &["Text", "Date & Time", "Lookup & Reference"], &["Math & Trig", "More Functions"]];
-    let rect = |l: &str| h.get_by_role_and_label(egui::accesskit::Role::Button, l).rect();
-    for column in columns {
-        for pair in column.windows(2) {
-            let (a, b) = (rect(pair[0]), rect(pair[1]));
-            assert!((a.left() - b.left()).abs() < 0.5, "{pair:?} share a left edge");
-            assert!(a.bottom() <= b.top() + 0.5, "{pair:?} stack in order");
-        }
+fn function_library_lays_every_book_out_as_a_large_vertical_button_in_one_row() {
+    let h = formulas_tab(1600.0);
+    let labels = [
+        "Insert Function",
+        "AutoSum",
+        "Recently Used",
+        "Financial",
+        "Logical",
+        "Text",
+        "Date & Time",
+        "Lookup & Reference",
+        "Math & Trig",
+        "More Functions",
+    ];
+    let rect = |l: &str| {
+        let main = h.get_by_role_and_label(egui::accesskit::Role::Button, l).rect();
+        if l == "AutoSum" { main.union(h.get_by_label("AutoSum options").rect()) } else { main }
+    };
+    let first = rect(labels[0]);
+    for pair in labels.windows(2) {
+        let (a, b) = (rect(pair[0]), rect(pair[1]));
+        assert!(a.right() <= b.left() + 0.5, "{pair:?} run left to right");
+        assert!((a.top() - b.top()).abs() < 1.0, "{pair:?} share the big-button row");
+        assert!(a.height() >= 70.0 && b.height() >= 70.0, "{pair:?} are large vertical buttons");
     }
-    for pair in columns.windows(2) {
-        assert!(rect(pair[0][0]).right() <= rect(pair[1][0]).left(), "columns run left to right");
-    }
-    // Insert Function and AutoSum are big buttons, to the left of the columns.
-    let (insert, sum) = (rect("Insert Function"), rect("AutoSum"));
-    assert!(insert.right() <= sum.left() && sum.right() <= rect("Recently Used").left());
-    assert!(sum.top() <= rect("Recently Used").top() + 0.5, "AutoSum starts at the top of the group");
-    assert!(h.get_by_label("AutoSum options").rect().bottom() > rect("Financial").bottom(), "its arrow part reaches below the second row");
-    // A full column stands where the tab's other columns of three small buttons do (Formula
-    // Auditing's), so it fits the ribbon in any font.
-    let (top, bottom) = (rect("Show Formulas").top(), rect("Evaluate Formula").bottom());
-    for column in &columns[..2] {
-        let (t, b) = (rect(column[0]).top(), rect(column[2]).bottom());
-        assert!((t - top).abs() < 0.5 && (b - bottom).abs() < 0.5, "{column:?} spans {t}..{b}, Formula Auditing {top}..{bottom}");
-    }
+    // AutoSum is a big split button: its arrow part reaches the big-button bottom.
+    let sum_arrow = h.get_by_label("AutoSum options").rect();
+    assert!((sum_arrow.bottom() - first.bottom()).abs() < 1.0, "AutoSum's arrow reaches the big-button bottom");
 }
 
 #[test]

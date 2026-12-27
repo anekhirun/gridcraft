@@ -1,9 +1,109 @@
-use super::{Rect, Sense, SheetApp, Stroke, StrokeKind, Style, Tokens, Ui, keytip_table, pos2, theme, vec2};
+use super::{Rect, Sense, SheetApp, Stroke, StrokeKind, Style, Tokens, Ui, json, keytip_table, pos2, theme, vec2};
 
+/// Height of the ribbon group's controls above its caption lane, and of the caption lane itself.
+/// Together they fit inside the card's 98 pt height (with 3 pt vertical inner padding).
+pub(super) const RIBBON_TOP_H: f32 = 76.0;
+pub(super) const GROUP_CAPTION_H: f32 = 14.0;
+pub(super) const RIBBON_GROUP_H: f32 = RIBBON_TOP_H + GROUP_CAPTION_H;
+
+/// The dialog a group's bottom-right `[↘]` launcher opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Launcher {
+    None,
+    Clipboard,
+    FormatCells(&'static str),
+    PageSetup,
+    Charts,
+}
+
+impl Launcher {
+    /// The translated tooltip and accessible name of this launcher.
+    fn label(self) -> &'static str {
+        match self {
+            Launcher::None => "",
+            Launcher::Clipboard => "Clipboard dialog launcher",
+            Launcher::FormatCells("Font") => "Format Cell Font",
+            Launcher::FormatCells("Alignment") => "Format Cell Alignment",
+            Launcher::FormatCells("Number") => "Format Cell Number",
+            Launcher::FormatCells(_) => "Format Cells dialog launcher",
+            Launcher::PageSetup => "Page Setup dialog launcher",
+            Launcher::Charts => "Charts dialog launcher",
+        }
+    }
+}
+
+/// One ribbon group: its controls on top, its compact caption centred underneath, a full-height
+/// vertical rule after it and, when `launcher` is set, a `[↘]` dialog box launcher at its
+/// bottom-right corner.
+pub(super) fn ribbon_group(ui: &mut Ui, app: &mut SheetApp, name: &str, launcher: Launcher, add: impl FnOnce(&mut Ui, &mut SheetApp)) {
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    let caption = lang.tr(name).replace('\n', " ").to_owned();
+    let caption_galley = ui.painter().layout_no_wrap(caption, theme::ui_font(10.5), t.text_dim);
+    let top_y = ui.cursor().min.y;
+    let left_x = ui.cursor().min.x;
+    let content = ui
+        .allocate_ui_with_layout(vec2(10000.0, RIBBON_TOP_H), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            add(ui, app);
+        })
+        .response
+        .rect;
+    let has_launcher = launcher != Launcher::None;
+    let launcher_space = if has_launcher { 16.0 } else { 0.0 };
+    let width = content.width().max(caption_galley.size().x + launcher_space + 2.0);
+    if width > content.width() {
+        ui.add_space(width - content.width());
+    }
+    let caption_cx = if has_launcher { left_x + (width - launcher_space) / 2.0 } else { left_x + width / 2.0 };
+    let caption_cy = top_y + RIBBON_TOP_H + GROUP_CAPTION_H / 2.0;
+    let caption_pos = pos2(caption_cx - caption_galley.size().x / 2.0, caption_cy - caption_galley.size().y / 2.0);
+    ui.painter().galley(caption_pos, caption_galley, t.text_dim);
+    if has_launcher {
+        let lr = Rect::from_min_size(pos2(left_x + width - 14.0, top_y + RIBBON_TOP_H + (GROUP_CAPTION_H - 14.0) / 2.0), vec2(14.0, 14.0));
+        let resp = ui.interact(lr, ui.scope_id().with(("ribbon_launcher", name)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(lr, 2.0, t.hover);
+        }
+        let ink = if resp.hovered() { t.text } else { t.text_dim };
+        ui.painter().rect_stroke(lr, 0.0, Stroke::new(1.0, ink), StrokeKind::Inside);
+        // A small diagonal arrow pointing to the box's bottom-right corner.
+        let tip = pos2(lr.right() - 4.0, lr.bottom() - 4.0);
+        ui.painter().line_segment([pos2(lr.left() + 4.0, lr.top() + 4.0), tip], Stroke::new(1.2, ink));
+        ui.painter().line_segment([tip, pos2(tip.x - 3.6, tip.y)], Stroke::new(1.2, ink));
+        ui.painter().line_segment([tip, pos2(tip.x, tip.y - 3.6)], Stroke::new(1.2, ink));
+        let label = lang.tr(launcher.label());
+        let enabled = ui.is_enabled();
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        let resp = resp.on_hover_text(label);
+        if resp.clicked() {
+            match launcher {
+                Launcher::None => {}
+                Launcher::Clipboard => app.open_dialog("pasteSpecial", json!({})),
+                Launcher::FormatCells(tab) => app.open_dialog("formatCells", json!({"tab": tab})),
+                Launcher::PageSetup => app.open_dialog("pageSetup", json!({})),
+                Launcher::Charts => app.open_dialog("recommendedCharts", json!({})),
+            }
+        }
+    }
+    let sep_x = left_x + width + 5.0;
+    ui.painter().line_segment([pos2(sep_x, top_y + 2.0), pos2(sep_x, top_y + RIBBON_GROUP_H - 2.0)], Stroke::new(1.0, t.separator));
+    ui.add_space(11.0);
+}
+
+/// A full-height vertical rule between two top-level ribbon groups (used by contextual and Python
+/// tabs, which lay their groups out directly).
 pub(super) fn sep(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(13.0, 72.0), Sense::hover());
-    ui.painter().line_segment([pos2(r.center().x, r.top() + 6.0), pos2(r.center().x, r.bottom() - 6.0)], Stroke::new(1.0, t.separator));
+    let (r, _) = ui.allocate_exact_size(vec2(13.0, RIBBON_GROUP_H - 2.0), Sense::hover());
+    ui.painter().line_segment([pos2(r.center().x, r.top() + 2.0), pos2(r.center().x, r.bottom() - 2.0)], Stroke::new(1.0, t.separator));
+}
+
+/// A short vertical divider between related controls inside a group.
+pub(super) fn sub_sep(ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(9.0, 24.0), Sense::hover());
+    ui.painter().line_segment([pos2(r.center().x, r.center().y - 9.0), pos2(r.center().x, r.center().y + 9.0)], Stroke::new(1.0, t.separator));
 }
 
 pub(super) fn active_style(app: &SheetApp) -> Style {

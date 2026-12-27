@@ -35,6 +35,10 @@ pub enum Icon {
     Cut,
     Copy,
     Brush,
+    /// Increase Font Size: a large A with a blue up chevron.
+    FontSizeInc,
+    /// Decrease Font Size: a smaller A on the same baseline with a blue down chevron.
+    FontSizeDec,
     Bold,
     Italic,
     Underline,
@@ -97,11 +101,45 @@ pub enum Icon {
     ChartLine,
     ChartPie,
     ChartScatter,
+    ChartStatistic,
+    ChartHierarchy,
     Picture,
     Shapes,
     Link,
     Comment,
     Note,
+    NewComment,
+    CommentsPane,
+    DeleteComment,
+    Slicer,
+    Timeline,
+    SelectObjects,
+    PenBlack,
+    PenRed,
+    PenBlue,
+    Highlighter,
+    InkToShape,
+    WatchWindow,
+    GetTransform,
+    FlashFill,
+    ForecastSheet,
+    AdvancedFilter,
+    WorkbookStats,
+    Accessibility,
+    ProtectSheet,
+    ProtectWorkbook,
+    AllowEditRanges,
+    Zoom100,
+    ZoomSelection,
+    NewWindow,
+    FreezePanes,
+    MacrosWindow,
+    RunMacro,
+    CommandPalette,
+    AgentSparkle,
+    ActionJournal,
+    CheckUpdates,
+    AboutInfo,
     TextBox,
     WordArt,
     Symbol,
@@ -117,8 +155,15 @@ pub enum Icon {
     Spin,
     Function,
     Name,
+    DefineName,
+    UseInFormula,
     Trace,
+    TracePrecedents,
+    TraceDependents,
     Calc,
+    CalcNow,
+    CalcSheet,
+    EvaluateFormula,
     Filter,
     SortAsc,
     SortDesc,
@@ -226,6 +271,30 @@ pub enum Icon {
     PythonRunLog,
 }
 
+/// One line weight for every icon primitive in logical points: horizontal, diagonal, closed
+/// polygons, rectangles and circles all draw with the same crisp stroke at every size and DPI.
+const ICON_STROKE: f32 = 1.3;
+
+/// Linear blend of two icon colours with the theme's transparent background intuition.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).clamp(0.0, 255.0).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Outline points of a horizontal stadium/capsule shape, used by chain links.
+fn capsule(cx: f32, cy: f32, half: f32, r: f32) -> Vec<(f32, f32)> {
+    let mut v = Vec::new();
+    for i in 0..=8 {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 8.0;
+        v.push((cx - half + r * a.cos(), cy + r * a.sin()));
+    }
+    for i in 0..=8 {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 8.0;
+        v.push((cx + half + r * a.cos(), cy + r * a.sin()));
+    }
+    v
+}
+
 struct G<'a> {
     p: &'a Painter,
     r: Rect,
@@ -236,16 +305,16 @@ impl G<'_> {
     fn pt(&self, x: f32, y: f32) -> Pos2 {
         pos2(self.r.left() + x * self.s, self.r.top() + y * self.s)
     }
-    fn line(&self, pts: &[(f32, f32)], c: Color32, w: f32) {
+    fn line(&self, pts: &[(f32, f32)], c: Color32, _w: f32) {
         let v: Vec<Pos2> = pts.iter().map(|(x, y)| self.pt(*x, *y)).collect();
-        self.p.add(PathShape::line(v, PathStroke::new(w * self.s.clamp(1.0, 2.0), c)));
+        self.p.add(PathShape::line(v, PathStroke::new(ICON_STROKE, c)));
     }
-    fn closed(&self, pts: &[(f32, f32)], c: Color32, w: f32) {
+    fn closed(&self, pts: &[(f32, f32)], c: Color32, _w: f32) {
         let v: Vec<Pos2> = pts.iter().map(|(x, y)| self.pt(*x, *y)).collect();
-        self.p.add(PathShape::closed_line(v, PathStroke::new(w * self.s.clamp(1.0, 2.0), c)));
+        self.p.add(PathShape::closed_line(v, PathStroke::new(ICON_STROKE, c)));
     }
     fn stroke(&self, pts: &[(f32, f32)], c: Color32) {
-        self.line(pts, c, 1.15);
+        self.line(pts, c, ICON_STROKE);
     }
     fn rect(&self, x: f32, y: f32, w: f32, h: f32, fill: Option<Color32>, stroke: Option<Color32>) {
         let r = Rect::from_min_size(self.pt(x, y), vec2(w * self.s, h * self.s));
@@ -253,7 +322,7 @@ impl G<'_> {
             self.p.rect_filled(r, 1.0, f);
         }
         if let Some(c) = stroke {
-            self.p.rect_stroke(r, 1.0, Stroke::new(1.0, c), egui::StrokeKind::Inside);
+            self.p.rect_stroke(r, 1.0, Stroke::new(ICON_STROKE, c), egui::StrokeKind::Inside);
         }
     }
     fn poly(&self, pts: &[(f32, f32)], fill: Color32) {
@@ -265,7 +334,36 @@ impl G<'_> {
             self.p.circle_filled(self.pt(x, y), r * self.s, f);
         }
         if let Some(c) = stroke {
-            self.p.circle_stroke(self.pt(x, y), r * self.s, Stroke::new(1.0, c));
+            self.p.circle_stroke(self.pt(x, y), r * self.s, Stroke::new(ICON_STROKE, c));
+        }
+    }
+    fn ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, fill: Option<Color32>, stroke: Option<Color32>) {
+        let pts: Vec<(f32, f32)> = (0..24)
+            .map(|i| {
+                let a = std::f32::consts::TAU * i as f32 / 24.0;
+                (cx + rx * a.cos(), cy + ry * a.sin())
+            })
+            .collect();
+        if let Some(f) = fill {
+            self.poly(&pts, f);
+        }
+        if let Some(c) = stroke {
+            self.closed(&pts, c, ICON_STROKE);
+        }
+    }
+    /// A dashed straight segment from `a` to `b`.
+    fn dashed(&self, a: (f32, f32), b: (f32, f32), c: Color32) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 0.0 {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let mut t = 0.0;
+        while t < len {
+            let end = (t + 2.2).min(len);
+            self.stroke(&[(a.0 + ux * t, a.1 + uy * t), (a.0 + ux * end, a.1 + uy * end)], c);
+            t += 3.4;
         }
     }
     fn text(&self, x: f32, y: f32, t: &str, size: f32, c: Color32, style: (bool, bool)) {
@@ -360,50 +458,58 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
     let yellow = pal.cat(Cat::Amber);
     match icon {
         Icon::Paste => {
-            g.rect(3.0, 2.5, 9.0, 12.0, Some(yellow), None);
-            g.rect(5.0, 1.5, 5.0, 2.5, Some(pal.cat(Cat::Slate)), None);
-            g.rect(6.5, 6.0, 7.5, 9.0, Some(paper), Some(c));
-            for y in [8.5, 10.5, 12.5] {
-                g.stroke(&[(8.0, y), (12.5, y)], light);
+            // Amber clipboard board with a dark outline, top clip and a clean sheet of paper in
+            // front, filling the 1.2..14.8 design grid.
+            g.rect(1.8, 2.2, 10.2, 12.2, Some(yellow), Some(c));
+            g.rect(4.8, 1.2, 6.0, 2.8, Some(pal.cat(Cat::Slate)), Some(c));
+            g.rect(5.6, 5.4, 8.8, 9.2, Some(paper), Some(c));
+            for y in [8.0, 10.0, 12.0] {
+                g.stroke(&[(7.4, y), (12.6, y)], light);
             }
         }
         Icon::Cut => {
-            g.circle(5.0, 12.0, 2.0, None, Some(c));
-            g.circle(11.0, 12.0, 2.0, None, Some(c));
-            g.stroke(&[(6.3, 10.6), (11.5, 2.0)], c);
-            g.stroke(&[(9.7, 10.6), (4.5, 2.0)], c);
+            g.circle(4.4, 12.2, 2.2, None, Some(blue));
+            g.circle(11.6, 12.2, 2.2, None, Some(blue));
+            g.stroke(&[(5.9, 10.6), (12.8, 1.5)], c);
+            g.stroke(&[(10.1, 10.6), (3.2, 1.5)], c);
+            g.circle(8.0, 6.2, 0.7, Some(c), None);
         }
         Icon::Copy => {
-            g.rect(2.5, 2.5, 7.5, 9.0, Some(paper), Some(c));
-            g.rect(6.0, 5.5, 7.5, 9.0, Some(paper), Some(c));
+            g.rect(1.6, 1.6, 8.4, 10.6, Some(paper), Some(c));
+            g.rect(5.8, 4.6, 8.6, 9.8, Some(paper), Some(c));
+            for y in [7.6, 9.8, 12.0] {
+                g.stroke(&[(7.4, y), (12.8, y)], light);
+            }
         }
         Icon::Brush => {
-            g.rect(3.0, 2.0, 10.0, 4.0, Some(yellow), Some(c));
-            g.stroke(&[(8.0, 6.0), (8.0, 8.5), (5.0, 8.5), (5.0, 10.0)], c);
-            g.rect(4.0, 10.0, 2.0, 4.5, Some(c), None);
+            // A paint brush on a diagonal: blue handle, slate ferrule, golden-orange bristles.
+            g.poly(&[(1.5, 13.1), (3.3, 14.5), (9.2, 8.4), (7.4, 6.8)], blue);
+            g.closed(&[(1.5, 13.1), (3.3, 14.5), (9.2, 8.4), (7.4, 6.8)], c, 1.0);
+            g.poly(&[(7.4, 6.8), (9.2, 8.4), (11.0, 6.6), (9.2, 5.0)], pal.cat(Cat::Slate));
+            g.closed(&[(7.4, 6.8), (9.2, 8.4), (11.0, 6.6), (9.2, 5.0)], c, 1.0);
+            g.poly(&[(9.2, 5.0), (11.0, 6.6), (14.6, 3.2), (13.0, 1.4), (11.4, 2.2)], orange);
+            g.closed(&[(9.2, 5.0), (11.0, 6.6), (14.6, 3.2), (13.0, 1.4), (11.4, 2.2)], c, 1.0);
         }
-        Icon::Bold => g.text(8.0, 8.5, "B", 12.0, c, (true, false)),
-        Icon::Italic => g.text(8.0, 8.5, "I", 12.0, c, (false, true)),
+        Icon::FontSizeInc => {
+            g.text(5.4, 8.2, "A", 13.5, c, (true, false));
+            g.line(&[(10.6, 4.4), (12.6, 2.2), (14.6, 4.4)], blue, 1.0);
+        }
+        Icon::FontSizeDec => {
+            // Smaller A on the same baseline as the increase icon.
+            g.text(5.2, 9.6, "A", 10.0, c, (true, false));
+            g.line(&[(10.6, 2.2), (12.6, 4.4), (14.6, 2.2)], blue, 1.0);
+        }
+        Icon::Bold => g.text(8.0, 8.2, "B", 13.5, c, (true, false)),
+        Icon::Italic => g.text(8.0, 8.2, "I", 13.5, c, (false, true)),
         Icon::Underline => {
-            g.text(8.0, 7.5, "U", 11.0, c, (false, false));
-            g.stroke(&[(4.0, 14.0), (12.0, 14.0)], c);
+            g.text(8.0, 7.0, "U", 12.0, c, (false, false));
+            g.line(&[(3.2, 14.2), (12.8, 14.2)], c, 1.0);
         }
         Icon::Strike => {
             g.text(8.0, 8.0, "ab", 10.0, c, (false, false));
             g.stroke(&[(2.5, 8.5), (13.5, 8.5)], c);
         }
-        Icon::Borders | Icon::BorderAll => {
-            g.rect(2.5, 2.5, 11.0, 11.0, None, Some(light));
-            g.stroke(&[(8.0, 2.5), (8.0, 13.5)], light);
-            g.stroke(&[(2.5, 8.0), (13.5, 8.0)], light);
-            if icon == Icon::Borders {
-                g.line(&[(2.0, 13.5), (14.0, 13.5)], c, 1.6);
-            } else {
-                g.rect(2.5, 2.5, 11.0, 11.0, None, Some(c));
-                g.stroke(&[(8.0, 2.5), (8.0, 13.5)], c);
-                g.stroke(&[(2.5, 8.0), (13.5, 8.0)], c);
-            }
-        }
+        Icon::Borders | Icon::BorderAll => paint_borders_and_cells(&g, icon, c, pal),
         Icon::BorderNone => {
             for i in 0..6 {
                 let t = 2.5 + i as f32 * 2.2;
@@ -419,12 +525,17 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.line(&[(2.5, 2.5), (13.5, 2.5), (13.5, 13.5), (2.5, 13.5), (2.5, 2.5)], c, if icon == Icon::BorderThick { 2.2 } else { 1.2 });
         }
         Icon::Fill => {
-            g.poly(&[(3.0, 7.0), (8.0, 2.0), (13.0, 7.0), (8.0, 12.0)], paper);
-            g.line(&[(3.0, 7.0), (8.0, 2.0), (13.0, 7.0), (8.0, 12.0), (3.0, 7.0)], c, 1.1);
-            g.circle(13.5, 10.0, 1.2, Some(c), None);
+            // A tilted paint bucket pouring a blue drop onto a color bar.
+            g.poly(&[(1.4, 5.4), (7.6, 1.4), (11.4, 6.0), (5.2, 10.0)], paper);
+            g.closed(&[(1.4, 5.4), (7.6, 1.4), (11.4, 6.0), (5.2, 10.0)], c, 1.0);
+            g.line(&[(2.8, 4.4), (7.2, 8.4)], light, 1.0);
+            g.poly(&[(12.0, 7.0), (13.8, 9.8), (13.8, 11.0), (12.0, 12.0), (10.2, 11.0), (10.2, 9.8)], blue);
+            g.closed(&[(12.0, 7.0), (13.8, 9.8), (13.8, 11.0), (12.0, 12.0), (10.2, 11.0), (10.2, 9.8)], c, 1.0);
+            g.rect(1.5, 12.8, 13.0, 1.8, Some(blue), Some(c));
         }
         Icon::FontColor => {
-            g.text(8.0, 7.0, "A", 11.0, c, (false, false));
+            g.text(7.2, 6.6, "A", 12.5, c, (true, false));
+            g.rect(1.8, 12.6, 12.4, 2.0, Some(red), Some(c));
         }
         Icon::AlignTop
         | Icon::AlignMiddle
@@ -437,82 +548,67 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             paint_alignment(&g, icon, c, light, blue);
         }
         Icon::Orientation => {
-            g.text(6.0, 9.0, "ab", 8.5, c, (false, false));
-            g.stroke(&[(9.0, 13.0), (14.0, 3.0)], blue);
-            g.poly(&[(14.5, 2.0), (12.0, 4.0), (14.6, 5.2)], blue);
+            g.text(5.6, 8.6, "ab", 9.0, c, (false, false));
+            g.line(&[(9.2, 12.8), (14.2, 3.2)], blue, 1.0);
+            g.poly(&[(14.6, 2.0), (12.0, 3.8), (14.5, 5.0)], blue);
         }
         Icon::Wrap => {
-            g.stroke(&[(2.0, 4.0), (14.0, 4.0)], c);
-            g.stroke(&[(2.0, 8.0), (12.0, 8.0)], c);
+            g.line(&[(1.6, 3.6), (14.4, 3.6)], c, 1.0);
+            g.line(&[(1.6, 8.0), (12.0, 8.0)], c, 1.0);
             g.p.add(CubicBezierShape::from_points_stroke(
-                [g.pt(12.0, 8.0), g.pt(15.0, 8.0), g.pt(15.0, 12.0), g.pt(11.0, 12.0)],
+                [g.pt(12.0, 8.0), g.pt(14.8, 8.0), g.pt(14.8, 12.2), g.pt(10.8, 12.2)],
                 false,
                 Color32::TRANSPARENT,
-                Stroke::new(1.1, blue),
+                Stroke::new(ICON_STROKE, blue),
             ));
-            g.poly(&[(9.0, 12.0), (11.5, 10.5), (11.5, 13.5)], blue);
-            g.stroke(&[(2.0, 12.0), (7.0, 12.0)], c);
+            g.poly(&[(9.0, 12.2), (11.4, 10.7), (11.4, 13.7)], blue);
+            g.line(&[(1.6, 12.2), (6.8, 12.2)], c, 1.0);
         }
         Icon::Merge => {
-            g.rect(1.5, 3.5, 13.0, 9.0, None, Some(c));
-            g.stroke(&[(4.0, 8.0), (12.0, 8.0)], blue);
-            g.poly(&[(3.0, 8.0), (5.5, 6.5), (5.5, 9.5)], blue);
-            g.poly(&[(13.0, 8.0), (10.5, 6.5), (10.5, 9.5)], blue);
+            g.rect(1.4, 3.0, 13.2, 10.0, Some(paper), Some(c));
+            g.line(&[(3.6, 8.0), (12.4, 8.0)], blue, 1.0);
+            g.poly(&[(2.6, 8.0), (5.2, 6.3), (5.2, 9.7)], blue);
+            g.poly(&[(13.4, 8.0), (10.8, 6.3), (10.8, 9.7)], blue);
         }
-        Icon::Currency => g.text(8.0, 8.5, "$", 12.0, c, (false, false)),
-        Icon::Percent => g.text(8.0, 8.5, "%", 11.0, c, (false, false)),
-        Icon::Comma => g.text(8.0, 7.0, ",", 14.0, c, (true, false)),
+        Icon::Currency => g.text(8.0, 8.2, "$", 14.0, c, (false, false)),
+        Icon::Percent => g.text(8.0, 8.2, "%", 13.0, c, (false, false)),
+        Icon::Comma => g.text(8.0, 7.0, ",", 15.5, c, (true, false)),
         Icon::DecInc => {
-            g.text(5.0, 5.0, ".0", 6.5, c, (false, false));
-            g.text(10.0, 11.0, ".00", 6.5, c, (false, false));
-            g.stroke(&[(2.0, 12.0), (5.0, 12.0)], blue);
-            g.poly(&[(1.0, 12.0), (2.8, 10.6), (2.8, 13.4)], blue);
+            g.line(&[(1.4, 4.2), (5.4, 4.2)], blue, 1.0);
+            g.poly(&[(2.2, 2.5), (2.2, 5.9), (0.9, 4.2)], blue);
+            g.text(9.6, 4.2, ".0", 9.5, c, (false, false));
+            g.text(8.6, 11.2, ".00", 9.5, c, (false, false));
         }
         Icon::DecDec => {
-            g.text(6.0, 5.0, ".00", 6.5, c, (false, false));
-            g.text(11.0, 11.0, ".0", 6.5, c, (false, false));
-            g.stroke(&[(2.0, 12.0), (5.5, 12.0)], blue);
-            g.poly(&[(7.0, 12.0), (5.2, 10.6), (5.2, 13.4)], blue);
+            g.text(8.4, 4.2, ".00", 9.5, c, (false, false));
+            g.text(7.6, 11.2, ".0", 9.5, c, (false, false));
+            g.line(&[(10.4, 11.2), (14.4, 11.2)], blue, 1.0);
+            g.poly(&[(15.0, 11.2), (13.6, 9.6), (13.6, 12.8)], blue);
         }
         Icon::CondFormat => {
-            g.rect(2.0, 2.0, 12.0, 12.0, Some(paper), Some(light));
-            g.rect(3.0, 3.5, 4.0, 2.5, Some(red), None);
-            g.rect(3.0, 7.0, 7.0, 2.5, Some(yellow), None);
-            g.rect(3.0, 10.5, 10.0, 2.5, Some(blue), None);
-        }
-        Icon::FormatTable => {
-            g.rect(2.0, 2.5, 12.0, 11.0, Some(paper), Some(light));
-            g.rect(2.0, 2.5, 12.0, 3.0, Some(blue), None);
-            g.rect(2.0, 8.0, 12.0, 2.5, Some(pal.wash(Cat::Blue)), None);
-            g.stroke(&[(6.0, 2.5), (6.0, 13.5)], light);
-            g.stroke(&[(10.0, 2.5), (10.0, 13.5)], light);
-        }
-        Icon::CellStyles => {
-            g.rect(2.0, 3.0, 12.0, 4.5, Some(pal.wash(Cat::Green)), Some(light));
-            g.rect(2.0, 8.5, 12.0, 4.5, Some(pal.wash(Cat::Red)), Some(light));
-            g.stroke(&[(4.0, 5.2), (9.0, 5.2)], green);
-            g.stroke(&[(4.0, 10.7), (9.0, 10.7)], red);
-        }
-        Icon::Insert | Icon::Delete | Icon::Format => {
-            g.rect(2.0, 3.0, 12.0, 10.0, Some(paper), Some(light));
-            g.stroke(&[(2.0, 6.5), (14.0, 6.5)], light);
-            g.stroke(&[(2.0, 10.0), (14.0, 10.0)], light);
-            g.stroke(&[(6.0, 3.0), (6.0, 13.0)], light);
-            match icon {
-                Icon::Insert => {
-                    g.rect(6.0, 6.5, 8.0, 3.5, Some(pal.wash(Cat::Blue)), Some(blue));
-                    g.line(&[(1.0, 8.2), (4.5, 8.2)], green, 1.6);
-                    g.line(&[(2.75, 6.5), (2.75, 10.0)], green, 1.6);
-                }
-                Icon::Delete => {
-                    g.line(&[(8.0, 6.0), (13.0, 11.0)], red, 1.6);
-                    g.line(&[(13.0, 6.0), (8.0, 11.0)], red, 1.6);
-                }
-                _ => {
-                    g.rect(6.0, 6.5, 8.0, 3.5, Some(pal.wash(Cat::Blue)), None);
-                }
+            g.rect(1.5, 1.8, 13.0, 12.4, Some(paper), Some(c));
+            g.rect(2.8, 3.0, 4.4, 2.4, Some(red), None);
+            g.rect(2.8, 6.8, 7.6, 2.4, Some(yellow), None);
+            g.rect(2.8, 10.6, 10.4, 2.4, Some(blue), None);
+            for x in [5.8, 8.9, 12.0] {
+                g.line(&[(x, 2.2), (x, 13.8)], light, 1.0);
             }
         }
+        Icon::FormatTable => {
+            g.rect(1.5, 1.8, 13.0, 12.4, Some(paper), Some(c));
+            g.rect(1.8, 2.1, 12.4, 3.0, Some(blue), None);
+            g.rect(1.8, 8.2, 12.4, 2.4, Some(mix(blue, paper, 0.75)), None);
+            g.line(&[(5.8, 1.8), (5.8, 14.2)], c, 1.0);
+            g.line(&[(10.0, 1.8), (10.0, 14.2)], c, 1.0);
+            g.line(&[(1.5, 5.1), (14.5, 5.1)], c, 1.0);
+        }
+        Icon::CellStyles => {
+            g.rect(1.5, 2.0, 13.0, 5.4, Some(mix(green, paper, 0.75)), Some(c));
+            g.rect(1.5, 8.6, 13.0, 5.4, Some(mix(red, paper, 0.75)), Some(c));
+            g.line(&[(4.0, 4.7), (10.0, 4.7)], green, 1.0);
+            g.line(&[(4.0, 11.3), (10.0, 11.3)], red, 1.0);
+        }
+        Icon::Insert | Icon::Delete | Icon::Format => paint_borders_and_cells(&g, icon, c, pal),
         Icon::Sum => g.text(8.0, 8.0, "Σ", 13.0, c, (false, false)),
         Icon::FillDown => {
             g.rect(4.0, 2.0, 8.0, 12.0, Some(paper), Some(light));
@@ -520,8 +616,12 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.poly(&[(5.5, 9.5), (10.5, 9.5), (8.0, 13.0)], blue);
         }
         Icon::Eraser => {
-            g.poly(&[(2.0, 10.0), (8.0, 4.0), (12.0, 8.0), (6.0, 14.0)], red.gamma_multiply(0.55));
-            g.poly(&[(8.0, 4.0), (10.5, 1.5), (14.5, 5.5), (12.0, 8.0)], red);
+            // A vertical pink-and-slate eraser pointing down.
+            let pink = mix(red, paper, 0.55);
+            g.poly(&[(4.0, 4.6), (12.0, 4.6), (12.0, 11.4), (9.8, 14.4), (6.2, 14.4), (4.0, 11.4)], pink);
+            g.closed(&[(4.0, 4.6), (12.0, 4.6), (12.0, 11.4), (9.8, 14.4), (6.2, 14.4), (4.0, 11.4)], c, 1.0);
+            g.rect(3.4, 1.4, 9.2, 3.4, Some(pal.cat(Cat::Slate)), Some(c));
+            g.line(&[(4.2, 9.2), (11.8, 9.2)], light, 1.0);
         }
         Icon::SortFilter => {
             g.text(4.5, 4.5, "A", 6.0, c, (false, false));
@@ -531,8 +631,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.poly(&[(10.0, 3.0), (15.0, 3.0), (13.0, 7.5), (13.0, 12.0), (12.0, 11.0), (12.0, 7.5)], light);
         }
         Icon::Find | Icon::Search | Icon::Zoom => {
-            g.circle(6.5, 6.5, 4.0, None, Some(c));
-            g.line(&[(9.5, 9.5), (14.0, 14.0)], c, 1.6);
+            g.circle(6.6, 6.6, 4.4, Some(paper), Some(c));
+            g.line(&[(2.8, 5.4), (4.2, 3.6)], blue, 1.0);
+            g.line(&[(10.0, 10.0), (14.4, 14.4)], c, 1.0);
         }
         Icon::Undo | Icon::Redo => {
             let flip = icon == Icon::Redo;
@@ -541,7 +642,7 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
                 [g.pt(x(4.0), 7.0), g.pt(x(9.0), 3.0), g.pt(x(15.0), 6.0), g.pt(x(12.0), 12.5)],
                 false,
                 Color32::TRANSPARENT,
-                Stroke::new(1.2, c),
+                Stroke::new(ICON_STROKE, c),
             ));
             g.poly(&[(x(2.5), 7.5), (x(6.5), 4.5), (x(6.5), 9.5)], c);
         }
@@ -565,15 +666,15 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
                 g.circle(x, 8.0, 1.0, Some(c), None);
             }
         }
-        Icon::Chevron => g.line(&[(4.5, 6.5), (8.0, 10.0), (11.5, 6.5)], c, 1.2),
-        Icon::ChevronUp => g.line(&[(4.5, 10.0), (8.0, 6.5), (11.5, 10.0)], c, 1.2),
-        Icon::Left => g.line(&[(10.0, 4.0), (6.0, 8.0), (10.0, 12.0)], c, 1.2),
-        Icon::Right => g.line(&[(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)], c, 1.2),
+        Icon::Chevron => g.line(&[(3.4, 6.0), (8.0, 10.6), (12.6, 6.0)], c, 1.0),
+        Icon::ChevronUp => g.line(&[(3.4, 10.6), (8.0, 6.0), (12.6, 10.6)], c, 1.0),
+        Icon::Left => g.line(&[(11.2, 2.8), (5.0, 8.0), (11.2, 13.2)], c, 1.0),
+        Icon::Right => g.line(&[(4.8, 2.8), (11.0, 8.0), (4.8, 13.2)], c, 1.0),
         Icon::Close => {
-            g.line(&[(4.0, 4.0), (12.0, 12.0)], c, 1.3);
-            g.line(&[(12.0, 4.0), (4.0, 12.0)], c, 1.3);
+            g.line(&[(2.6, 2.6), (13.4, 13.4)], c, 1.0);
+            g.line(&[(13.4, 2.6), (2.6, 13.4)], c, 1.0);
         }
-        Icon::Check => g.line(&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)], c, 1.3),
+        Icon::Check => g.line(&[(2.2, 8.6), (6.4, 12.8), (13.8, 3.6)], c, 1.0),
         Icon::Checkbox => {
             g.rect(2.0, 2.0, 12.0, 12.0, None, Some(c));
             g.line(&[(4.5, 8.0), (7.0, 10.5), (11.5, 5.0)], c, 1.4);
@@ -581,7 +682,7 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
         Icon::Button => {
             let frame = Rect::from_min_max(g.pt(1.5, 3.0), g.pt(14.5, 11.0));
             g.p.rect_filled(frame, 2.0 * g.s, paper);
-            g.p.rect_stroke(frame, 2.0 * g.s, Stroke::new(1.0, c), egui::StrokeKind::Inside);
+            g.p.rect_stroke(frame, 2.0 * g.s, Stroke::new(ICON_STROKE, c), egui::StrokeKind::Inside);
             g.poly(&[(9.0, 7.5), (9.0, 15.0), (13.5, 12.5)], c);
         }
         Icon::Slider => {
@@ -597,10 +698,10 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
         }
         Icon::Fx => g.text(8.0, 8.0, "fx", 10.5, c, (false, true)),
         Icon::Plus => {
-            g.line(&[(8.0, 3.0), (8.0, 13.0)], c, 1.3);
-            g.line(&[(3.0, 8.0), (13.0, 8.0)], c, 1.3);
+            g.line(&[(8.0, 2.2), (8.0, 13.8)], c, 1.0);
+            g.line(&[(2.2, 8.0), (13.8, 8.0)], c, 1.0);
         }
-        Icon::Minus => g.line(&[(3.0, 8.0), (13.0, 8.0)], c, 1.3),
+        Icon::Minus => g.line(&[(2.2, 8.0), (13.8, 8.0)], c, 1.0),
         Icon::Normal | Icon::Gridlines | Icon::Sheet => {
             g.rect(2.0, 2.5, 12.0, 11.0, None, Some(c));
             g.stroke(&[(6.0, 2.5), (6.0, 13.5)], c);
@@ -647,6 +748,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
                 g.circle(x, y, 1.1, Some(blue), None);
             }
         }
+        Icon::ChartStatistic => {
+            g.line(&[(1.4, 13.8), (14.6, 13.8)], c, 1.0);
+            for (x, h) in [(2.6, 5.0), (5.0, 8.6), (7.4, 6.2), (9.8, 11.0), (12.2, 7.6)] {
+                g.rect(x, 13.4 - h, 1.8, h, Some(mix(blue, paper, 0.45)), Some(blue));
+            }
+        }
+        Icon::ChartHierarchy => {
+            g.rect(1.6, 1.8, 7.4, 6.2, Some(blue), Some(c));
+            g.rect(9.8, 1.8, 4.6, 8.8, Some(mix(orange, paper, 0.35)), Some(c));
+            g.rect(1.6, 8.8, 4.6, 5.4, Some(mix(green, paper, 0.35)), Some(c));
+            g.rect(7.0, 10.8, 3.0, 3.4, Some(mix(purple, paper, 0.45)), Some(c));
+        }
         Icon::Picture => {
             g.rect(2.0, 3.0, 12.0, 10.0, Some(pal.wash(Cat::Blue)), Some(c));
             g.poly(&[(3.0, 12.0), (7.0, 7.0), (10.0, 10.0), (11.5, 8.5), (13.0, 12.0)], green);
@@ -657,13 +770,42 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.rect(7.0, 7.0, 7.0, 7.0, Some(orange), None);
         }
         Icon::Link => {
-            g.line(&[(6.0, 10.0), (10.0, 6.0)], c, 1.2);
-            g.rect(2.0, 8.0, 6.0, 4.0, None, Some(c));
-            g.rect(8.0, 4.0, 6.0, 4.0, None, Some(c));
+            // Two interlocking chain links.
+            let a = capsule(5.0, 10.2, 2.2, 1.9);
+            let b = capsule(11.0, 5.8, 2.2, 1.9);
+            g.poly(&b, paper);
+            g.closed(&b, c, 1.0);
+            g.poly(&a, paper);
+            g.closed(&a, c, 1.0);
+            g.line(&[(6.0, 9.2), (10.0, 6.8)], blue, 1.0);
         }
         Icon::Comment | Icon::Note => {
-            g.poly(&[(2.0, 3.0), (14.0, 3.0), (14.0, 11.0), (2.0, 11.0)], if icon == Icon::Note { pal.wash(Cat::Amber) } else { paper });
-            g.line(&[(2.0, 3.0), (14.0, 3.0), (14.0, 11.0), (7.0, 11.0), (4.0, 14.0), (4.0, 11.0), (2.0, 11.0), (2.0, 3.0)], c, 1.1);
+            g.poly(
+                &[(1.6, 2.6), (14.4, 2.6), (14.4, 11.4), (7.4, 11.4), (4.2, 14.4), (4.2, 11.4), (1.6, 11.4)],
+                if icon == Icon::Note { mix(yellow, paper, 0.55) } else { paper },
+            );
+            g.closed(&[(1.6, 2.6), (14.4, 2.6), (14.4, 11.4), (7.4, 11.4), (4.2, 14.4), (4.2, 11.4), (1.6, 11.4)], c, 1.0);
+            g.line(&[(4.0, 6.0), (12.0, 6.0)], light, 1.0);
+            g.line(&[(4.0, 8.6), (9.6, 8.6)], light, 1.0);
+        }
+        Icon::NewComment => {
+            g.poly(&[(1.6, 2.4), (12.8, 2.4), (12.8, 10.8), (7.0, 10.8), (4.0, 13.8), (4.0, 10.8), (1.6, 10.8)], paper);
+            g.closed(&[(1.6, 2.4), (12.8, 2.4), (12.8, 10.8), (7.0, 10.8), (4.0, 13.8), (4.0, 10.8), (1.6, 10.8)], c, 1.0);
+            g.line(&[(12.6, 10.6), (12.6, 14.6)], green, 1.0);
+            g.line(&[(10.6, 12.6), (14.6, 12.6)], green, 1.0);
+        }
+        Icon::CommentsPane => {
+            g.rect(1.4, 1.6, 13.2, 12.8, Some(paper), Some(c));
+            g.rect(1.4, 1.6, 13.2, 3.0, Some(mix(blue, paper, 0.65)), Some(c));
+            g.line(&[(4.0, 7.0), (12.0, 7.0)], c, 1.0);
+            g.line(&[(4.0, 9.4), (12.0, 9.4)], light, 1.0);
+            g.line(&[(4.0, 11.8), (9.4, 11.8)], light, 1.0);
+        }
+        Icon::DeleteComment => {
+            g.poly(&[(1.6, 2.4), (14.4, 2.4), (14.4, 11.2), (7.4, 11.2), (4.2, 14.2), (4.2, 11.2), (1.6, 11.2)], paper);
+            g.closed(&[(1.6, 2.4), (14.4, 2.4), (14.4, 11.2), (7.4, 11.2), (4.2, 14.2), (4.2, 11.2), (1.6, 11.2)], c, 1.0);
+            g.line(&[(5.4, 4.8), (10.4, 9.0)], red, 1.0);
+            g.line(&[(10.4, 4.8), (5.4, 9.0)], red, 1.0);
         }
         Icon::TextBox => {
             g.rect(2.0, 3.0, 12.0, 10.0, None, Some(c));
@@ -673,28 +815,36 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.text(9.0, 9.0, "A", 13.0, Color32::from_rgb(0x8E, 0x4F, 0xB5), (true, false));
             g.text(8.0, 8.0, "A", 13.0, c, (true, false));
         }
-        Icon::Symbol => g.text(8.0, 8.0, "Ω", 12.0, c, (false, false)),
+        Icon::Symbol => g.text(8.0, 8.0, "Ω", 13.5, c, (false, false)),
         Icon::Equation => {
-            g.line(&[(1.5, 9.0), (3.5, 8.0), (5.5, 13.5), (8.5, 2.5), (14.5, 2.5)], c, 1.2);
-            g.text(11.0, 8.5, "x", 8.0, blue, (false, true));
+            g.line(&[(1.4, 9.4), (3.4, 8.2), (5.4, 14.2), (8.6, 2.0), (14.6, 2.0)], c, 1.0);
+            g.text(11.4, 9.6, "x", 9.0, blue, (false, true));
+            g.text(11.6, 13.2, "π", 7.0, c, (false, false));
         }
-        Icon::Function => g.text(8.0, 8.0, "fx", 11.0, c, (false, true)),
-        Icon::Name => {
-            g.rect(1.5, 4.0, 13.0, 8.0, None, Some(c));
-            g.text(8.0, 8.0, "ab", 8.0, c, (false, false));
-        }
-        Icon::Trace => {
-            g.circle(4.0, 12.0, 1.6, Some(blue), None);
-            g.circle(12.0, 4.0, 1.6, Some(blue), None);
-            g.line(&[(5.0, 11.0), (11.0, 5.0)], blue, 1.2);
-            g.poly(&[(12.5, 3.5), (9.0, 4.5), (11.5, 7.0)], blue);
-        }
-        Icon::Calc => {
-            g.rect(3.0, 1.5, 10.0, 13.0, None, Some(c));
-            g.rect(4.5, 3.0, 7.0, 3.0, Some(light), None);
-            for (x, y) in [(5.5, 8.5), (8.0, 8.5), (10.5, 8.5), (5.5, 11.5), (8.0, 11.5), (10.5, 11.5)] {
-                g.circle(x, y, 0.8, Some(c), None);
-            }
+        Icon::Function => g.text(8.0, 8.2, "fx", 12.0, c, (false, true)),
+        Icon::Name | Icon::DefineName | Icon::UseInFormula | Icon::WatchWindow => paint_formula_icons(&g, icon, c, pal),
+        Icon::Slicer
+        | Icon::Timeline
+        | Icon::SelectObjects
+        | Icon::PenBlack
+        | Icon::PenRed
+        | Icon::PenBlue
+        | Icon::Pen
+        | Icon::Highlighter
+        | Icon::InkToShape
+        | Icon::GetTransform
+        | Icon::FlashFill
+        | Icon::ForecastSheet
+        | Icon::AdvancedFilter
+        | Icon::MacrosWindow
+        | Icon::RunMacro
+        | Icon::CommandPalette
+        | Icon::AgentSparkle
+        | Icon::ActionJournal
+        | Icon::CheckUpdates
+        | Icon::AboutInfo => paint_extra_icons(&g, icon, c, pal),
+        Icon::Trace | Icon::TracePrecedents | Icon::TraceDependents | Icon::Calc | Icon::CalcNow | Icon::CalcSheet | Icon::EvaluateFormula => {
+            paint_formula_icons(&g, icon, c, pal)
         }
         Icon::Filter => g.poly(&[(2.0, 3.0), (14.0, 3.0), (9.5, 8.5), (9.5, 13.5), (6.5, 12.0), (6.5, 8.5)], c),
         Icon::SortAsc | Icon::SortDesc => {
@@ -735,16 +885,19 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.line(&[(5.5, 7.0), (5.5, 4.5), (8.0, 2.5), (10.5, 4.5), (10.5, 7.0)], c, 1.2);
         }
         Icon::Spell => {
-            g.text(7.0, 6.0, "abc", 7.0, c, (false, false));
-            g.line(&[(4.0, 11.0), (6.5, 13.5), (12.0, 8.5)], green, 1.4);
+            g.text(6.8, 5.6, "abc", 8.8, c, (false, false));
+            g.line(&[(3.0, 10.2), (6.2, 13.4), (12.8, 6.4)], green, 1.0);
         }
-        Icon::Freeze => {
-            g.rect(2.0, 2.5, 12.0, 11.0, None, Some(c));
-            g.rect(2.0, 2.5, 12.0, 3.0, Some(pal.wash(Cat::Blue)), None);
-            g.rect(2.0, 2.5, 3.5, 11.0, Some(pal.wash(Cat::Blue)), None);
-            g.line(&[(2.0, 5.5), (14.0, 5.5)], blue, 1.2);
-            g.line(&[(5.5, 2.5), (5.5, 13.5)], blue, 1.2);
-        }
+        Icon::WorkbookStats
+        | Icon::Accessibility
+        | Icon::ProtectSheet
+        | Icon::ProtectWorkbook
+        | Icon::AllowEditRanges
+        | Icon::Freeze
+        | Icon::FreezePanes
+        | Icon::Zoom100
+        | Icon::ZoomSelection
+        | Icon::NewWindow => paint_review_view_icons(&g, icon, c, pal),
         Icon::Theme => {
             g.rect(2.0, 2.0, 5.5, 5.5, Some(blue), None);
             g.rect(8.5, 2.0, 5.5, 5.5, Some(orange), None);
@@ -775,10 +928,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.rect(2.0, 2.0, 12.0, 12.0, None, Some(c));
             g.line(&[(4.5, 6.0), (7.0, 8.0), (4.5, 10.0)], green, 1.3);
             g.stroke(&[(8.0, 10.5), (11.5, 10.5)], c);
-        }
-        Icon::Pen => {
-            g.poly(&[(3.0, 13.0), (4.0, 10.0), (11.0, 3.0), (13.0, 5.0), (6.0, 12.0)], blue);
-            g.stroke(&[(3.0, 13.0), (4.0, 10.0)], c);
         }
         Icon::Share => {
             g.line(&[(4.0, 7.0), (4.0, 13.0), (12.0, 13.0), (12.0, 7.0)], c, 1.2);
@@ -876,7 +1025,7 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
         }
         Icon::Clock => {
             let center = g.pt(8.0, 8.0);
-            g.p.circle_stroke(center, 6.0 * g.s, Stroke::new(1.15 * g.s.clamp(1.0, 2.0), c));
+            g.p.circle_stroke(center, 6.0 * g.s, Stroke::new(ICON_STROKE, c));
             g.stroke(&[(8.0, 4.5), (8.0, 8.0), (10.8, 9.6)], blue);
         }
         Icon::FileName => {
@@ -917,11 +1066,12 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.line(&[(10.0, 1.0), (6.5, 8.0), (9.5, 8.0), (6.5, 15.0)], blue, 1.7);
         }
         Icon::Macro => {
-            g.rect(2.5, 1.5, 9.0, 12.0, Some(paper), Some(c));
-            for y in [4.5, 7.0, 9.5] {
-                g.stroke(&[(4.5, y), (9.5, y)], light);
+            g.rect(1.6, 1.4, 9.6, 13.2, Some(paper), Some(c));
+            for y in [4.6, 7.0, 9.4] {
+                g.line(&[(3.6, y), (9.2, y)], light, 1.0);
             }
-            g.poly(&[(9.5, 8.5), (15.0, 11.75), (9.5, 15.0)], green);
+            g.line(&[(10.8, 11.4), (14.8, 11.4)], green, 1.0);
+            g.line(&[(12.8, 9.4), (12.8, 13.4)], green, 1.0);
         }
         Icon::Record => {
             g.circle(8.0, 8.0, 6.0, None, Some(c));
@@ -990,6 +1140,407 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
     }
 }
 
+/// Table/border previews used by Home and the border menu.
+fn paint_borders_and_cells(g: &G<'_>, icon: Icon, c: Color32, pal: &Palette) {
+    let paper = pal.paper;
+    let blue = pal.cat(Cat::Blue);
+    let green = pal.cat(Cat::Green);
+    let red = pal.cat(Cat::Red);
+    match icon {
+        Icon::Borders | Icon::BorderAll => {
+            if icon == Icon::Borders {
+                // A clear 2x2 dashed table grid with a solid bottom border.
+                g.rect(2.2, 1.8, 11.6, 9.6, None, Some(c));
+                g.dashed((8.0, 2.0), (8.0, 11.2), c);
+                g.dashed((2.4, 6.6), (13.6, 6.6), c);
+                g.line(&[(1.4, 13.6), (14.6, 13.6)], c, 1.0);
+            } else {
+                g.rect(1.8, 1.8, 12.4, 12.4, None, Some(c));
+                g.line(&[(8.0, 1.8), (8.0, 14.2)], c, 1.0);
+                g.line(&[(1.8, 8.0), (14.2, 8.0)], c, 1.0);
+            }
+        }
+        Icon::Insert | Icon::Delete | Icon::Format => {
+            g.rect(1.4, 1.8, 13.2, 11.8, Some(paper), Some(c));
+            g.line(&[(1.4, 5.6), (14.6, 5.6)], c, 1.0);
+            g.line(&[(1.4, 9.2), (14.6, 9.2)], c, 1.0);
+            g.line(&[(5.6, 1.8), (5.6, 13.6)], c, 1.0);
+            g.line(&[(9.8, 1.8), (9.8, 13.6)], c, 1.0);
+            g.rect(5.8, 5.8, 8.6, 3.2, Some(mix(blue, paper, 0.7)), Some(blue));
+            match icon {
+                Icon::Insert => {
+                    g.line(&[(1.2, 7.4), (4.6, 7.4)], green, 1.0);
+                    g.poly(&[(5.4, 7.4), (4.0, 5.9), (4.0, 8.9)], green);
+                }
+                Icon::Delete => {
+                    g.line(&[(8.6, 6.4), (12.6, 10.8)], red, 1.0);
+                    g.line(&[(12.6, 6.4), (8.6, 10.8)], red, 1.0);
+                }
+                _ => {
+                    g.rect(6.4, 6.2, 7.4, 2.4, None, Some(blue));
+                    for (x, y) in [(6.4, 6.2), (13.8, 6.2), (6.4, 8.6), (13.8, 8.6)] {
+                        g.rect(x - 0.8, y - 0.8, 1.6, 1.6, Some(paper), Some(blue));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Formula auditing and calculation icons.
+fn paint_formula_icons(g: &G<'_>, icon: Icon, c: Color32, pal: &Palette) {
+    let light = c.gamma_multiply(0.45);
+    let paper = pal.paper;
+    let blue = pal.cat(Cat::Blue);
+    let green = pal.cat(Cat::Green);
+    let _ = light;
+    match icon {
+        Icon::Trace | Icon::TracePrecedents | Icon::TraceDependents => {
+            g.circle(4.0, 12.0, 1.7, Some(mix(blue, paper, 0.35)), Some(c));
+            g.circle(12.0, 4.0, 1.7, Some(mix(blue, paper, 0.35)), Some(c));
+            if icon == Icon::TraceDependents {
+                g.line(&[(5.0, 11.0), (11.0, 5.0)], blue, 1.0);
+                g.poly(&[(12.6, 3.4), (9.0, 4.6), (11.4, 7.0)], blue);
+            } else {
+                g.line(&[(10.8, 5.2), (5.2, 10.8)], blue, 1.0);
+                g.poly(&[(3.4, 12.6), (7.0, 11.4), (4.6, 9.0)], blue);
+            }
+        }
+        Icon::Calc => {
+            g.rect(2.4, 1.4, 11.2, 13.2, Some(paper), Some(c));
+            g.rect(4.2, 3.0, 7.6, 3.2, Some(mix(blue, paper, 0.65)), Some(c));
+            for (x, y) in [(5.4, 8.6), (8.0, 8.6), (10.6, 8.6), (5.4, 11.4), (8.0, 11.4), (10.6, 11.4)] {
+                g.circle(x, y, 0.8, Some(c), None);
+            }
+        }
+        Icon::CalcNow => {
+            g.rect(1.6, 1.6, 9.4, 12.8, Some(paper), Some(c));
+            g.rect(3.2, 3.0, 6.2, 2.6, Some(mix(blue, paper, 0.65)), Some(c));
+            for (x, y) in [(4.4, 8.0), (6.6, 8.0), (4.4, 10.6), (6.6, 10.6)] {
+                g.circle(x, y, 0.7, Some(c), None);
+            }
+            g.poly(&[(9.6, 7.4), (15.0, 10.6), (9.6, 13.8)], green);
+            g.closed(&[(9.6, 7.4), (15.0, 10.6), (9.6, 13.8)], c, 1.0);
+        }
+        Icon::CalcSheet => {
+            g.rect(1.4, 1.8, 10.4, 10.4, Some(paper), Some(c));
+            g.line(&[(1.4, 5.2), (11.8, 5.2)], c, 1.0);
+            g.line(&[(1.4, 8.4), (11.8, 8.4)], light, 1.0);
+            g.line(&[(5.0, 1.8), (5.0, 12.2)], light, 1.0);
+            g.line(&[(8.4, 1.8), (8.4, 12.2)], light, 1.0);
+            g.p.add(CubicBezierShape::from_points_stroke(
+                [g.pt(8.2, 12.0), g.pt(10.8, 14.8), g.pt(14.4, 13.4), g.pt(14.0, 10.2)],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(ICON_STROKE, blue),
+            ));
+            g.poly(&[(14.6, 9.2), (12.0, 11.2), (14.8, 12.4)], blue);
+        }
+        Icon::EvaluateFormula => {
+            g.rect(1.4, 1.6, 10.4, 9.4, Some(paper), Some(c));
+            g.text(6.2, 6.2, "fx", 9.5, blue, (false, true));
+            g.circle(10.8, 10.8, 3.2, Some(paper), Some(c));
+            g.line(&[(13.2, 13.2), (15.0, 15.0)], c, 1.0);
+        }
+        Icon::Name | Icon::DefineName => {
+            // A name tag with a punch hole and a bold "A"; Define Name adds a green plus.
+            g.poly(&[(1.4, 8.0), (5.4, 2.0), (14.6, 2.0), (14.6, 14.0), (5.4, 14.0)], paper);
+            g.closed(&[(1.4, 8.0), (5.4, 2.0), (14.6, 2.0), (14.6, 14.0), (5.4, 14.0)], c, 1.0);
+            g.circle(5.4, 8.0, 1.2, Some(paper), Some(blue));
+            if icon == Icon::DefineName {
+                g.text(8.6, 8.2, "A", 7.6, blue, (true, false));
+                g.line(&[(11.8, 11.4), (14.8, 11.4)], green, 1.0);
+                g.line(&[(13.3, 9.9), (13.3, 12.9)], green, 1.0);
+            } else {
+                g.text(10.4, 8.2, "A", 8.5, blue, (true, false));
+            }
+        }
+        Icon::UseInFormula => {
+            g.rect(1.4, 1.8, 9.6, 9.0, Some(paper), Some(c));
+            g.text(6.2, 6.2, "fx", 9.5, blue, (false, true));
+            g.line(&[(3.2, 12.4), (10.8, 12.4)], c, 1.0);
+            g.poly(&[(13.8, 12.4), (11.2, 10.8), (11.2, 14.0)], blue);
+        }
+        Icon::WatchWindow => {
+            g.rect(1.3, 1.6, 13.4, 12.8, Some(paper), Some(c));
+            g.rect(1.3, 1.6, 13.4, 2.8, Some(mix(blue, paper, 0.65)), Some(c));
+            g.line(&[(5.4, 4.4), (5.4, 14.4)], light, 1.0);
+            g.line(&[(9.6, 4.4), (9.6, 14.4)], light, 1.0);
+            g.line(&[(1.3, 8.0), (14.7, 8.0)], light, 1.0);
+            g.circle(5.8, 10.6, 2.2, Some(paper), Some(blue));
+            g.circle(10.2, 10.6, 2.2, Some(paper), Some(blue));
+            g.line(&[(8.0, 10.4), (8.0, 10.8)], blue, 1.0);
+        }
+        _ => {}
+    }
+}
+
+/// Extra ribbon icons: Insert (slicer/timeline), Draw tools, Data tools and Automate.
+fn paint_extra_icons(g: &G<'_>, icon: Icon, c: Color32, pal: &Palette) {
+    let light = c.gamma_multiply(0.45);
+    let paper = pal.paper;
+    let blue = pal.cat(Cat::Blue);
+    let green = pal.cat(Cat::Green);
+    let red = pal.cat(Cat::Red);
+    let orange = pal.cat(Cat::Orange);
+    let yellow = pal.cat(Cat::Amber);
+    let purple = pal.cat(Cat::Purple);
+    let _ = purple;
+    match icon {
+        Icon::Slicer => {
+            g.rect(1.4, 1.8, 13.2, 11.2, Some(paper), Some(c));
+            g.rect(1.4, 1.8, 13.2, 3.0, Some(blue), Some(c));
+            g.line(&[(5.6, 4.8), (5.6, 13.0)], light, 1.0);
+            g.line(&[(9.6, 4.8), (9.6, 13.0)], light, 1.0);
+            g.line(&[(1.4, 8.8), (14.6, 8.8)], light, 1.0);
+            g.poly(&[(9.6, 8.2), (14.6, 8.2), (12.6, 10.6), (12.6, 14.2), (11.2, 13.2), (11.2, 10.6)], orange);
+            g.closed(&[(9.6, 8.2), (14.6, 8.2), (12.6, 10.6), (12.6, 14.2), (11.2, 13.2), (11.2, 10.6)], c, 1.0);
+        }
+        Icon::Timeline => {
+            g.rect(1.4, 1.8, 13.2, 11.2, Some(paper), Some(c));
+            g.rect(1.4, 1.8, 13.2, 3.0, Some(mix(green, paper, 0.45)), Some(c));
+            g.line(&[(5.6, 4.8), (5.6, 13.0)], light, 1.0);
+            g.line(&[(9.6, 4.8), (9.6, 13.0)], light, 1.0);
+            g.line(&[(1.4, 8.8), (14.6, 8.8)], light, 1.0);
+            g.rect(3.2, 10.2, 9.6, 2.4, Some(blue), Some(c));
+            g.circle(3.2, 11.4, 1.0, Some(paper), Some(c));
+            g.circle(12.8, 11.4, 1.0, Some(paper), Some(c));
+        }
+        Icon::SelectObjects => {
+            // Mouse pointer arrow.
+            let pts = [(2.6, 1.4), (13.4, 8.2), (8.4, 9.2), (10.8, 14.6), (8.2, 14.6), (5.8, 9.8), (2.6, 13.0)];
+            g.poly(&pts, paper);
+            g.closed(&pts, c, 1.0);
+        }
+        Icon::PenBlack => paint_down_pen(g, Color32::from_rgb(0x2B, 0x2B, 0x2B), c, paper, false),
+        Icon::PenRed => paint_down_pen(g, red, c, paper, false),
+        Icon::PenBlue | Icon::Pen => paint_down_pen(g, blue, c, paper, false),
+        Icon::Highlighter => paint_down_pen(g, yellow, c, paper, true),
+        Icon::InkToShape => {
+            g.p.add(CubicBezierShape::from_points_stroke(
+                [g.pt(1.4, 11.8), g.pt(3.4, 3.0), g.pt(5.4, 13.0), g.pt(7.0, 5.0)],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(ICON_STROKE, blue),
+            ));
+            g.rect(7.2, 1.8, 7.2, 5.6, Some(paper), Some(c));
+            g.circle(10.8, 11.2, 3.2, Some(paper), Some(c));
+            g.line(&[(2.2, 14.0), (5.0, 14.0)], blue, 1.0);
+            g.poly(&[(5.8, 14.0), (4.4, 12.6), (4.4, 15.4)], blue);
+        }
+        Icon::GetTransform => {
+            // A database cylinder beside a table card.
+            let db_fill = mix(blue, paper, 0.75);
+            g.ellipse(4.2, 3.4, 3.0, 1.4, Some(db_fill), Some(c));
+            g.line(&[(1.2, 3.4), (1.2, 11.0)], c, 1.0);
+            g.line(&[(7.2, 3.4), (7.2, 11.0)], c, 1.0);
+            g.ellipse(4.2, 11.0, 3.0, 1.4, Some(paper), Some(c));
+            g.ellipse(4.2, 7.2, 3.0, 1.4, None, Some(blue));
+            g.rect(5.6, 6.4, 9.0, 7.4, Some(paper), Some(c));
+            g.rect(5.9, 6.7, 8.4, 2.4, Some(blue), None);
+            g.line(&[(5.6, 9.1), (14.6, 9.1)], c, 1.0);
+            g.line(&[(8.6, 9.1), (8.6, 13.8)], c, 1.0);
+            g.line(&[(11.6, 9.1), (11.6, 13.8)], c, 1.0);
+        }
+        Icon::FlashFill => {
+            g.rect(1.4, 1.8, 13.2, 11.6, Some(paper), Some(c));
+            g.rect(1.7, 2.1, 12.6, 2.8, Some(mix(blue, paper, 0.65)), Some(c));
+            g.line(&[(5.4, 4.9), (5.4, 13.4)], light, 1.0);
+            g.line(&[(9.0, 4.9), (9.0, 13.4)], light, 1.0);
+            g.line(&[(1.4, 8.4), (14.6, 8.4)], light, 1.0);
+            g.poly(&[(10.4, 0.8), (6.2, 7.8), (9.0, 7.8), (7.2, 14.8), (13.8, 6.4), (10.6, 6.4)], yellow);
+            g.closed(&[(10.4, 0.8), (6.2, 7.8), (9.0, 7.8), (7.2, 14.8), (13.8, 6.4), (10.6, 6.4)], c, 1.0);
+        }
+        Icon::ForecastSheet => {
+            g.rect(1.4, 1.6, 13.2, 12.8, Some(paper), Some(c));
+            g.line(&[(2.8, 12.6), (2.8, 3.2)], light, 1.0);
+            g.line(&[(2.8, 12.6), (14.0, 12.6)], light, 1.0);
+            for (x, h) in [(3.8, 3.0), (5.8, 5.0), (7.8, 4.0)] {
+                g.rect(x, 12.2 - h, 1.4, h, Some(mix(blue, paper, 0.55)), Some(blue));
+            }
+            g.line(&[(3.4, 10.8), (6.4, 8.8), (9.2, 9.6), (13.2, 4.4)], orange, 1.0);
+            g.poly(&[(14.2, 3.2), (11.4, 4.2), (13.6, 6.4)], orange);
+        }
+        Icon::AdvancedFilter => {
+            g.poly(&[(1.4, 2.4), (9.6, 2.4), (6.6, 7.0), (6.6, 11.4), (4.6, 10.4), (4.6, 7.0)], blue);
+            g.closed(&[(1.4, 2.4), (9.6, 2.4), (6.6, 7.0), (6.6, 11.4), (4.6, 10.4), (4.6, 7.0)], c, 1.0);
+            g.circle(11.6, 10.4, 3.0, Some(paper), Some(c));
+            g.line(&[(11.6, 8.2), (11.6, 12.6)], c, 1.0);
+            g.circle(11.6, 12.6, 0.8, Some(c), None);
+        }
+        Icon::MacrosWindow => {
+            g.rect(1.4, 1.6, 13.2, 12.8, Some(paper), Some(c));
+            g.rect(1.4, 1.6, 13.2, 2.8, Some(mix(blue, paper, 0.65)), Some(c));
+            g.line(&[(3.6, 7.0), (6.2, 9.0), (3.6, 11.0)], green, 1.0);
+            g.line(&[(7.6, 11.2), (12.2, 11.2)], c, 1.0);
+            g.line(&[(3.4, 12.8), (12.6, 12.8)], light, 1.0);
+        }
+        Icon::RunMacro => {
+            g.rect(1.4, 1.4, 9.8, 13.2, Some(paper), Some(c));
+            for y in [4.8, 7.2, 9.6] {
+                g.line(&[(3.4, y), (9.2, y)], light, 1.0);
+            }
+            g.poly(&[(9.4, 8.2), (15.0, 11.6), (9.4, 15.0)], green);
+            g.closed(&[(9.4, 8.2), (15.0, 11.6), (9.4, 15.0)], c, 1.0);
+        }
+        Icon::CommandPalette => {
+            g.rect(1.4, 2.4, 13.2, 11.2, Some(paper), Some(c));
+            g.circle(5.0, 7.8, 2.0, None, Some(blue));
+            g.line(&[(6.4, 9.2), (8.0, 10.8)], blue, 1.0);
+            g.line(&[(9.4, 6.4), (13.0, 6.4)], c, 1.0);
+            g.line(&[(9.4, 9.2), (12.0, 9.2)], light, 1.0);
+        }
+        Icon::AgentSparkle => {
+            let main = [(8.0, 1.2), (9.8, 6.2), (14.8, 8.0), (9.8, 9.8), (8.0, 14.8), (6.2, 9.8), (1.2, 8.0), (6.2, 6.2)];
+            g.poly(&main, blue);
+            g.closed(&main, c, 1.0);
+            let small = [(12.6, 1.4), (13.4, 3.2), (15.2, 4.0), (13.4, 4.8), (12.6, 6.6), (11.8, 4.8), (10.0, 4.0), (11.8, 3.2)];
+            g.poly(&small, yellow);
+            g.closed(&small, c, 1.0);
+        }
+        Icon::ActionJournal => {
+            g.rect(2.0, 1.4, 12.0, 13.2, Some(paper), Some(c));
+            g.line(&[(4.8, 1.4), (4.8, 14.6)], blue, 1.0);
+            for y in [4.6, 7.4, 10.2, 13.0] {
+                g.circle(3.4, y, 0.5, Some(c), None);
+                g.line(&[(6.4, y), (12.4, y)], if y == 13.0 { light } else { c }, 1.0);
+            }
+            g.rect(10.2, 1.4, 2.0, 3.4, Some(red), None);
+        }
+        Icon::CheckUpdates => {
+            // Two curved sync arrows around a circle.
+            g.p.add(CubicBezierShape::from_points_stroke(
+                [g.pt(2.4, 8.0), g.pt(2.4, 3.6), g.pt(6.0, 1.4), g.pt(10.2, 2.4)],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(ICON_STROKE, blue),
+            ));
+            g.poly(&[(11.4, 1.0), (9.2, 4.4), (13.0, 4.6)], blue);
+            g.p.add(CubicBezierShape::from_points_stroke(
+                [g.pt(13.6, 8.0), g.pt(13.6, 12.4), g.pt(10.0, 14.6), g.pt(5.8, 13.6)],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(ICON_STROKE, blue),
+            ));
+            g.poly(&[(4.6, 15.0), (6.8, 11.6), (3.0, 11.4)], blue);
+        }
+        Icon::AboutInfo => {
+            g.circle(8.0, 8.0, 6.6, Some(blue), Some(c));
+            g.text(8.0, 8.2, "i", 12.5, paper, (true, false));
+        }
+        _ => {}
+    }
+}
+
+/// Extra ribbon icons: Review proofing/accessibility/protect and View zoom/window.
+fn paint_review_view_icons(g: &G<'_>, icon: Icon, c: Color32, pal: &Palette) {
+    let light = c.gamma_multiply(0.45);
+    let paper = pal.paper;
+    let blue = pal.cat(Cat::Blue);
+    let green = pal.cat(Cat::Green);
+    let red = pal.cat(Cat::Red);
+    let orange = pal.cat(Cat::Orange);
+    let yellow = pal.cat(Cat::Amber);
+    let _ = (green, red, orange, yellow);
+    match icon {
+        Icon::WorkbookStats => {
+            g.rect(1.4, 1.8, 9.6, 11.8, Some(paper), Some(c));
+            g.line(&[(1.4, 5.4), (11.0, 5.4)], c, 1.0);
+            g.line(&[(1.4, 9.0), (11.0, 9.0)], light, 1.0);
+            g.line(&[(5.4, 1.8), (5.4, 13.6)], light, 1.0);
+            g.rect(7.0, 7.2, 7.6, 6.0, Some(blue), Some(c));
+            g.text(10.8, 10.2, "123", 5.4, paper, (true, false));
+        }
+        Icon::Accessibility => {
+            g.rect(1.6, 1.4, 8.8, 13.2, Some(paper), Some(c));
+            g.line(&[(3.4, 4.6), (7.6, 4.6)], light, 1.0);
+            g.line(&[(3.4, 7.0), (6.8, 7.0)], light, 1.0);
+            g.circle(11.2, 4.3, 1.6, Some(blue), None);
+            g.line(&[(8.6, 7.4), (13.8, 7.4)], blue, 1.0);
+            g.line(&[(11.2, 6.0), (11.2, 10.4), (9.0, 14.0)], blue, 1.0);
+            g.line(&[(11.2, 10.4), (13.4, 14.0)], blue, 1.0);
+        }
+        Icon::ProtectSheet => {
+            g.rect(1.4, 1.6, 13.2, 10.8, Some(paper), Some(c));
+            g.line(&[(1.4, 5.4), (14.6, 5.4)], c, 1.0);
+            g.line(&[(5.6, 1.6), (5.6, 12.4)], light, 1.0);
+            g.line(&[(9.8, 1.6), (9.8, 12.4)], light, 1.0);
+            g.rect(8.0, 8.4, 6.4, 5.6, Some(yellow), Some(c));
+            g.line(&[(9.8, 8.4), (9.8, 6.4), (11.2, 5.2), (12.6, 6.4), (12.6, 8.4)], c, 1.0);
+            g.circle(11.2, 11.2, 0.8, Some(c), None);
+        }
+        Icon::ProtectWorkbook => {
+            g.rect(1.4, 1.8, 8.8, 12.4, Some(paper), Some(c));
+            g.line(&[(4.0, 1.8), (4.0, 14.2)], blue, 1.0);
+            g.line(&[(6.0, 5.0), (8.8, 5.0)], light, 1.0);
+            g.line(&[(6.0, 7.6), (8.8, 7.6)], light, 1.0);
+            g.rect(8.0, 8.2, 6.6, 5.8, Some(yellow), Some(c));
+            g.line(&[(9.8, 8.2), (9.8, 6.2), (11.3, 5.0), (12.8, 6.2), (12.8, 8.2)], c, 1.0);
+            g.circle(11.3, 11.0, 0.8, Some(c), None);
+        }
+        Icon::AllowEditRanges => {
+            g.rect(1.4, 1.8, 10.6, 10.4, Some(paper), Some(c));
+            g.line(&[(1.4, 5.2), (12.0, 5.2)], c, 1.0);
+            g.line(&[(1.4, 8.6), (12.0, 8.6)], light, 1.0);
+            g.line(&[(5.0, 1.8), (5.0, 12.2)], light, 1.0);
+            g.poly(&[(8.4, 11.0), (9.2, 8.4), (13.4, 4.2), (14.8, 5.6), (10.6, 9.8)], blue);
+            g.closed(&[(8.4, 11.0), (9.2, 8.4), (13.4, 4.2), (14.8, 5.6), (10.6, 9.8)], c, 1.0);
+            g.line(&[(9.2, 8.4), (10.6, 9.8)], paper, 1.0);
+        }
+        Icon::Freeze | Icon::FreezePanes => {
+            g.rect(1.4, 1.8, 9.6, 11.0, Some(paper), Some(c));
+            g.rect(1.7, 4.8, 9.0, 2.6, Some(mix(blue, paper, 0.7)), None);
+            g.line(&[(1.4, 4.8), (11.0, 4.8)], blue, 1.0);
+            g.line(&[(5.2, 1.8), (5.2, 12.8)], blue, 1.0);
+            // Blue snowflake at the lower right.
+            let (sx, sy) = (11.6, 10.6);
+            for (dx, dy) in [(0.0, 3.2), (3.2, 0.0), (2.3, 2.3), (2.3, -2.3)] {
+                g.line(&[(sx - dx, sy - dy), (sx + dx, sy + dy)], blue, 1.0);
+            }
+            g.circle(sx, sy, 0.8, Some(paper), Some(blue));
+        }
+        Icon::Zoom100 => {
+            g.rect(1.8, 1.4, 9.6, 13.2, Some(paper), Some(c));
+            g.line(&[(3.6, 4.4), (8.0, 4.4)], light, 1.0);
+            g.line(&[(3.6, 6.6), (6.6, 6.6)], light, 1.0);
+            g.rect(6.6, 7.4, 8.0, 5.6, Some(blue), Some(c));
+            g.text(10.6, 10.2, "100", 5.4, paper, (true, false));
+        }
+        Icon::ZoomSelection => {
+            g.rect(1.4, 1.8, 10.2, 10.4, Some(paper), Some(c));
+            g.rect(1.8, 5.0, 9.4, 2.8, Some(mix(blue, paper, 0.65)), Some(blue));
+            g.line(&[(1.4, 8.8), (11.6, 8.8)], light, 1.0);
+            g.circle(10.4, 9.6, 3.4, Some(paper), Some(c));
+            g.line(&[(12.8, 12.0), (14.8, 14.0)], c, 1.0);
+        }
+        Icon::NewWindow => {
+            g.rect(1.4, 1.8, 11.2, 11.6, Some(paper), Some(c));
+            g.rect(1.4, 1.8, 11.2, 2.8, Some(mix(blue, paper, 0.65)), Some(c));
+            g.line(&[(9.4, 9.0), (14.4, 9.0)], green, 1.0);
+            g.line(&[(11.9, 6.5), (11.9, 11.5)], green, 1.0);
+        }
+        _ => {}
+    }
+}
+
+/// A vertical pen or highlighter with its nib pointing down, filling the design grid's height.
+fn paint_down_pen(g: &G<'_>, body: Color32, c: Color32, paper: Color32, highlighter: bool) {
+    if highlighter {
+        g.rect(4.2, 1.4, 7.6, 8.4, Some(body), Some(c));
+        g.line(&[(6.2, 2.8), (6.2, 8.8)], paper, 1.0);
+        g.line(&[(4.4, 9.8), (11.6, 9.8)], c, 1.0);
+        g.poly(&[(4.8, 10.4), (11.2, 10.4), (12.4, 14.4), (7.6, 13.0)], body);
+        g.closed(&[(4.8, 10.4), (11.2, 10.4), (12.4, 14.4), (7.6, 13.0)], c, 1.0);
+    } else {
+        g.rect(4.8, 1.4, 6.4, 9.4, Some(body), Some(c));
+        g.line(&[(6.2, 2.8), (6.2, 9.2)], paper, 1.0);
+        g.line(&[(4.8, 9.8), (11.2, 9.8)], c, 1.0);
+        g.poly(&[(5.4, 10.8), (10.6, 10.8), (8.0, 14.6)], body);
+        g.closed(&[(5.4, 10.8), (10.6, 10.8), (8.0, 14.6)], c, 1.0);
+    }
+}
+
 /// The Python tab's icons. `marks` are the green, red and amber of the state and action marks.
 fn paint_python_tab(g: &G<'_>, icon: Icon, c: Color32, light: Color32, paper: Color32, marks: (Color32, Color32, Color32)) {
     let (green, red, amber) = marks;
@@ -1000,7 +1551,7 @@ fn paint_python_tab(g: &G<'_>, icon: Icon, c: Color32, light: Color32, paper: Co
             g.p.rect_filled(r, 1.6 * g.s, f);
         }
         if let Some(s) = stroke {
-            g.p.rect_stroke(r, 1.6 * g.s, Stroke::new(1.0, s), egui::StrokeKind::Inside);
+            g.p.rect_stroke(r, 1.6 * g.s, Stroke::new(ICON_STROKE, s), egui::StrokeKind::Inside);
         }
         g.text(6.5, 10.1, "PY", 6.4, text, (true, false));
     };

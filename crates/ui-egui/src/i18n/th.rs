@@ -1870,6 +1870,136 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Diagonal Down \\" => "ทแยงลง \\",
         "Inside Horizontal" => "แนวนอนด้านใน",
         "Inside Vertical" => "แนวตั้งด้านใน",
+        "Clipboard" => "คลิปบอร์ด",
+        "Styles" => "ลักษณะ",
+        "Cells" => "เซลล์",
+        "Editing" => "การแก้ไข",
+        "Tables" => "ตาราง",
+        "Illustrations" => "ภาพประกอบ",
+        "Charts" => "แผนภูมิ",
+        "Controls" => "ตัวควบคุม",
+        "Links" => "ลิงก์",
+        "Symbols" => "สัญลักษณ์",
+        "Drawing Tools" => "เครื่องมือวาด",
+        "Convert" => "แปลง",
+        "Sheet Options" => "ตัวเลือกแผ่นงาน",
+        "Function Library" => "คลังฟังก์ชัน",
+        "Python" => "Python",
+        "Defined Names" => "ชื่อที่กำหนด",
+        "Formula Auditing" => "การตรวจสอบสูตร",
+        "Get & Transform Data" => "รับและแปลงข้อมูล",
+        "Data Tools" => "เครื่องมือข้อมูล",
+        "Forecast" => "การพยากรณ์",
+        "Analysis" => "การวิเคราะห์",
+        "Proofing" => "การพิสูจน์อักษร",
+        "Protect" => "การป้องกัน",
+        "Workbook Views" => "มุมมองสมุดงาน",
+        "Window" => "หน้าต่าง",
+        "Display" => "การแสดงผล",
+        "Tools" => "เครื่องมือ",
+        "Help" => "ความช่วยเหลือ",
+        "Clipboard dialog launcher" => "ตัวเรียกใช้กล่องโต้ตอบคลิปบอร์ด",
+        "Format Cell Font" => "จัดรูปแบบตัวอักษรของเซลล์",
+        "Format Cell Alignment" => "จัดรูปแบบการจัดแนวของเซลล์",
+        "Format Cell Number" => "จัดรูปแบบตัวเลขของเซลล์",
+        "Format Cells dialog launcher" => "ตัวเรียกใช้กล่องโต้ตอบจัดรูปแบบเซลล์",
+        "Page Setup dialog launcher" => "ตัวเรียกใช้กล่องโต้ตอบตั้งค่าหน้า",
+        "Charts dialog launcher" => "ตัวเรียกใช้กล่องโต้ตอบแผนภูมิ",
+        "Collapse the ribbon" => "ย่อแถบเครื่องมือให้เล็กลง",
+        "0 or left out: exact match. -1: exact match or the next smaller value. 1: exact match or the next larger value. 2: wildcards *, ? and ~." => {
+            "0 หรือไม่ระบุ: ตรงกันทุกประการ -1: ตรงกันทุกประการหรือค่าที่น้อยกว่าถัดไป 1: ตรงกันทุกประการหรือค่าที่มากกว่าถัดไป 2: อักขระแทน * ? และ ~"
+        }
+        "1 or left out: first to last. -1: last to first. 2: binary search of ascending values. -2: binary search of descending values." => {
+            "1 หรือไม่ระบุ: แรกไปสุดท้าย -1: สุดท้ายไปแรก 2: ค้นหาแบบไบนารีของค่าที่เรียงจากน้อยไปมาก -2: ค้นหาแบบไบนารีของค่าที่เรียงจากมากไปน้อย"
+        }
+        "1 or left out: the largest value up to the lookup value (sorted ascending). 0: an exact match. -1: the smallest value from the lookup value up (sorted descending)." => {
+            "1 หรือไม่ระบุ: ค่าที่มากที่สุดไม่เกินค่าที่ค้นหา (เรียงจากน้อยไปมาก) 0: ตรงกันทุกประการ -1: ค่าที่น้อยที่สุดตั้งแต่ค่าที่ค้นหาขึ้นไป (เรียงจากมากไปน้อย)"
+        }
+        "A condition that is TRUE or FALSE; the first one that is TRUE gives the result." => "เงื่อนไขที่เป็น TRUE หรือ FALSE เงื่อนไขแรกที่เป็น TRUE จะให้ผลลัพธ์",
+        "A condition, value or range that is TRUE or FALSE. AND is TRUE when all of them are." => {
+            "เงื่อนไข ค่าหรือช่วงที่เป็น TRUE หรือ FALSE AND เป็น TRUE เมื่อทุกเงื่อนไขเป็นจริง"
+        }
+        "A condition, value or range that is TRUE or FALSE. OR is TRUE when any of them is." => {
+            "เงื่อนไข ค่าหรือช่วงที่เป็น TRUE หรือ FALSE OR เป็น TRUE เมื่อเงื่อนไขใดเงื่อนไขหนึ่งเป็นจริง"
+        }
+        "A number format as text, such as \"0.00\", \"#,##0\" or \"yyyy-mm-dd\"." => "รูปแบบตัวเลขเป็นข้อความ เช่น \"0.00\", \"#,##0\" หรือ \"yyyy-mm-dd\"",
+        "A number, cell or range among which to find the largest number." => "ตัวเลข เซลล์หรือช่วงที่จะหาค่าที่มากที่สุด",
+        "A number, cell or range among which to find the smallest number." => "ตัวเลข เซลล์หรือช่วงที่จะหาค่าที่น้อยที่สุด",
+        "A number, cell or range to average. Text, logical values and blank cells in ranges are skipped." => {
+            "ตัวเลข เซลล์หรือช่วงที่จะหาค่าเฉลี่ย ข้อความ ค่าตรรกะและเซลล์ว่างในช่วงจะถูกข้าม"
+        }
+        "A number, cell, range or expression to add. Text and logical values in ranges are skipped." => {
+            "ตัวเลข เซลล์ ช่วงหรือนิพจน์ที่จะบวก ข้อความและค่าตรรกะในช่วงจะถูกข้าม"
+        }
+        "A range or array whose items are multiplied with those of the others at the same position, then added." => {
+            "ช่วงหรืออาร์เรย์ที่รายการจะคูณกับรายการของอาร์เรย์อื่นในตำแหน่งเดียวกันแล้วจึงบวก"
+        }
+        "A range whose cells are tested against the criteria that follows it." => "ช่วงที่เซลล์จะถูกทดสอบกับเกณฑ์ที่ตามมา",
+        "A text, number or cell to join." => "ข้อความ ตัวเลขหรือเซลล์ที่จะเชื่อมต่อ",
+        "A text, number, cell or range to join." => "ข้อความ ตัวเลข เซลล์หรือช่วงที่จะเชื่อมต่อ",
+        "A value or expression that is TRUE or FALSE, to turn the other way round." => "ค่าหรือนิพจน์ที่เป็น TRUE หรือ FALSE เพื่อกลับผล",
+        "A value, cell or range whose non-blank entries are counted." => "ค่าหรือช่วงที่รายการที่ไม่ว่างจะถูกนับ",
+        "A value, cell or range whose numbers are counted." => "ค่าหรือช่วงที่ตัวเลขจะถูกนับ",
+        "A value, reference or expression to choose from." => "ค่าการอ้างอิงหรือนิพจน์ที่จะเลือก",
+        "FALSE finds an exact match. TRUE or left out finds the closest smaller value, which needs the first column sorted ascending." => {
+            "FALSE จะหาค่าที่ตรงกันทุกประการ TRUE หรือไม่ระบุจะหาค่าที่น้อยกว่าที่ใกล้ที่สุด ซึ่งต้องให้คอลัมน์แรกเรียงจากน้อยไปมาก"
+        }
+        "FALSE finds an exact match. TRUE or left out finds the closest smaller value, which needs the first row sorted ascending." => {
+            "FALSE จะหาค่าที่ตรงกันทุกประการ TRUE หรือไม่ระบุจะหาค่าที่น้อยกว่าที่ใกล้ที่สุด ซึ่งต้องให้แถวแรกเรียงจากน้อยไปมาก"
+        }
+        "For a reference made of several areas, which area to use; the first is 1." => "สำหรับการอ้างอิงที่ประกอบด้วยหลายพื้นที่ ระบุว่าจะใช้พื้นที่ใด พื้นที่แรกคือ 1",
+        "How many characters to take from the end. Left out, 1." => "จำนวนอักขระที่จะนำมาจากท้ายสุด หากไม่ระบุคือ 1",
+        "How many characters to take from the start. Left out, 1." => "จำนวนอักขระที่จะนำมาจากต้น หากไม่ระบุคือ 1",
+        "How many characters to take." => "จำนวนอักขระที่จะนำมา",
+        "How many decimal places to round to: 0 rounds to a whole number, a negative number to tens, hundreds and so on." => {
+            "จำนวนตำแหน่งทศนิยมที่จะปัดเศษ: 0 ปัดเป็นจำนวนเต็ม จำนวนลบปัดเป็นสิบ ร้อย และต่อไป"
+        }
+        "TRUE leaves empty cells out; FALSE joins them too." => "TRUE จะไม่รวมเซลล์ว่าง FALSE จะเชื่อมเซลล์ว่างด้วย",
+        "The cells tested against the criteria." => "เซลล์ที่จะทดสอบกับเกณฑ์",
+        "The cells to add." => "เซลล์ที่จะบวก",
+        "The cells to add. Left out, the cells of the range are added." => "เซลล์ที่จะบวก หากไม่ระบุจะบวกเซลล์ในช่วง",
+        "The cells to average." => "เซลล์ที่จะหาค่าเฉลี่ย",
+        "The cells to average. Left out, the cells of the range are averaged." => "เซลล์ที่จะหาค่าเฉลี่ย หากไม่ระบุจะเฉลี่ยเซลล์ในช่วง",
+        "The cells to count in." => "เซลล์ที่จะนับ",
+        "The condition a cell must meet: a number, an expression or text, such as 32, \">32\", B4 or \"apples\"." => {
+            "เงื่อนไขที่เซลล์ต้องผ่าน: ตัวเลข นิพจน์หรือข้อความ เช่น 32, \">32\", B4 หรือ \"apples\""
+        }
+        "The condition to check: any value or expression that is TRUE or FALSE." => "เงื่อนไขที่จะตรวจสอบ: ค่าหรือนิพจน์ใดก็ได้ที่เป็น TRUE หรือ FALSE",
+        "The day of the month. Days beyond the month carry into the months after or before." => "วันของเดือน วันที่เกินเดือนจะเลื่อนไปเดือนถัดไปหรือก่อนหน้า",
+        "The month, 1 to 12. Months beyond that carry into the years after or before." => "เดือน 1 ถึง 12 เดือนที่เกินจะเลื่อนไปปีถัดไปหรือก่อนหน้า",
+        "The number to round away from zero." => "ตัวเลขที่จะปัดออกจากศูนย์",
+        "The number to round toward zero." => "ตัวเลขที่จะปัดเข้าหาศูนย์",
+        "The number to round." => "ตัวเลขที่จะปัดเศษ",
+        "The number, date or time to format." => "ตัวเลข วันที่หรือเวลาที่จะจัดรูปแบบ",
+        "The position of the first character to take; the text starts at 1." => "ตำแหน่งของอักขระแรกที่จะนำมา ข้อความเริ่มที่ 1",
+        "The range or array to return a value from, as long as the lookup array." => "ช่วงหรืออาร์เรย์ที่จะคืนค่า โดยต้องมีขนาดเท่ากับอาร์เรย์ค้นหา",
+        "The range or array to take a value from." => "ช่วงหรืออาร์เรย์ที่จะนำค่ามา",
+        "The result when the condition before it is the first that is TRUE." => "ผลลัพธ์เมื่อเงื่อนไขก่อนหน้าเป็นเงื่อนไขแรกที่เป็น TRUE",
+        "The result when the condition is FALSE. Left out, IF returns FALSE." => "ผลลัพธ์เมื่อเงื่อนไขเป็น FALSE หากไม่ระบุ IF จะคืน FALSE",
+        "The result when the condition is TRUE." => "ผลลัพธ์เมื่อเงื่อนไขเป็น TRUE",
+        "The result when the value is #N/A." => "ผลลัพธ์เมื่อค่าเป็น #N/A",
+        "The result when the value is an error, such as #N/A, #VALUE! or #DIV/0!." => "ผลลัพธ์เมื่อค่าเป็นข้อผิดพลาด เช่น #N/A, #VALUE! หรือ #DIV/0!",
+        "The row, column or array to search." => "แถว คอลัมน์หรืออาร์เรย์ที่จะค้นหา",
+        "The single row or column to search." => "แถวหรือคอลัมน์เดียวที่จะค้นหา",
+        "The table to search, with the values looked up in its first column." => "ตารางที่จะค้นหา โดยค้นหาค่าในคอลัมน์แรก",
+        "The table to search, with the values looked up in its first row." => "ตารางที่จะค้นหา โดยค้นหาค่าในแถวแรก",
+        "The text put between the joined values; it may be empty." => "ข้อความที่วางระหว่างค่าที่เชื่อมต่อ อาจเป็นข้อความว่างก็ได้",
+        "The text to remove extra spaces from." => "ข้อความที่จะลบช่องว่างส่วนเกิน",
+        "The text to take characters from." => "ข้อความที่จะนำอักขระมา",
+        "The text whose characters are counted." => "ข้อความที่จะนับจำนวนอักขระ",
+        "The value to find in the first column of the table." => "ค่าที่จะหาในคอลัมน์แรกของตาราง",
+        "The value to find in the first row of the table." => "ค่าที่จะหาในแถวแรกของตาราง",
+        "The value to find." => "ค่าที่จะหา",
+        "The value to search for." => "ค่าที่จะค้นหา",
+        "The value, reference or expression to check for #N/A." => "ค่าการอ้างอิงหรือนิพจน์ที่จะตรวจสอบว่าเป็น #N/A หรือไม่",
+        "The value, reference or expression to check for an error." => "ค่าการอ้างอิงหรือนิพจน์ที่จะตรวจสอบข้อผิดพลาด",
+        "The year. A year from 0 to 1899 is counted from 1900." => "ปี ปีที่ 0 ถึง 1899 จะนับจากปี 1900",
+        "What to return when nothing matches. Left out, the result is #N/A." => "ค่าที่จะคืนเมื่อไม่ตรงกับรายการใด หากไม่ระบุผลลัพธ์คือ #N/A",
+        "Which column of the table to return a value from; its first column is 1." => "คอลัมน์ของตารางที่จะคืนค่า คอลัมน์แรกคือ 1",
+        "Which column to return, counting from 1; 0 returns the whole row." => "คอลัมน์ที่จะคืนค่า นับจาก 1; 0 คืนทั้งแถว",
+        "Which row of the table to return a value from; its first row is 1." => "แถวของตารางที่จะคืนค่า แถวแรกคือ 1",
+        "Which row to return, counting from 1; 0 returns the whole column." => "แถวที่จะคืนค่า นับจาก 1; 0 คืนทั้งคอลัมน์",
+        "Which value to return, counting from 1." => "ค่าที่จะคืน นับจาก 1",
         _ => return None,
     })
 }

@@ -530,7 +530,7 @@ fn font_name_box_left_aligns_short_and_long_names() -> Result<(), String> {
         let h = harness(session);
         // Querying the original name also checks that the button keeps its accessible label.
         let rect = h.get_by_role_and_label(egui::accesskit::Role::Button, name).rect();
-        assert!((rect.width() - 150.0).abs() < 0.1 && (rect.height() - 24.0).abs() < 0.1, "{name}: {rect:?}");
+        assert!((rect.width() - 114.0).abs() < 0.1 && (rect.height() - 24.0).abs() < 0.1, "{name}: {rect:?}");
         let text_x = h
             .output()
             .shapes
