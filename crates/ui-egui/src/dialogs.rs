@@ -97,6 +97,8 @@ pub struct Dialog {
     original_link_text: Option<String>,
     /// The state of the dialog's reference boxes (RefEdit).
     refs: ref_edit::RefBoxes,
+    /// Format Cells' draft style, dirty-property tracking and per-tab controls.
+    format_cells: format_cells::State,
 }
 
 /// A formula box in point mode, as in Excel: a click on the grid writes the cell's absolute
@@ -117,6 +119,19 @@ struct RefPick {
     /// The selection the rule applies to, fixed when the dialog opened as Excel's "Applies to":
     /// pointing on another sheet must not move the rule there.
     applies_to: String,
+}
+
+/// Opens Format Cells on the requested tab (or Number) with the active cell's style as its draft.
+fn format_cells_open(app: &mut SheetApp, params: &Json) -> Dialog {
+    let mut d = Dialog::custom("formatCells", "Format Cells", json!({}));
+    d.tab = match params.get("tab").and_then(Json::as_str) {
+        Some(t) if ["Number", "Alignment", "Font", "Border", "Fill", "Protection"].contains(&t) => t.to_string(),
+        _ => "Number".into(),
+    };
+    if let Ok(st) = app.session.run("cell.get", json!({})) {
+        d.values.insert("style".into(), st["style"].clone());
+    }
+    d
 }
 
 impl Dialog {
@@ -296,6 +311,7 @@ impl Dialog {
             pick: None,
             original_link_text: None,
             refs: ref_edit::RefBoxes::default(),
+            format_cells: Default::default(),
         }
     }
 
@@ -325,6 +341,7 @@ impl Dialog {
             pick: None,
             original_link_text: None,
             refs: ref_edit::RefBoxes::default(),
+            format_cells: Default::default(),
         }
     }
 
@@ -1046,14 +1063,7 @@ impl Dialog {
                 d.values.insert("operator".into(), p("operator"));
                 d
             }
-            "formatCells" => {
-                let mut d = Dialog::custom("formatCells", "Format Cells", json!({}));
-                d.tab = p("tab").as_str().unwrap_or("Number").to_string();
-                if let Ok(st) = app.session.run("cell.get", json!({})) {
-                    d.values.insert("style".into(), st["style"].clone());
-                }
-                d
-            }
+            "formatCells" => format_cells_open(app, &params),
             "functionArguments" => function_arguments::open(app, &params)?,
             "insertFunction" => {
                 // A Function Library menu opens it on its own category.

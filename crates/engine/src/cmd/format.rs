@@ -615,54 +615,83 @@ pub fn format_cells_style_json(style: &Style) -> serde_json::Result<Json> {
 }
 
 fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
-    let Some(mut patch) = p.get("style").map(snake_case_keys) else {
+    let raw_style = p.get("style").filter(|v| !v.is_null());
+    let border_ops = p.get("borderOps").and_then(Json::as_array).cloned();
+    let merge_choice = p.get("merge").and_then(Json::as_bool);
+    if raw_style.is_none() && border_ops.is_none() && merge_choice.is_none() {
         // Menu invocation without params: the UI opens the dialog.
         s.ui_requests.push(crate::UiRequest::Dialog("formatCells".into(), json!({})));
         return ok();
-    };
-    if let Some(fields) = patch.as_object_mut() {
-        if let Some(id) = fields.get("xlsx_builtin_num_fmt").filter(|id| !id.is_null()) {
-            if !id
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-                .is_some_and(|id| NumFmt::default().with_xlsx_builtin_id(id).xlsx_builtin_id().is_some())
-            {
-                return Err(bad("home.formatCells", "xlsxBuiltinNumFmt must be a locale-dependent XLSX ID (27–36 or 50–58) or null"));
-            }
-            match fields.get("num_fmt").and_then(Json::as_str) {
-                Some("General") => {}
-                // A whole style returned by cell.get carries the old ID even when the
-                // caller changes its code. Keep that round trip independent of selection.
-                Some(_) if serde_json::from_value::<Style>(Json::Object(fields.clone())).is_ok() => {
-                    fields.insert("xlsx_builtin_num_fmt".into(), Json::Null);
-                }
-                _ => return Err(bad("home.formatCells", "A partial style can set xlsxBuiltinNumFmt only together with numFmt set to General")),
-            }
-        } else if fields.contains_key("num_fmt") {
-            // A code-only edit replaces the retained ID, including when choosing General.
-            fields.entry("xlsx_builtin_num_fmt").or_insert(Json::Null);
-        }
     }
-    // Validate by merging into the active style once.
-    let base = serde_json::to_value(active_style(s)?).map_err(|e| EngineError::Other(e.to_string()))?;
-    let merged = merge_json(base, &patch);
-    let _: Style = serde_json::from_value(merged).map_err(|e| bad("home.formatCells", e.to_string()))?;
     // The warning is for an edit that turns an effect on, not one that leaves it as it was.
     let turned_on = std::cell::Cell::new(false);
-    apply_style(s, p, |st| {
-        if let Ok(cur) = serde_json::to_value(&*st)
-            && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
-        {
-            let (old, now) = (&st.font, &new.font);
-            if (now.outline && !old.outline) || (now.shadow && !old.shadow) || (now.condense && !old.condense) || (now.extend && !old.extend) {
-                turned_on.set(true);
+    if let Some(raw) = raw_style {
+        let mut patch = snake_case_keys(raw);
+        if let Some(fields) = patch.as_object_mut() {
+            if let Some(id) = fields.get("xlsx_builtin_num_fmt").filter(|id| !id.is_null()) {
+                if !id
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .is_some_and(|id| NumFmt::default().with_xlsx_builtin_id(id).xlsx_builtin_id().is_some())
+                {
+                    return Err(bad("home.formatCells", "xlsxBuiltinNumFmt must be a locale-dependent XLSX ID (27–36 or 50–58) or null"));
+                }
+                match fields.get("num_fmt").and_then(Json::as_str) {
+                    Some("General") => {}
+                    // A whole style returned by cell.get carries the old ID even when the
+                    // caller changes its code. Keep that round trip independent of selection.
+                    Some(_) if serde_json::from_value::<Style>(Json::Object(fields.clone())).is_ok() => {
+                        fields.insert("xlsx_builtin_num_fmt".into(), Json::Null);
+                    }
+                    _ => return Err(bad("home.formatCells", "A partial style can set xlsxBuiltinNumFmt only together with numFmt set to General")),
+                }
+            } else if fields.contains_key("num_fmt") {
+                // A code-only edit replaces the retained ID, including when choosing General.
+                fields.entry("xlsx_builtin_num_fmt").or_insert(Json::Null);
             }
-            *st = new;
         }
-    })?;
-    // A number format set here widens columns as the ribbon's do (observed: Excel 16.0).
-    if patch.get("num_fmt").is_some() {
-        widen_for_numbers(s, p)?;
+        // Validate by merging into the active style once.
+        let base = serde_json::to_value(active_style(s)?).map_err(|e| EngineError::Other(e.to_string()))?;
+        let merged = merge_json(base, &patch);
+        let _: Style = serde_json::from_value(merged).map_err(|e| bad("home.formatCells", e.to_string()))?;
+        // A partial patch merges into each cell's own style, so changing bold keeps the
+        // other cells' borders, fill, font and number format.
+        apply_style(s, p, |st| {
+            if let Ok(cur) = serde_json::to_value(&*st)
+                && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
+            {
+                let (old, now) = (&st.font, &new.font);
+                if (now.outline && !old.outline) || (now.shadow && !old.shadow) || (now.condense && !old.condense) || (now.extend && !old.extend) {
+                    turned_on.set(true);
+                }
+                *st = new;
+            }
+        })?;
+        // A number format set here widens columns as the ribbon's do (observed: Excel 16.0).
+        if patch.get("num_fmt").is_some() {
+            widen_for_numbers(s, p)?;
+        }
+    }
+    // Range-aware border operations from the Border tab run inside this command, so their
+    // steps collapse into the same single undo step as the style patch.
+    if let Some(ops) = border_ops {
+        for op in ops {
+            let Json::Object(op) = op else {
+                return Err(bad("home.formatCells", "borderOps must be an array of border operations"));
+            };
+            let mut bp = op;
+            for key in ["range", "cell", "sheet"] {
+                if !bp.contains_key(key)
+                    && let Some(v) = p.get(key)
+                {
+                    bp.insert(key.into(), v.clone());
+                }
+            }
+            borders(s, &Json::Object(bp))?;
+        }
+    }
+    if let Some(merge_now) = merge_choice {
+        merge(s, p, if merge_now { "cells" } else { "unmerge" })?;
     }
     if turned_on.get() {
         return Ok(json!({"warnings": [UNDRAWN_FONT_EFFECTS]}));
@@ -1348,5 +1377,64 @@ mod tests {
     fn width_units() {
         assert_eq!(chars_to_points(8.43), 64.0);
         assert!((points_to_chars(64.0) - 8.43).abs() < 0.01);
+    }
+
+    #[test]
+    fn partial_style_patch_keeps_each_selected_cells_other_properties_and_undoes_once() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[1, 2]]})).unwrap();
+        s.execute("home.bold", json!({"range": "A1"})).unwrap();
+        s.execute("home.italic", json!({"range": "B1"})).unwrap();
+        s.execute("home.fillColor", json!({"range": "A1", "color": "#FF0000"})).unwrap();
+        s.execute("home.fillColor", json!({"range": "B1", "color": "#0000FF"})).unwrap();
+        s.execute("home.borders", json!({"range": "A1", "preset": "top", "style": "thick"})).unwrap();
+        s.execute("home.borders", json!({"range": "B1", "preset": "bottom", "style": "dashed"})).unwrap();
+        s.execute("home.numberFormat", json!({"range": "A1", "code": "0.00"})).unwrap();
+        s.execute("home.numberFormat", json!({"range": "B1", "code": "0%"})).unwrap();
+        let inspect = |s: &mut crate::Session, cell| s.execute("cell.get", json!({"cell": cell})).unwrap()["style"].clone();
+        let (a0, b0) = (inspect(&mut s, "A1"), inspect(&mut s, "B1"));
+        s.execute("home.formatCells", json!({"range": "A1:B1", "style": {"font": {"strike": true}}})).unwrap();
+        let (a, b) = (inspect(&mut s, "A1"), inspect(&mut s, "B1"));
+        assert_eq!(a["font"]["strike"], true);
+        assert_eq!(b["font"]["strike"], true);
+        for (now, before) in [(&a, &a0), (&b, &b0)] {
+            assert_eq!(now["fill"], before["fill"], "fill is kept per cell");
+            assert_eq!(now["borders"], before["borders"], "borders are kept per cell");
+            assert_eq!(now["num_fmt"], before["num_fmt"], "number format is kept per cell");
+            assert_eq!(now["font"]["bold"], before["font"]["bold"]);
+            assert_eq!(now["font"]["italic"], before["font"]["italic"]);
+            assert_eq!(now["font"]["name"], before["font"]["name"]);
+            assert_eq!(now["font"]["size"], before["font"]["size"]);
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        let (a, b) = (inspect(&mut s, "A1"), inspect(&mut s, "B1"));
+        assert_eq!(a["font"]["strike"], false);
+        assert_eq!(b["font"]["strike"], false);
+        assert_eq!(a["fill"], a0["fill"]);
+        assert_eq!(b["borders"], b0["borders"]);
+    }
+
+    #[test]
+    fn border_ops_apply_inside_edges_for_the_selection_in_one_undo_step() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:B2"})).unwrap();
+        let borders = |s: &Session, cell| {
+            let d = s.doc().unwrap();
+            let sh = d.wb.active().unwrap();
+            d.wb.styles.get(sh.style_id(CellRef::parse(cell).unwrap())).borders
+        };
+        s.execute("home.formatCells", json!({"borderOps": [{"preset": "inside", "style": "thin", "color": "auto"}]})).unwrap();
+        assert_eq!(borders(&s, "A1").right.style, BorderStyle::Thin);
+        assert_eq!(borders(&s, "A1").bottom.style, BorderStyle::Thin);
+        assert_eq!(borders(&s, "B1").left.style, BorderStyle::Thin);
+        assert_eq!(borders(&s, "B2").top.style, BorderStyle::Thin);
+        assert_eq!(borders(&s, "A1").left.style, BorderStyle::None);
+        assert_eq!(borders(&s, "B2").right.style, BorderStyle::None);
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(borders(&s, "A1"), Borders::default());
+        assert_eq!(borders(&s, "B2"), Borders::default());
     }
 }

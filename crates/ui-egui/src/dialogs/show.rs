@@ -229,6 +229,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         .default_pos(ctx.content_rect().center() + vec2(0.0, -40.0))
         .open(&mut win_open);
     let window = match d.name.as_str() {
+        "formatCells" => window.fixed_size(vec2(560.0, 485.0)),
         "insertPicture" => window.default_height(240.0),
         "advancedFilter" => window.default_height(0.0),
         _ => window,

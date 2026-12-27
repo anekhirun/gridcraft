@@ -1495,10 +1495,7 @@ fn handle_macro_block_end(cx: &mut MacroCx, code: &str) -> bool {
         }
         return true;
     }
-    if lower == "next" || lower.starts_with("next ") || lower == "wend" || lower == "loop" {
-        return true;
-    }
-    false
+    lower == "next" || lower.starts_with("next ") || lower == "wend" || lower == "loop"
 }
 
 fn finish_macro_frame(cx: &mut MacroCx, frame: MacroFrame) {
