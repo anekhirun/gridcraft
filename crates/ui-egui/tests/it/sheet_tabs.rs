@@ -311,8 +311,79 @@ fn overflowing_tabs_keep_their_share_and_the_new_sheet_button_after_it() {
     for width in [700.0, 1200.0] {
         let h = harness(width, 0);
         let (_, viewport) = tab(&h, "Tab00").unwrap();
-        assert!(viewport.width() <= width * 0.6, "{width}: the tab strip grew past its share: {viewport:?}");
+        assert!(viewport.width() <= width * 0.75, "{width}: the tab strip grew past its multi-sheet share: {viewport:?}");
         let plus = new_sheet_left(&h);
         assert!(plus >= viewport.right() && plus - viewport.right() <= 12.0, "{width}: + at {plus}, strip ends at {}", viewport.right());
+    }
+}
+
+#[test]
+fn compact_tabs_leave_more_names_visible_in_a_multi_sheet_workbook() {
+    // Representative monthly names from the multi-sheet report workbook (25 sheets).
+    let names = [
+        "พ.ย.69",
+        "ต.ค.69",
+        "ก.ย.69",
+        "ส.ค.69",
+        "ก.ค.69",
+        "มิ.ย.69",
+        "พ.ค.69",
+        "เม.ย.69",
+        "มี.ค.69",
+        "ก.พ.69",
+        "ม.ค.69",
+        "ต.ค.69 (2)",
+        "ก.ย.69 (2)",
+        "ธ.ค.68",
+        "พ.ย.68",
+        "ต.ค.68",
+        "ก.ย.68",
+        "ส.ค.68",
+        "ก.ค.68",
+        "มิ.ย.68",
+        "พ.ค.68",
+        "เม.ย.68",
+        "มี.ค.68",
+        "ก.พ.68",
+        "ม.ค.68",
+    ];
+    assert_eq!(names.len(), 25);
+    for width in [1536.0, 1920.0] {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("sheet.rename", json!({"sheet": 0, "name": names[0]})).unwrap();
+        for name in &names[1..] {
+            s.execute("home.insertSheet", json!({"name": name})).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().wb.sheets.len(), names.len());
+        let mut fonts_ready = false;
+        let mut h = crate::common::builder().with_step_dt(1.0 / 60.0).with_size(vec2(width, 120.0)).build_ui_state(
+            move |ui, app: &mut SheetApp| {
+                if !fonts_ready {
+                    ui.ctx().set_fonts(gridcraft_ui_egui::theme::pinned_font_definitions());
+                    fonts_ready = true;
+                    return;
+                }
+                app.grid.cells_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(ui.max_rect().width(), 80.0)));
+                gridcraft_ui_egui::tabs::sheet_tabs(app, ui);
+            },
+            crate::common::app(s),
+        );
+        h.run_steps(20);
+        let plus_left = new_sheet_left(&h);
+        let track = h.state().grid.hscroll.expect("the tab bar has a horizontal scrollbar");
+        assert!(track.width() >= 100.0, "{width}: the scrollbar stays usable: {track:?}");
+        let visible: Vec<(&str, Rect)> = names
+            .iter()
+            .copied()
+            .filter_map(|name| tab(&h, name).map(|(text, clip)| (name, text, clip)))
+            .filter(|(_, text, clip)| clip.contains_rect(*text))
+            .map(|(name, text, _)| (name, text))
+            .collect();
+        for (name, text) in &visible {
+            assert!(text.right() <= plus_left + 0.5, "{width}: {name} overlaps New sheet at {plus_left}: {text:?}");
+            assert!(text.right() <= track.left() + 0.5, "{width}: {name} overlaps the horizontal scrollbar at {:?}: {text:?}", track.left());
+        }
+        assert!(visible.len() >= 16, "{width}: only {} tabs visible: {:?}", visible.len(), visible.iter().map(|(name, _)| *name).collect::<Vec<_>>());
     }
 }

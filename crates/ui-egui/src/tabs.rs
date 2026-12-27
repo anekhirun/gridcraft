@@ -82,6 +82,32 @@ const NEW_SHEET_WIDTH: f32 = 32.0;
 const SPLIT_WIDTH: f32 = 8.0;
 /// The narrowest the scrollbar track gets when the handle is dragged to the right.
 const MIN_TRACK: f32 = 100.0;
+/// Share of the bar tabs and New sheet take by default on a workbook with few sheets.
+const DEFAULT_TAB_SHARE: f32 = 0.6;
+/// More visible sheets than this let the tab strip start with the wider share below.
+const MULTI_SHEET_COUNT: usize = 8;
+/// Share of the bar tabs and New sheet may take by default when a workbook has many visible sheets.
+const MULTI_SHEET_TAB_SHARE: f32 = 0.75;
+/// Horizontal padding on each side of a sheet tab's name.
+const TAB_PADDING: f32 = 8.0;
+/// Narrowest a sheet tab gets, so short names like `Sheet1` stay easy to hit without taking excess room.
+const TAB_MIN_WIDTH: f32 = 44.0;
+/// Sheet tab label font size.
+const TAB_FONT_SIZE: f32 = 12.0;
+
+/// The default share of the tab bar (`bar`: its left edge and width) tabs and New sheet take
+/// for a workbook with `visible_sheets` visible sheets, clamped to `right` so New sheet stays
+/// shown and the scrollbar track keeps [`MIN_TRACK`].
+fn default_tab_share(visible_sheets: usize, bar: (f32, f32), right: f32) -> f32 {
+    let preferred = if visible_sheets > MULTI_SHEET_COUNT { MULTI_SHEET_TAB_SHARE } else { DEFAULT_TAB_SHARE };
+    dragged_share(bar.0 + bar.1 * preferred, bar, right)
+}
+
+/// Width of a sheet tab whose name paints `text_width` points wide: compact side padding, at
+/// least [`TAB_MIN_WIDTH`], and never clipping the name.
+fn tab_width(text_width: f32) -> f32 {
+    (text_width + TAB_PADDING * 2.0).max(TAB_MIN_WIDTH)
+}
 
 /// The share of the tab bar (`bar`: its left edge and width) the tabs and New sheet take with
 /// the handle dragged to `x`: New sheet stays shown, and the track ending at `right` keeps
@@ -89,7 +115,7 @@ const MIN_TRACK: f32 = 100.0;
 fn dragged_share(x: f32, bar: (f32, f32), right: f32) -> f32 {
     let (left, width) = bar;
     if !width.is_finite() || width <= 0.0 || !x.is_finite() {
-        return 0.6;
+        return DEFAULT_TAB_SHARE;
     }
     let min = NEW_SHEET_WIDTH / width;
     let max = ((right - SPLIT_WIDTH - MIN_TRACK - left) / width).max(min);
@@ -252,16 +278,20 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                     .filter(|(_, s)| s.visibility == Visibility::Visible)
                     .map(|(i, s)| (i, s.name.clone(), s.tab_color.and_then(|c| c.resolve(&d.wb.theme)), i == d.wb.active_sheet()))
                     .collect();
-            // Keep worksheet tabs in their own horizontally scrollable viewport. As in Excel, the
-            // tabs get up to 60% of the bar and the grid's horizontal scrollbar the rest; a strip
-            // that needs less shrinks to its tabs, so New sheet (+) sits right after the last one.
-            // After the handle at the scrollbar's left edge is dragged, the tabs and New sheet
-            // take the share it was dragged to.
+            // Keep worksheet tabs in their own horizontally scrollable viewport. The tabs get
+            // up to 60% of the bar by default, widening to 75% for workbooks with many visible
+            // sheets, and the grid's horizontal scrollbar takes the rest; a strip that needs
+            // less shrinks to its tabs, so New sheet (+) sits right after the last one. After
+            // the handle at the scrollbar's left edge is dragged, the tabs and New sheet take
+            // the share it was dragged to.
             let tabs_width = match share {
                 // Without the scroll bar the tabs have the whole bar.
                 _ if !view.show_horizontal_scroll => (bar_width - NEW_SHEET_WIDTH).max(0.0),
                 Some(share) => (bar_width * share - NEW_SHEET_WIDTH).max(0.0),
-                None => (bar_width * 0.6).max(100.0),
+                None => {
+                    let share = default_tab_share(sheets.len(), (bar_left, bar_width), bar_right);
+                    (bar_width * share - NEW_SHEET_WIDTH).max(0.0)
+                }
             };
             // Reveal the selected sheet after navigation or layout changes, but
             // allow browsing other tabs without snapping back on every frame.
@@ -301,9 +331,9 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 for (i, name, color, active) in sheets {
                                     let renaming = app.grid.renaming_tab == Some(i);
-                                    let font = if active { theme::ui_bold(13.0) } else { theme::ui_font(13.0) };
+                                    let font = if active { theme::ui_bold(TAB_FONT_SIZE) } else { theme::ui_font(TAB_FONT_SIZE) };
                                     let tw = ui.painter().layout_no_wrap(name.clone(), font.clone(), t.text).size().x;
-                                    let w = (tw + 32.0).max(72.0);
+                                    let w = tab_width(tw);
                                     let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click_and_drag());
                                     if active && reveal_active {
                                         resp.scroll_to_me(None);
@@ -329,9 +359,10 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                     }
                                     if renaming {
                                         let mut text = app.grid.rename_text.clone();
-                                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 5.0))));
+                                        let er = r.shrink2(vec2(TAB_PADDING - 2.0, 5.0));
+                                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
                                         let ed = child
-                                            .add(egui::TextEdit::singleline(&mut text).font(theme::ui_font(13.0)).desired_width(r.width() - 12.0))
+                                            .add(egui::TextEdit::singleline(&mut text).font(theme::ui_font(TAB_FONT_SIZE)).desired_width(er.width()))
                                             .accessible_name(app.ui.language.tr("Sheet Name"));
                                         app.grid.rename_text = text.clone();
                                         if rename_needs_focus(ed.has_focus(), ed.lost_focus()) {
@@ -666,8 +697,8 @@ fn status_bar_menu(app: &mut SheetApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MIN_TRACK, NEW_SHEET_WIDTH, SPLIT_WIDTH, activate_sheet, dragged_share, drop_copies_sheet, edge_sheet, navigator_items, rename_needs_focus,
-        tab_drop,
+        DEFAULT_TAB_SHARE, MIN_TRACK, MULTI_SHEET_TAB_SHARE, NEW_SHEET_WIDTH, SPLIT_WIDTH, TAB_MIN_WIDTH, TAB_PADDING, activate_sheet,
+        default_tab_share, dragged_share, drop_copies_sheet, edge_sheet, navigator_items, rename_needs_focus, tab_drop, tab_width,
     };
     use crate::SheetApp;
     use egui::Modifiers;
@@ -828,5 +859,28 @@ mod tests {
         assert_eq!(dragged_share(1100.0, bar, 1100.0), (1000.0 - SPLIT_WIDTH - MIN_TRACK) / 1000.0, "the track keeps its minimum");
         assert_eq!(dragged_share(f32::NAN, bar, 1100.0), 0.6);
         assert_eq!(dragged_share(600.0, (100.0, 0.0), 1100.0), 0.6, "an empty bar has the default share");
+    }
+
+    #[test]
+    fn default_share_widens_for_multi_sheet_workbooks_and_keeps_track_room() {
+        let bar = (100.0, 1000.0);
+        assert_eq!(default_tab_share(1, bar, 1100.0), DEFAULT_TAB_SHARE);
+        assert_eq!(default_tab_share(8, bar, 1100.0), DEFAULT_TAB_SHARE, "eight visible sheets keep the ordinary share");
+        assert_eq!(default_tab_share(9, bar, 1100.0), MULTI_SHEET_TAB_SHARE, "more than eight visible sheets widen the strip");
+        assert_eq!(default_tab_share(25, bar, 1100.0), MULTI_SHEET_TAB_SHARE);
+        let narrow = (100.0, 400.0);
+        let right = 500.0;
+        let share = default_tab_share(25, narrow, right);
+        assert!(share < MULTI_SHEET_TAB_SHARE && share >= NEW_SHEET_WIDTH / narrow.1);
+        let track = right - (narrow.0 + narrow.1 * share + SPLIT_WIDTH);
+        assert!(track >= MIN_TRACK - 0.01, "the horizontal scrollbar keeps its minimum: {track}");
+    }
+
+    #[test]
+    fn short_sheet_names_use_the_compact_minimum_while_long_names_fit() {
+        assert_eq!(tab_width(10.0), TAB_MIN_WIDTH);
+        assert_eq!(tab_width(TAB_MIN_WIDTH - TAB_PADDING * 2.0), TAB_MIN_WIDTH);
+        let long = 200.0;
+        assert_eq!(tab_width(long), long + TAB_PADDING * 2.0, "a long name keeps its full width plus compact padding");
     }
 }

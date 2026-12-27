@@ -66,13 +66,13 @@ fn drag(h: &mut Harness, from: Pos2, to: Pos2) {
 
 #[test]
 fn dragging_the_handle_right_gives_overflowing_tabs_more_room() {
-    let mut h = harness(1200.0, 30);
+    let mut h = harness(1600.0, 30);
     let (before, handle) = (strip(&h), split(&h));
-    assert!(before.width() <= 1200.0 * 0.6, "the tabs start at their default share: {before:?}");
-    drag(&mut h, handle.center(), pos2(1000.0, handle.center().y));
+    assert!(before.width() <= 1600.0 * 0.75, "the tabs start at their multi-sheet default share: {before:?}");
+    drag(&mut h, handle.center(), pos2(1450.0, handle.center().y));
     let after = strip(&h);
     assert!(after.width() > before.width() + 200.0, "the strip grew: {before:?} -> {after:?}");
-    assert!((split(&h).center().x - 1000.0).abs() <= 2.0, "the handle follows the pointer: {:?}", split(&h));
+    assert!((split(&h).center().x - 1450.0).abs() <= 2.0, "the handle follows the pointer: {:?}", split(&h));
     assert_eq!(track(&h).left(), split(&h).right(), "the scrollbar starts at the handle");
     assert!(track(&h).width() >= 100.0, "the scrollbar keeps a usable width: {:?}", track(&h));
     assert_eq!(h.state().session.doc().unwrap().wb.sheets.len(), 30, "dragging the handle does not edit the workbook");
@@ -81,11 +81,11 @@ fn dragging_the_handle_right_gives_overflowing_tabs_more_room() {
 #[test]
 fn dragging_the_handle_left_gives_the_scrollbar_more_room() {
     let mut h = harness(1200.0, 30);
-    let (before, handle) = (track(&h), split(&h));
+    let (before, before_strip, handle) = (track(&h), strip(&h), split(&h));
     drag(&mut h, handle.center(), pos2(handle.center().x - 300.0, handle.center().y));
     let after = track(&h);
     assert!(after.width() > before.width() + 280.0, "the scrollbar grew: {before:?} -> {after:?}");
-    assert!(strip(&h).width() < 1200.0 * 0.6 - 280.0, "the strip shrank: {:?}", strip(&h));
+    assert!(strip(&h).width() < before_strip.width() - 280.0, "the strip shrank: {before_strip:?} -> {:?}", strip(&h));
 }
 
 #[test]
