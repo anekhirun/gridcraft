@@ -263,6 +263,49 @@ fn mixed_thai_and_latin_text_keeps_latin_in_its_standard_font() {
 }
 
 #[test]
+fn styled_rich_runs_draw_underlines_for_shaped_and_standard_text() {
+    let runs = [
+        TextRun { start: 0, end: 5, underline: true, double_underline: false },
+        TextRun { start: 6, end: 11, underline: true, double_underline: false },
+    ];
+    let mut doc = PdfDoc::new();
+    let page = doc.add_page(300.0, 200.0);
+    page.text_styled_runs(
+        Point::new(20.0, 40.0),
+        TextStyle::new(Font::Helvetica, "Calibri", 12.0, [0, 0, 0]),
+        "Hello world",
+        TextDirection::LeftToRight,
+        &runs,
+    );
+    page.text_styled_runs(
+        Point::new(20.0, 80.0),
+        TextStyle::new(Font::Helvetica, "TH Sarabun New", 12.0, [0, 0, 0]),
+        "Hello world",
+        TextDirection::LeftToRight,
+        &runs,
+    );
+    let pdf = doc.finish().unwrap();
+    check_xref(&pdf).unwrap();
+    let raw = String::from_utf8_lossy(&pdf);
+    let mut width = 0.0f32;
+    let mut strokes = 0usize;
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_suffix(" w").and_then(|value| value.parse::<f32>().ok()) {
+            width = value;
+        }
+        if line.ends_with(" l S") {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() == 7 && tokens[2] == "m" && tokens[5] == "l" && tokens[1] == tokens[4] && width > 0.0 {
+                strokes += 1;
+            }
+        }
+    }
+    assert!(strokes >= 4, "both standard and shaped styled text draw two underline runs, got {strokes}");
+    assert!(raw.contains("/Subtype /Type3"), "the Thai-family line is shaped in a Type 3 subset");
+}
+
+#[test]
 fn hostile_inputs_never_panic() -> Result<(), Box<dyn Error>> {
     let mut d = PdfDoc::new();
     let p = d.add_page(f32::NAN, -5.0);

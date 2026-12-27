@@ -73,6 +73,35 @@ fn thai_xlsx_exports_pdf_with_matching_unicode_text() {
     assert!(text.contains("Test 123"), "Latin text still exports: {text:?}");
     // Sara Am and stacked marks survive the round trip through /ToUnicode.
     assert!(text.contains("น้ำ") && text.contains("ผู้") && text.contains("กึ่ง"), "{text:?}");
+
+    let winds = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let browalia = winds.join("Fonts").join("browalia.ttc").is_file();
+    if browalia {
+        assert!(!text.contains("######"), "Browallia New 14pt must fit the 64px date column: {text:?}");
+        assert!(text.contains("10") && text.contains("พ.ย.") && text.contains("69"), "date text missing: {text:?}");
+        assert!(text.contains("10 พ.ย. 69"), "date cell must print as one Browallia New run: {text:?}");
+    }
+    // Rich-text row: the underlined words are drawn and the full phrase survives ToUnicode.
+    assert!(text.contains("พฤศจิกายน 2569"), "rich-text row text missing: {text:?}");
+    assert!(text.contains("ผู้ใช้รถ นายรัฐพล เอนกหิรัญ ยี่ห้อรถ HONDA ประจำเดือน พฤศจิกายน 2569"), "{text:?}");
+    // Rich-text runs carry their own underlines: the fixture underlines three words.
+    let mut underline_strokes = 0usize;
+    let mut stroke_width = 0.0_f32;
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(width) = line.strip_suffix(" w").and_then(|value| value.parse::<f32>().ok()) {
+            stroke_width = width;
+        }
+        if line.ends_with(" l S") {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() == 7 && tokens[2] == "m" && tokens[5] == "l" && tokens[1] == tokens[4] && (0.5..1.0).contains(&stroke_width) {
+                underline_strokes += 1;
+            }
+        }
+    }
+    assert!(underline_strokes >= 3, "each underlined rich run needs a PDF underline stroke, found {underline_strokes}");
+    // Missing family names fall back to the bundled Noto Sans Thai face without failing.
+    assert!(text.contains("ทดสอบฟอนต์สำรอง"), "fallback Thai text missing: {text:?}");
 }
 
 struct Obj {

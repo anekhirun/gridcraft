@@ -102,6 +102,31 @@ pub struct Baseline {
     pub angle: f32,
 }
 
+/// A byte range of a line drawn with an underline (e.g. a rich-text run). Ranges outside the
+/// text or on non-character boundaries are ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextRun {
+    pub start: usize,
+    pub end: usize,
+    pub underline: bool,
+    pub double_underline: bool,
+}
+
+/// Font, cell family name, size and colour for text drawn on a page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle<'a> {
+    pub font: Font,
+    pub family: &'a str,
+    pub size: f32,
+    pub color: Rgb,
+}
+
+impl<'a> TextStyle<'a> {
+    pub const fn new(font: Font, family: &'a str, size: f32, color: Rgb) -> Self {
+        Self { font, family, size, color }
+    }
+}
+
 /// A page-space rectangle described by its top-left corner and extent.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -267,8 +292,14 @@ impl Font {
 /// Whether [`text_width_with_direction`] is the sum of `text`'s character widths: not shaped,
 /// not reordered right to left and holding no bidi controls. A prefix's width is then a running sum.
 pub fn width_is_char_sum(font: Font, text: &str, direction: TextDirection) -> bool {
+    width_is_char_sum_with_family("", font, text, direction)
+}
+
+/// [`width_is_char_sum`] for text set in a named cell family.
+pub fn width_is_char_sum_with_family(family: &str, font: Font, text: &str, direction: TextDirection) -> bool {
+    let family = Some(family).filter(|name| !name.is_empty());
     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
-    !thai::shaped(font, text) && !arabic::shaped(font, text) && arabic::is_logical_order(text, direction)
+    !thai::shaped_with_family(family, font, text) && !arabic::shaped(font, text) && arabic::is_logical_order(text, direction)
 }
 
 /// Width of `text` in points when set in `font` at `size` points.
@@ -280,9 +311,20 @@ pub fn text_width(font: Font, size: f32, text: &str) -> f32 {
 
 /// Width measured with the same base direction as drawing.
 pub fn text_width_with_direction(font: Font, size: f32, text: &str, direction: TextDirection) -> f32 {
+    text_width_with_family_and_direction("", font, size, text, direction)
+}
+
+/// Width of `text` set in the named cell family (falling back to the standard/Noto face).
+pub fn text_width_with_family(family: &str, font: Font, size: f32, text: &str) -> f32 {
+    text_width_with_family_and_direction(family, font, size, text, TextDirection::Auto)
+}
+
+/// Width in a named cell family measured with the same base direction as drawing.
+pub fn text_width_with_family_and_direction(family: &str, font: Font, size: f32, text: &str, direction: TextDirection) -> f32 {
+    let family = Some(family).filter(|name| !name.is_empty());
     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
-    if thai::shaped(font, text) {
-        return thai::layout(font, text, direction).map(|layout| layout.width * size / 1000.0).unwrap_or(0.0);
+    if thai::shaped_with_family(family, font, text) {
+        return thai::layout_with_family(family, font, text, direction).map(|layout| layout.width * size / 1000.0).unwrap_or(0.0);
     }
     if arabic::shaped(font, text) {
         return arabic::layout(font, text, direction).map(|layout| layout.width * size / 1000.0).unwrap_or(0.0);
@@ -928,20 +970,27 @@ impl Page {
 
     /// Arabic ink extents with an explicit paragraph base direction.
     pub fn text_vertical_extents_with_direction(&mut self, font: Font, size: f32, text: &str, direction: TextDirection) -> Option<(f32, f32)> {
-        if thai::shaped(font, text) {
-            return match thai::vertical_extents(font, text, direction) {
-                Ok((ascent, descent)) => Some((ascent * size / 1000.0, descent * size / 1000.0)),
+        self.text_vertical_extents_styled(TextStyle::new(font, "", size, [0, 0, 0]), text, direction)
+    }
+
+    /// Ink extents of text set in a styled face. `None` for text drawn with the standard fonts.
+    /// Font errors are recorded for [`PdfDoc::finish`], just as when drawing text.
+    pub fn text_vertical_extents_styled(&mut self, style: TextStyle<'_>, text: &str, direction: TextDirection) -> Option<(f32, f32)> {
+        let family = Some(style.family).filter(|name| !name.is_empty());
+        if thai::shaped_with_family(family, style.font, text) {
+            return match thai::vertical_extents_with_family(family, style.font, text, direction) {
+                Ok((ascent, descent)) => Some((ascent * style.size / 1000.0, descent * style.size / 1000.0)),
                 Err(error) => {
                     self.error.get_or_insert(error);
                     None
                 }
             };
         }
-        if !arabic::shaped(font, text) {
+        if !arabic::shaped(style.font, text) {
             return None;
         }
-        match arabic::vertical_extents(font, text, direction) {
-            Ok((ascent, descent)) => Some((ascent * size / 1000.0, descent * size / 1000.0)),
+        match arabic::vertical_extents(style.font, text, direction) {
+            Ok((ascent, descent)) => Some((ascent * style.size / 1000.0, descent * style.size / 1000.0)),
             Err(error) => {
                 self.error.get_or_insert(error);
                 None
@@ -959,6 +1008,16 @@ impl Page {
         self.text_rotated_with_direction(Baseline { origin, angle: 0.0 }, size, font, color, text, direction);
     }
 
+    /// Text in a styled face with its baseline starting at `origin`.
+    pub fn text_styled(&mut self, origin: Point, style: TextStyle<'_>, text: &str, direction: TextDirection) {
+        self.text_styled_runs(origin, style, text, direction, &[]);
+    }
+
+    /// Text in a styled face with per-run underlines (byte ranges of `text`).
+    pub fn text_styled_runs(&mut self, origin: Point, style: TextStyle<'_>, text: &str, direction: TextDirection, runs: &[TextRun]) {
+        self.text_rotated_styled_impl(Baseline { origin, angle: 0.0 }, style, text, direction, runs);
+    }
+
     /// Text rotated by `angle` radians (clockwise on the page, like the y-down coordinate
     /// system) about its baseline origin.
     pub fn text_rotated(&mut self, origin: Point, size: f32, font: Font, color: Rgb, text: &str, angle: f32) {
@@ -967,81 +1026,95 @@ impl Page {
 
     /// Rotated text with an explicit paragraph base direction.
     pub fn text_rotated_with_direction(&mut self, baseline: Baseline, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
+        self.text_rotated_styled_impl(baseline, TextStyle::new(font, "", size, color), text, direction, &[]);
+    }
+
+    /// Rotated text in a styled face with per-run underlines.
+    pub fn text_rotated_styled(&mut self, baseline: Baseline, style: TextStyle<'_>, text: &str, direction: TextDirection, runs: &[TextRun]) {
+        self.text_rotated_styled_impl(baseline, style, text, direction, runs);
+    }
+
+    fn text_rotated_styled_impl(&mut self, baseline: Baseline, style: TextStyle<'_>, text: &str, direction: TextDirection, runs: &[TextRun]) {
         let Baseline { origin, angle } = baseline;
-        if text.is_empty() || !extent(size) || !finite(&[origin.x, origin.y]) {
+        if text.is_empty() || !extent(style.size) || !finite(&[origin.x, origin.y]) {
             return;
         }
         let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
         let (sn, cs) = if angle.is_finite() { angle.sin_cos() } else { (0.0, 1.0) };
         // Clockwise in y-down = counter-clockwise negated in PDF's y-up space.
         let matrix = format!("{} {} {} {} {} {}", n(cs), n(-sn), n(sn), n(cs), n(origin.x), n(self.y(origin.y)));
-        let size = size.min(10_000.0);
-        let thai_shaping = thai::shaping(font, text);
+        let style = TextStyle { size: style.size.min(10_000.0), ..style };
+        let family = Some(style.family).filter(|name| !name.is_empty());
+        let thai_shaping = thai::shaping_with_family(family, style.font, text);
         self.missing_thai_font |= thai_shaping == thai::Shaping::NoFont;
         if thai_shaping == thai::Shaping::Shaped {
-            self.shaped_thai_text(&matrix, size, font, color, text, direction);
+            self.shaped_thai_text(&matrix, style, text, direction, runs);
             return;
         }
-        let shaping = arabic::shaping(font, text);
+        let shaping = arabic::shaping(style.font, text);
         self.missing_arabic_font |= shaping == arabic::Shaping::NoFont;
         if shaping == arabic::Shaping::Shaped {
-            self.shaped_text(&matrix, size, font, color, text, direction);
+            self.shaped_text(&matrix, style, text, direction);
         } else {
-            self.standard_text(&matrix, size, font, color, text, direction);
+            self.standard_text(&matrix, baseline, style, text, direction, runs);
         }
     }
 
-    fn shaped_thai_text(&mut self, matrix: &str, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
+    fn shaped_thai_text(&mut self, matrix: &str, style: TextStyle<'_>, text: &str, direction: TextDirection, runs: &[TextRun]) {
         if self.saved.len() >= MAX_SAVE_DEPTH {
             return;
         }
-        let body = match self.thai.text(font, text, size, direction) {
+        let family = Some(style.family).filter(|name| !name.is_empty());
+        let body = match self.thai.text_with_family(family, style.font, text, style.size, direction, runs) {
             Ok(body) => body,
             Err(error) => {
                 self.error.get_or_insert(error);
                 return;
             }
         };
-        let ext = self.thai.uses_ext.get(font.index()).copied().unwrap_or(false).then_some(EXT_FONT + font.index());
-        for slot in [Some(font.index()), self.thai.uses_cid.then_some(CID_FONT), ext].into_iter().flatten() {
+        let fi = style.font.index();
+        let ext = self.thai.uses_ext.get(fi).copied().unwrap_or(false).then_some(EXT_FONT + fi);
+        for slot in [Some(fi), self.thai.uses_cid.then_some(CID_FONT), ext].into_iter().flatten() {
             if let Some(f) = self.fonts.get_mut(slot) {
                 *f = true;
             }
         }
         let mut s = format!("q\n{matrix} cm\n");
-        push_rgb(&mut s, color, false);
+        push_rgb(&mut s, style.color, false);
         s.push(' ');
-        push_rgb(&mut s, color, true);
+        push_rgb(&mut s, style.color, true);
         let _ = write!(s, "\n{body}\nQ");
         self.text_op(&s);
     }
 
-    fn shaped_text(&mut self, matrix: &str, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
+    fn shaped_text(&mut self, matrix: &str, style: TextStyle<'_>, text: &str, direction: TextDirection) {
         if self.saved.len() >= MAX_SAVE_DEPTH {
             return;
         }
-        let body = match self.arabic.text(font, text, size, direction) {
+        let body = match self.arabic.text(style.font, text, style.size, direction) {
             Ok(body) => body,
             Err(error) => {
                 self.error.get_or_insert(error);
                 return;
             }
         };
-        let ext = self.arabic.uses_ext.get(font.index()).copied().unwrap_or(false).then_some(EXT_FONT + font.index());
-        for slot in [Some(font.index()), self.arabic.uses_cid.then_some(CID_FONT), ext].into_iter().flatten() {
+        let fi = style.font.index();
+        let ext = self.arabic.uses_ext.get(fi).copied().unwrap_or(false).then_some(EXT_FONT + fi);
+        for slot in [Some(fi), self.arabic.uses_cid.then_some(CID_FONT), ext].into_iter().flatten() {
             if let Some(f) = self.fonts.get_mut(slot) {
                 *f = true;
             }
         }
         let mut s = format!("q\n{matrix} cm\n");
-        push_rgb(&mut s, color, false);
+        push_rgb(&mut s, style.color, false);
         s.push(' ');
-        push_rgb(&mut s, color, true);
+        push_rgb(&mut s, style.color, true);
         let _ = write!(s, "\n{body}\nQ");
         self.text_op(&s);
     }
 
-    fn standard_text(&mut self, matrix: &str, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
+    fn standard_text(&mut self, matrix: &str, baseline: Baseline, style: TextStyle<'_>, text: &str, direction: TextDirection, runs: &[TextRun]) {
+        let TextStyle { font, color, .. } = style;
         let visual = match arabic::latin_visual(text, direction) {
             Ok(visual) => visual,
             Err(error) => {
@@ -1050,8 +1123,9 @@ impl Page {
             }
         };
         let fi = font.index();
-        let size = n(size);
-        let mut runs = String::new();
+        let size_pt = style.size;
+        let size = n(style.size);
+        let mut ops = String::new();
         // Runs of WinAnsi text use `font`; runs it cannot encode use the CID font. Each `Tj`
         // advances the text position, so the runs follow each other on the baseline.
         // Symbol text is one run in Symbol's own encoding (the CID font has no maths symbols).
@@ -1070,19 +1144,48 @@ impl Page {
             if let Some(f) = self.fonts.get_mut(slot) {
                 *f = true;
             }
-            let first_run = runs.is_empty();
-            let _ = writeln!(runs, "/F{} {} Tf", slot + 1, size);
+            let first_run = ops.is_empty();
+            let _ = writeln!(ops, "/F{} {} Tf", slot + 1, size);
             if first_run {
-                let _ = writeln!(runs, "{matrix} Tm");
+                let _ = writeln!(ops, "{matrix} Tm");
             }
-            let _ = writeln!(runs, "{string} Tj");
+            let _ = writeln!(ops, "{string} Tj");
             rest = tail;
         }
         let mut s = String::new();
         self.set_fill(&mut s, color);
-        let _ = write!(s, "BT\n{runs}ET");
+        let _ = write!(s, "BT\n{ops}ET");
         let s = if visual != text { format!("/Span << /ActualText {} >> BDC\n{s}\nEMC", arabic::unicode_string(text, true)) } else { s };
         self.text_op(&s);
+        if visual == text && !runs.is_empty() && baseline.origin.x.is_finite() && baseline.origin.y.is_finite() {
+            self.draw_standard_underlines(baseline, size_pt, font, color, text, runs);
+        }
+    }
+
+    fn draw_standard_underlines(&mut self, baseline: Baseline, size: f32, font: Font, color: Rgb, text: &str, runs: &[TextRun]) {
+        let (sn, cs) = if baseline.angle.is_finite() { baseline.angle.sin_cos() } else { (0.0, 1.0) };
+        let units = |slice: &str| -> f32 { slice.chars().map(|ch| f32::from(font.char_width(ch))).sum::<f32>() };
+        let stroke = (size * 0.06).max(0.2);
+        let point =
+            |along: f32, down: f32| -> (f32, f32) { (baseline.origin.x + cs * along - sn * down, baseline.origin.y + sn * along + cs * down) };
+        for run in runs {
+            if !run.underline || run.start >= run.end || run.end > text.len() || !text.is_char_boundary(run.start) || !text.is_char_boundary(run.end)
+            {
+                continue;
+            }
+            let prefix = units(&text[..run.start]) * size / 1000.0;
+            let width = units(&text[run.start..run.end]) * size / 1000.0;
+            if width <= 0.0 {
+                continue;
+            }
+            let offsets: &[f32] = if run.double_underline { &[0.12, 0.24] } else { &[0.12] };
+            for &factor in offsets {
+                let down = size * factor;
+                let (x0, y0) = point(prefix, down);
+                let (x1, y1) = point(prefix + width, down);
+                self.stroke_line(x0, y0, x1, y1, stroke, color);
+            }
+        }
     }
 
     fn text_op(&mut self, s: &str) {

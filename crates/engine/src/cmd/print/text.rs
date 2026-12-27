@@ -24,13 +24,18 @@ pub(super) struct TextLine {
 /// over-long word for every piece cut from it, made a long paragraph or word quadratic.
 /// A paragraph whose width is not that sum is measured as drawn by [`wrap_measured_paragraph`].
 pub(super) fn wrap_lines(text: &str, font: Font, size: f32, width: f32, direction: TextDirection) -> Vec<TextLine> {
+    wrap_lines_with_family("", text, font, size, width, direction)
+}
+
+/// Word-wraps `text` measured in the named cell family.
+pub(super) fn wrap_lines_with_family(family: &str, text: &str, font: Font, size: f32, width: f32, direction: TextDirection) -> Vec<TextLine> {
     let mut out = Vec::new();
     for para in text.split('\n') {
         let direction = direction.resolve(para);
-        if gridcraft_pdf::width_is_char_sum(font, para, direction) {
+        if gridcraft_pdf::width_is_char_sum_with_family(family, font, para, direction) {
             wrap_summed_paragraph(para, font, size, width, direction, &mut out);
         } else {
-            let fits = |s: &str| gridcraft_pdf::text_width_with_direction(font, size, s, direction) <= width;
+            let fits = |s: &str| gridcraft_pdf::text_width_with_family_and_direction(family, font, size, s, direction) <= width;
             wrap_measured_paragraph(para, &fits, direction, &mut out);
         }
         if out.len() > MAX_WRAP_LINES {
@@ -284,27 +289,94 @@ pub fn cell_print_text_override(wb: &Workbook, sh: &Sheet, c: CellRef, value: &V
     error_text.map(str::to_owned)
 }
 
-fn text_for_print(
-    b: &Block,
-    placement: &TextPlacement<'_>,
-    value: &Value,
-    formatted: gridcraft_numfmt::Formatted,
-    font: Font,
-    size: f32,
-    avail: f32,
-) -> String {
+fn text_for_print(b: &Block, placement: &TextPlacement<'_>, value: &Value, formatted: gridcraft_numfmt::Formatted, size: f32, avail: f32) -> String {
     if let Some(text) = cell_print_text_override(b.wb, b.sh, placement.cell, value) {
         return text;
     }
-    if placement.look.style.num_fmt.as_str() == "General"
+    let style = &placement.look.style;
+    let font = font_for(style);
+    let family = style.font.name.as_str();
+    if style.num_fmt.as_str() == "General"
         && let Value::Number(n) = value
     {
-        let digit = gridcraft_pdf::text_width(font, size, "0").max(0.1);
+        let digit = gridcraft_pdf::text_width_with_family(family, font, size, "0").max(0.1);
         let max_chars = (avail / digit).floor().max(1.0) as usize;
         return gridcraft_numfmt::format_general_fit_in(*n, max_chars.min(11), b.wb.region).unwrap_or_else(|| "#".repeat(max_chars.min(255)));
     }
     // The look's code, which a conditional format can override (#1163), formatted once by the caller.
     with_fill_space(formatted.text, formatted.fill)
+}
+
+/// Effective underline runs for a rich-text cell, including the cell style's own underline in
+/// gaps and runs that override it. Byte ranges refer to `text`.
+fn pdf_underline_runs(text: &str, runs: &[gridcraft_model::RichRun], base: Underline) -> Vec<gridcraft_pdf::TextRun> {
+    let mut out: Vec<gridcraft_pdf::TextRun> = Vec::new();
+    let mut push = |start: usize, end: usize, underline: Underline| {
+        if start >= end || underline == Underline::None {
+            return;
+        }
+        let double = matches!(underline, Underline::Double | Underline::DoubleAccounting);
+        if let Some(last) = out.last_mut()
+            && last.end == start
+            && last.double_underline == double
+        {
+            last.end = end;
+            return;
+        }
+        out.push(gridcraft_pdf::TextRun { start, end, underline: true, double_underline: double });
+    };
+    let mut pos = 0usize;
+    for run in runs {
+        if run.start_byte >= run.end_byte
+            || run.end_byte > text.len()
+            || !text.is_char_boundary(run.start_byte)
+            || !text.is_char_boundary(run.end_byte)
+        {
+            continue;
+        }
+        if run.start_byte > pos {
+            push(pos, run.start_byte, base);
+        }
+        let underline = run.font.as_ref().and_then(|font| font.underline).unwrap_or(base);
+        push(run.start_byte, run.end_byte, underline);
+        pos = run.end_byte;
+    }
+    if pos < text.len() {
+        push(pos, text.len(), base);
+    }
+    out
+}
+
+fn cell_rich_runs<'a>(sh: &'a Sheet, c: CellRef, value: &Value, text: &str) -> Option<&'a [gridcraft_model::RichRun]> {
+    match value {
+        Value::Text(t) if t.as_ref() == text => sh.rich_runs(c).filter(|runs| !runs.is_empty() && gridcraft_model::valid_rich_runs(text, runs)),
+        _ => None,
+    }
+}
+
+fn line_underline_runs(runs: &[gridcraft_pdf::TextRun], text: &str, line: &str, whole_text: bool, cursor: &mut usize) -> Vec<gridcraft_pdf::TextRun> {
+    let line_start = if whole_text {
+        0
+    } else if let Some(relative) = text.get(*cursor..).and_then(|rest| rest.find(line)) {
+        let start = *cursor + relative;
+        *cursor = start + line.len();
+        start
+    } else {
+        *cursor
+    };
+    let line_end = line_start + line.len();
+    runs.iter()
+        .filter_map(|run| {
+            let start = run.start.max(line_start);
+            let end = run.end.min(line_end);
+            (start < end).then_some(gridcraft_pdf::TextRun {
+                start: start - line_start,
+                end: end - line_start,
+                underline: true,
+                double_underline: run.double_underline,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) {
@@ -320,6 +392,7 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
         return;
     }
     let st = &l.style;
+    let family = st.font.name.as_str();
     let mut size = st.font.size.clamp(1.0, 409.0) * b.scale;
     let font = font_for(st);
     let pad = PAD_PX * b.k;
@@ -337,36 +410,37 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
     let rot = st.align.rotation;
     let upright_number = upright_number_extent(&st.align, is_num, sh.show_formulas, upright_avail);
     let fit_width = upright_number.unwrap_or(avail);
-    let mut text = text_for_print(b, &placement, &v, formatted, font, size, fit_width);
+    let mut text = text_for_print(b, &placement, &v, formatted, size, fit_width);
     if !wrap {
         text = text.replace(['\n', '\r'], " ");
     }
     if text.is_empty() {
         return;
     }
+    let rich_runs = cell_rich_runs(sh, c, &v, &text);
     let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
-    let mut tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
+    let mut tw = gridcraft_pdf::text_width_with_family_and_direction(family, font, size, &text, direction);
     if st.align.shrink && !st.align.wrap && tw > fit_width && tw > 0.0 {
         size = (size * fit_width / tw).max(1.0);
-        tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
+        tw = gridcraft_pdf::text_width_with_family_and_direction(family, font, size, &text, direction);
     }
     if is_num && !wrap && tw > fit_width + 0.01 && !sh.show_formulas {
-        let hash = gridcraft_pdf::text_width(font, size, "#").max(0.1);
+        let hash = gridcraft_pdf::text_width_with_family(family, font, size, "#").max(0.1);
         text = "#".repeat(((fit_width / hash).floor().max(1.0) as usize).min(255));
-        tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
+        tw = gridcraft_pdf::text_width_with_family_and_direction(family, font, size, &text, direction);
     }
     let h_align = text_align(st.align.h, &v, direction, sh.right_to_left);
     let rotated = rot != 0 && rot != 255;
     // Rotated text wraps along its own direction: upright (±90°) text to the row height.
     let lines: Vec<TextLine> = match (wrap, rotated) {
-        (true, false) => wrap_lines(&text, font, size, avail.max(size), direction),
-        (true, true) if rot.abs() == 90 => wrap_lines(&text, font, size, upright_avail.max(size), direction),
+        (true, false) => wrap_lines_with_family(family, &text, font, size, avail.max(size), direction),
+        (true, true) if rot.abs() == 90 => wrap_lines_with_family(family, &text, font, size, upright_avail.max(size), direction),
         (true, true) => vec![TextLine { text: text.lines().next().unwrap_or_default().to_string(), direction }],
-        (false, _) => vec![TextLine { text, direction }],
+        (false, _) => vec![TextLine { text: text.clone(), direction }],
     };
     let extents = lines
         .iter()
-        .filter_map(|line| pg.text_vertical_extents_with_direction(font, size, &line.text, line.direction))
+        .filter_map(|line| pg.text_vertical_extents_styled(gridcraft_pdf::TextStyle::new(font, family, size, color), &line.text, line.direction))
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
         .map(|(ascent, descent)| (ascent.max(size * 0.8), descent.max(size * 0.22)));
     let line_h = extents.map_or(size * 1.2, |(ascent, descent)| (ascent + descent + size * 0.2).max(size * 1.2));
@@ -414,11 +488,17 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
             } else {
                 (x + pad + (last - i) * line_h, y + pad + downward_inset)
             };
-            let tw = gridcraft_pdf::text_width_with_direction(font, size, &t.text, t.direction);
+            let tw = gridcraft_pdf::text_width_with_family_and_direction(family, font, size, &t.text, t.direction);
             let (sn, cs) = angle.sin_cos();
             let (ascent, descent) = extents.unwrap_or((size * 0.8, size * 0.22));
             let ox = if sh.right_to_left { b.mirror_axis - ox - tw * cs - (ascent - descent) * sn } else { ox };
-            pg.text_rotated_with_direction(Baseline { origin: Point::new(ox, oy), angle }, size, font, color, &t.text, t.direction);
+            pg.text_rotated_styled(
+                Baseline { origin: Point::new(ox, oy), angle },
+                gridcraft_pdf::TextStyle::new(font, family, size, color),
+                &t.text,
+                t.direction,
+                &[],
+            );
         }
         pg.restore();
         return;
@@ -429,8 +509,8 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
         let chars: Vec<&str> = stacked.graphemes(true).take(500).collect();
         let mut yy = y + pad + extents.map_or(size * 0.8, |e| e.0);
         for ch in chars {
-            let cw = gridcraft_pdf::text_width(font, size, ch);
-            pg.text_with_direction(Point::new(b.text_x(x + (w - cw) / 2.0, cw), yy), size, font, color, ch, direction);
+            let cw = gridcraft_pdf::text_width_with_family(family, font, size, ch);
+            pg.text_styled(Point::new(b.text_x(x + (w - cw) / 2.0, cw), yy), gridcraft_pdf::TextStyle::new(font, family, size, color), ch, direction);
             yy += line_h;
             if yy > y + h + line_h {
                 break;
@@ -439,20 +519,35 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
         pg.restore();
         return;
     }
+    let absolute_rich_runs = rich_runs.map(|runs| pdf_underline_runs(&text, runs, st.font.underline)).filter(|runs| !runs.is_empty());
+    let mut line_cursor = 0usize;
     for (i, line) in lines.iter().enumerate() {
-        let lw = gridcraft_pdf::text_width_with_direction(font, size, &line.text, line.direction);
+        let lw = gridcraft_pdf::text_width_with_family_and_direction(family, font, size, &line.text, line.direction);
         let lx = match h_align {
             HAlign::Right => x + w - pad - lw - indent,
             HAlign::Center => x + (w + across - lw) / 2.0,
             _ => x + pad + indent,
         };
         let ly = first_baseline + i as f32 * line_h;
+        let whole_text = lines.len() == 1 && line.text == text;
+        let line_runs = absolute_rich_runs.as_ref().map(|runs| line_underline_runs(runs, &text, &line.text, whole_text, &mut line_cursor));
         if ly - size > y + h || ly < y - line_h {
             continue;
         }
         let lx = b.text_x(lx, lw);
-        pg.text_with_direction(Point::new(lx, ly), size, font, color, &line.text, line.direction);
-        if st.font.underline != Underline::None {
+        let pdf_underlined = line_runs.as_ref().is_some_and(|runs| !runs.is_empty());
+        if pdf_underlined {
+            pg.text_styled_runs(
+                Point::new(lx, ly),
+                gridcraft_pdf::TextStyle::new(font, family, size, color),
+                &line.text,
+                line.direction,
+                line_runs.as_deref().unwrap_or_default(),
+            );
+        } else {
+            pg.text_styled(Point::new(lx, ly), gridcraft_pdf::TextStyle::new(font, family, size, color), &line.text, line.direction);
+        }
+        if st.font.underline != Underline::None && !pdf_underlined {
             let uw = (size * 0.06).max(0.2);
             pg.stroke_line(lx, ly + size * 0.12, lx + lw, ly + size * 0.12, uw, color);
             if matches!(st.font.underline, Underline::Double | Underline::DoubleAccounting) {
