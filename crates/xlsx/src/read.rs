@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gridcraft_core::{DateSystem, RangeRef};
 use gridcraft_model::{
-    CalcMode, CellPicture, DefinedName, IndirectReferenceSyntax, PhoneticString, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility,
+    CalcMode, CellPicture, DefinedName, IndirectReferenceSyntax, PhoneticString, RichRun, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility,
     Workbook, WorkbookView,
 };
 
@@ -21,6 +21,9 @@ pub struct Ctx<'a> {
     /// The shared strings by index, `None` for a string that lost all its text at the element cap:
     /// a cell using it reads as one naming a string the table doesn't hold.
     pub sst: Vec<Option<Arc<str>>>,
+    /// Formatted rich-text runs of the shared strings by index, parallel to [`Ctx::sst`]:
+    /// `None` for plain strings (the common case) or strings whose runs were dropped.
+    pub sst_runs: Vec<Option<Arc<Vec<RichRun>>>>,
     /// The shared strings longer than Excel allows in a cell, by index: a sheet counts each cell
     /// it reads that uses one, without scanning the text again.
     pub long_strings: std::collections::HashSet<usize>,
@@ -234,7 +237,9 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
     // Worksheet parts stay on the kept-part cap.
     if let Some(r) = find_rel(wb_rels, "sharedStrings").cloned() {
         let mut sst = Vec::new();
+        let mut sst_runs: Vec<Option<Arc<Vec<RichRun>>>> = Vec::new();
         let mut phonetics = Vec::new();
+        let palette = cx.palette.clone();
         let mut dropped = 0usize;
         let mut long_strings = std::collections::HashSet::new();
         let mut cut = 0usize;
@@ -268,6 +273,7 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
                 if text_lost && text.is_empty() {
                     lost += 1;
                     sst.push(None);
+                    sst_runs.push(None);
                     return Ok(());
                 }
             }
@@ -283,7 +289,9 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
                     phonetics.push(PhoneticString { text: text.clone(), runs, props });
                 }
             }
+            let runs = if si.cut == 0 { xml::string_runs(&si, &palette).map(Arc::new) } else { None };
             sst.push(Some(intern_shared(&mut intern, &text)));
+            sst_runs.push(runs);
             Ok(())
         })?;
         let Some(parsed) = parsed else {
@@ -338,6 +346,7 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
             ));
         }
         cx.sst = sst;
+        cx.sst_runs = sst_runs;
         cx.long_strings = long_strings;
         cx.keep_phonetics(phonetics);
     }
@@ -622,6 +631,7 @@ pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, 
         pkg,
         report: ReadReport::default(),
         sst: vec![],
+        sst_runs: vec![],
         long_strings: Default::default(),
         phonetics: vec![],
         xf_map: vec![],

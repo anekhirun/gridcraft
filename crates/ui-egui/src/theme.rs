@@ -207,6 +207,8 @@ const SHEET_FILL: Color32 = rgb(0x107C41);
 const SHEET_FOCUS: Color32 = rgb(0x107C41);
 /// The PY tag on Python cells: a deep green, white text on it.
 const SHEET_PY_TAG: Color32 = rgb(0x1E6E4E);
+/// Default sheet text ink for `Color::Auto` on the white sheet: clean charcoal, ~19:1 contrast.
+pub const SHEET_TEXT: Color32 = rgb(0x141414);
 
 impl Tokens {
     pub fn light() -> Tokens {
@@ -235,7 +237,7 @@ impl Tokens {
             separator: pick(dark, Color32::from_rgb(0xE0, 0xE0, 0xE0), Color32::from_rgb(0x48, 0x48, 0x48)),
             grid_bg: Color32::WHITE,
             desk: pick(dark, Color32::from_rgb(0xDE, 0xDE, 0xDE), Color32::from_rgb(0x3A, 0x3A, 0x3A)),
-            gridline: Color32::from_rgb(0xE1, 0xE1, 0xE1),
+            gridline: Color32::from_rgb(0xD4, 0xD4, 0xD4),
             page_break: Color32::from_rgb(0x61, 0x61, 0x61),
             header_bg: pick(dark, Color32::from_rgb(0xF8, 0xF8, 0xF8), Color32::from_rgb(0x30, 0x30, 0x30)),
             header_text: pick(dark, Color32::from_rgb(0x42, 0x42, 0x42), Color32::from_rgb(0xCC, 0xCC, 0xCC)),
@@ -251,7 +253,7 @@ impl Tokens {
             tab_bar: pick(dark, Color32::from_rgb(0xF3, 0xF3, 0xF3), Color32::from_rgb(0x29, 0x29, 0x29)),
             tab_active: pick(dark, Color32::WHITE, Color32::from_rgb(0x3A, 0x3A, 0x3A)),
             status_bar: pick(dark, Color32::from_rgb(0xF3, 0xF3, 0xF3), Color32::from_rgb(0x29, 0x29, 0x29)),
-            cell_text: Color32::BLACK,
+            cell_text: SHEET_TEXT,
             menu_bg: pick(dark, Color32::WHITE, Color32::from_rgb(0x30, 0x30, 0x30)),
             shadow: pick(dark, Color32::from_black_alpha(40), Color32::from_black_alpha(90)),
             danger: pick(dark, Color32::from_rgb(0xC4, 0x2B, 0x1C), Color32::from_rgb(0xFF, 0x95, 0x85)),

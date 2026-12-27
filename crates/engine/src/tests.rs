@@ -11448,3 +11448,36 @@ fn templates_open_as_new_workbooks_and_save_as_xlsx_or_xlsm_without_touching_the
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn editing_a_rich_text_cell_clears_its_formatted_runs() {
+    let mut s = s();
+    let cell = CellRef::new(0, 0);
+    {
+        let d = s.doc_mut().unwrap();
+        let sh = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap();
+        sh.set_value(cell, Value::text("boldx"));
+        sh.set_rich_runs(
+            cell,
+            Some(std::sync::Arc::new(vec![gridcraft_model::RichRun::new(
+                0,
+                4,
+                Some(gridcraft_model::RunFont { bold: Some(true), ..Default::default() }),
+            )])),
+        );
+        sh.set_value(CellRef::new(0, 1), Value::text("keep"));
+        sh.set_rich_runs(
+            CellRef::new(0, 1),
+            Some(std::sync::Arc::new(vec![gridcraft_model::RichRun::new(
+                0,
+                4,
+                Some(gridcraft_model::RunFont { underline: Some(gridcraft_model::Underline::Single), ..Default::default() }),
+            )])),
+        );
+    }
+    assert!(s.doc().unwrap().wb.sheet(0).unwrap().rich_runs(cell).is_some());
+    s.execute("cell.set", json!({"cell": "A1", "input": "plain"})).unwrap();
+    let after = s.doc().unwrap().wb.sheet(0).unwrap();
+    assert!(after.rich_runs(cell).is_none(), "editing the value drops stale runs");
+    assert!(after.rich_runs(CellRef::new(0, 1)).is_some(), "other cells keep their runs");
+}

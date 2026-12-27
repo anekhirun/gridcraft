@@ -1,5 +1,6 @@
 //! Cells.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use gridcraft_core::{RangeRef, Value};
@@ -7,7 +8,7 @@ use gridcraft_formula::Expr;
 use serde::{Deserialize, Serialize};
 
 use crate::python::PyCode;
-use crate::style::StyleId;
+use crate::style::{Color, StyleId, Underline, VertAlign};
 
 /// A parsed formula. `text` is the canonical formula text without the leading `=`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +88,100 @@ pub struct CellPicture {
     pub data: Vec<u8>,
     pub mime: String,
     pub alt: String,
+}
+
+/// Character formatting of one rich-text run (`<rPr>` inside `<si><r>` or `<is><r>`). `None`
+/// fields inherit the cell's style.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunFont {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<Underline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vert_align: Option<VertAlign>,
+}
+
+impl RunFont {
+    pub fn is_empty(&self) -> bool {
+        self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+            && self.strikethrough.is_none()
+            && self.color.is_none()
+            && self.size.is_none()
+            && self.family.is_none()
+            && self.vert_align.is_none()
+    }
+}
+
+impl Eq for RunFont {}
+
+impl Hash for RunFont {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.bold.hash(h);
+        self.italic.hash(h);
+        self.underline.hash(h);
+        self.strikethrough.hash(h);
+        self.color.hash(h);
+        self.size.map(f32::to_bits).hash(h);
+        self.family.hash(h);
+        self.vert_align.hash(h);
+    }
+}
+
+/// One formatted text run of a string cell: the byte range `start_byte..end_byte` of the
+/// cell's plain `Value::Text`, and the run's explicit `<rPr>` properties when it had one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RichRun {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<RunFont>,
+}
+
+impl RichRun {
+    pub fn new(start_byte: usize, end_byte: usize, font: Option<RunFont>) -> RichRun {
+        RichRun { start_byte, end_byte, font }
+    }
+}
+
+impl Eq for RichRun {}
+
+impl Hash for RichRun {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.start_byte.hash(h);
+        self.end_byte.hash(h);
+        self.font.hash(h);
+    }
+}
+
+/// Whether `runs` are sorted, non-overlapping, non-empty and lie on character boundaries of
+/// `text`; the writer only keeps such runs.
+pub fn valid_rich_runs(text: &str, runs: &[RichRun]) -> bool {
+    let mut last = 0usize;
+    for run in runs {
+        if run.start_byte < last
+            || run.start_byte >= run.end_byte
+            || run.end_byte > text.len()
+            || !text.is_char_boundary(run.start_byte)
+            || !text.is_char_boundary(run.end_byte)
+        {
+            return false;
+        }
+        last = run.end_byte;
+    }
+    true
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -179,6 +274,42 @@ mod tests {
         let back: Formula = serde_json::from_str(&serde_json::to_string(&bad)?)?;
         assert_eq!(back, bad);
         assert!(back.expr.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rich_runs_are_sparse_and_survive_json() -> Result<(), Box<dyn std::error::Error>> {
+        let mut sheet = crate::Sheet::new("Rich");
+        // Ordinary cells do not create rich-run entries.
+        sheet.set_value(CellRef::new(0, 0), Value::text("plain"));
+        assert!(sheet.rich_runs.is_empty());
+        let json = serde_json::to_string(&sheet)?;
+        assert!(!json.contains("rich_runs"), "{json}");
+
+        let text = "ผู้ใช้รถ นายรัฐพล เอนกหิรัญ ยี่ห้อรถ HONDA";
+        let start = text.find("นายรัฐพล").ok_or("missing name")?;
+        let end = start + "นายรัฐพล เอนกหิรัญ".len();
+        let runs = vec![
+            RichRun::new(0, start, None),
+            RichRun::new(start, end, Some(RunFont { underline: Some(Underline::Single), bold: Some(true), size: Some(12.0), ..RunFont::default() })),
+            RichRun::new(end, text.len(), None),
+        ];
+        assert!(valid_rich_runs(text, &runs));
+        sheet.set_value(CellRef::new(0, 0), Value::text(text));
+        sheet.set_rich_runs(CellRef::new(0, 0), Some(Arc::new(runs.clone())));
+        let back: crate::Sheet = serde_json::from_str(&serde_json::to_string(&sheet)?)?;
+        assert_eq!(back.rich_runs(CellRef::new(0, 0)), Some(runs.as_slice()));
+
+        // Changing the cell's content clears its runs; style-only edits keep them.
+        sheet.set_style(CellRef::new(0, 0), StyleId(1));
+        assert!(sheet.rich_runs(CellRef::new(0, 0)).is_some());
+        sheet.set_value(CellRef::new(0, 0), Value::text("changed"));
+        assert!(sheet.rich_runs(CellRef::new(0, 0)).is_none());
+
+        // Invalid ranges (unsorted, overlapping, past the end, mid-character) are rejected.
+        assert!(!valid_rich_runs(text, &[RichRun::new(1, 2, None), RichRun::new(1, 3, None)]));
+        assert!(!valid_rich_runs("ก", &[RichRun::new(0, 1, None)]));
+        assert!(!valid_rich_runs(text, &[RichRun::new(0, text.len() + 1, None)]));
         Ok(())
     }
 

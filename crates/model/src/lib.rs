@@ -20,7 +20,7 @@ pub mod store;
 pub mod style;
 pub mod workbook;
 
-pub use cell::{Cell, CellPicture, Formula};
+pub use cell::{Cell, CellPicture, Formula, RichRun, RunFont, valid_rich_runs};
 pub use custom_properties::CustomProperties;
 pub use db_query::{DbQuery, MAX_DB_QUERIES};
 pub use features::*;

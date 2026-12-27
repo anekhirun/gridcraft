@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use gridcraft_core::RangeRef;
 use gridcraft_formula::quote_sheet;
-use gridcraft_model::{CalcMode, CalcSettings, PhoneticString, ShowObjects, Style, Visibility, Workbook, WorkbookView};
+use gridcraft_model::{CalcMode, CalcSettings, PhoneticString, RichRun, ShowObjects, Style, Visibility, Workbook, WorkbookView};
 use sha2::Digest as _;
 
 use crate::package::ZipOut;
@@ -85,23 +85,40 @@ impl Rels {
     }
 }
 
+/// One shared string table entry: its text and, when it carries formatted `<r>` runs, those runs.
+struct SstEntry {
+    text: String,
+    runs: Option<Vec<RichRun>>,
+}
+
 /// Shared string table being built.
 #[derive(Default)]
 pub struct Sst {
-    list: Vec<String>,
+    list: Vec<SstEntry>,
     map: HashMap<String, u32>,
+    rich: HashMap<(String, Vec<RichRun>), u32>,
     pub count: u64,
 }
 
 impl Sst {
-    pub fn index(&mut self, s: &str) -> u32 {
+    pub fn index_rich(&mut self, s: &str, runs: Option<&[RichRun]>) -> u32 {
         self.count += 1;
-        if let Some(&i) = self.map.get(s) {
+        let Some(runs) = runs.filter(|runs| !runs.is_empty() && gridcraft_model::valid_rich_runs(s, runs)) else {
+            if let Some(&i) = self.map.get(s) {
+                return i;
+            }
+            let i = self.list.len() as u32;
+            self.list.push(SstEntry { text: s.to_string(), runs: None });
+            self.map.insert(s.to_string(), i);
+            return i;
+        };
+        let key = (s.to_string(), runs.to_vec());
+        if let Some(&i) = self.rich.get(&key) {
             return i;
         }
         let i = self.list.len() as u32;
-        self.list.push(s.to_string());
-        self.map.insert(s.to_string(), i);
+        self.list.push(SstEntry { text: s.to_string(), runs: Some(runs.to_vec()) });
+        self.rich.insert(key, i);
         i
     }
 }
@@ -483,8 +500,9 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     // the runs of the entry with that text are written next to it (`Workbook::phonetics`).
     let phonetics: HashMap<&str, &PhoneticString> = wb.phonetics.iter().map(|p| (p.text.as_str(), p)).collect();
     let mut sst = format!("{XML_DECL}<sst xmlns=\"{NS_MAIN}\" count=\"{}\" uniqueCount=\"{}\">", out.sst.count, out.sst.list.len());
-    for t in &out.sst.list {
-        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body(t, phonetics.get(t.as_str()).copied()));
+    for entry in &out.sst.list {
+        let t = &entry.text;
+        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body_rich(t, entry.runs.as_deref(), phonetics.get(t.as_str()).copied()));
     }
     sst.push_str("</sst>");
     out.part("xl/sharedStrings.xml", Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"), sst.into_bytes());

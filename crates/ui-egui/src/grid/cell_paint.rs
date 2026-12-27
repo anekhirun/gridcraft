@@ -1,14 +1,146 @@
 use super::geo::Geo;
 use super::{
-    BorderLine, BorderStyle, CellRef, CfCache, CfLook, Color, Color32, FontId, HAlign, MAX_COLS, Painter, PatternType, Pos2, RangeRef, Rect, Sheet,
-    Stroke, Style, Underline, VAlign, Value, Workbook, pos2, theme, vec2,
+    BorderLine, BorderStyle, CellRef, CfCache, CfLook, Color, Color32, FontId, HAlign, MAX_COLS, Painter, PatternType, Pos2, RangeRef, Rect, RichRun,
+    RunFont, Sheet, Stroke, Style, Underline, VAlign, Value, VertAlign, Workbook, pos2, theme, vec2,
 };
+use egui::epaint::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat, TextWrapping};
 
 /// Resolved look of a cell for painting.
 pub(super) struct Look {
     pub(super) style: Style,
     pub(super) fill: Option<Color32>,
     pub(super) text_color: Color32,
+}
+
+/// One physical pixel in screen points at `ppp`.
+pub(super) fn physical_pixel(ppp: f32) -> f32 {
+    1.0 / ppp.max(0.01)
+}
+
+/// Snaps `coord` to the centre of the physical pixel it falls in: `((coord * ppp).floor() + 0.5) / ppp`.
+pub(crate) fn snap_1px(coord: f32, ppp: f32) -> f32 {
+    let ppp = ppp.max(0.01);
+    ((coord * ppp).floor() + 0.5) / ppp
+}
+
+/// Border style precedence in OOXML/Excel when two adjacent cells share one edge:
+/// `Double > Thick > Medium* > Dash*/Dotted > Hair > Thin > None`.
+pub(crate) fn border_priority(style: BorderStyle) -> u8 {
+    match style {
+        BorderStyle::None => 0,
+        BorderStyle::Thin => 1,
+        BorderStyle::Hair => 2,
+        BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::DashDot | BorderStyle::DashDotDot => 3,
+        BorderStyle::Medium | BorderStyle::MediumDashed | BorderStyle::MediumDashDot | BorderStyle::MediumDashDotDot | BorderStyle::SlantDashDot => 4,
+        BorderStyle::Thick => 5,
+        BorderStyle::Double => 6,
+    }
+}
+
+/// Chooses the border drawn for a shared edge: higher [`border_priority`] wins; at the same
+/// priority the darker resolved colour wins (first on a tie).
+pub(super) fn shared_border_line(current: BorderLine, candidate: BorderLine, wb: &Workbook) -> BorderLine {
+    let (cur_rank, new_rank) = (border_priority(current.style), border_priority(candidate.style));
+    if new_rank > cur_rank {
+        return candidate;
+    }
+    if new_rank < cur_rank || new_rank == 0 {
+        return current;
+    }
+    let darkness = |line: BorderLine| -> f32 {
+        let c = col32(line.color, wb, Color32::BLACK);
+        0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
+    };
+    if darkness(candidate) < darkness(current) { candidate } else { current }
+}
+
+/// Stroke width in physical pixels of a border style.
+fn border_pixels(style: BorderStyle) -> f32 {
+    match style {
+        BorderStyle::None => 0.0,
+        BorderStyle::Medium | BorderStyle::MediumDashed | BorderStyle::MediumDashDot | BorderStyle::MediumDashDotDot | BorderStyle::SlantDashDot => {
+            2.0
+        }
+        BorderStyle::Thick => 3.0,
+        _ => 1.0,
+    }
+}
+
+fn snap_border_axis(coord: f32, style: BorderStyle, ppp: f32) -> f32 {
+    let ppp = ppp.max(0.01);
+    if border_pixels(style) == 2.0 {
+        // A 2-pixel stroke sits on two whole physical pixels, centred on their shared boundary.
+        (coord * ppp).floor() / ppp
+    } else {
+        snap_1px(coord, ppp)
+    }
+}
+
+/// Paints one axis-aligned or diagonal cell border with physical-pixel snapping: 1 px for
+/// Thin/Hair/Dotted/Dashed, 2 px for Medium*, 3 px for Thick, and two 1 px lines with a 1 px gap
+/// for Double.
+pub(super) fn paint_crisp_edge(p: &Painter, pts: [Pos2; 2], style: BorderStyle, col: Color32) {
+    let ppp = p.ctx().pixels_per_point().max(0.01);
+    let px = physical_pixel(ppp);
+    let [a, b] = pts;
+    let horizontal = (a.y - b.y).abs() < 0.01;
+    let vertical = (a.x - b.x).abs() < 0.01;
+    if style == BorderStyle::None {
+        return;
+    }
+    if style == BorderStyle::Double {
+        if horizontal || vertical {
+            let center = if horizontal { snap_1px(a.y, ppp) } else { snap_1px(a.x, ppp) };
+            let (mut lo, mut hi) = ([a, b], [a, b]);
+            if horizontal {
+                lo[0].y = center - px;
+                lo[1].y = center - px;
+                hi[0].y = center + px;
+                hi[1].y = center + px;
+            } else {
+                lo[0].x = center - px;
+                lo[1].x = center - px;
+                hi[0].x = center + px;
+                hi[1].x = center + px;
+            }
+            p.line_segment(lo, Stroke::new(px, col));
+            p.line_segment(hi, Stroke::new(px, col));
+        } else {
+            let len = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt().max(1e-3);
+            let d = egui::vec2(-(a.y - b.y) / len, (a.x - b.x) / len) * px;
+            p.line_segment([a - d, b - d], Stroke::new(px, col));
+            p.line_segment([a + d, b + d], Stroke::new(px, col));
+        }
+        return;
+    }
+    let w = border_pixels(style) * px;
+    let [mut q0, mut q1] = [a, b];
+    if horizontal {
+        let y = snap_border_axis(a.y, style, ppp);
+        q0.y = y;
+        q1.y = y;
+    } else if vertical {
+        let x = snap_border_axis(a.x, style, ppp);
+        q0.x = x;
+        q1.x = x;
+    }
+    match style {
+        BorderStyle::Dashed
+        | BorderStyle::MediumDashed
+        | BorderStyle::DashDot
+        | BorderStyle::MediumDashDot
+        | BorderStyle::DashDotDot
+        | BorderStyle::MediumDashDotDot
+        | BorderStyle::SlantDashDot => {
+            p.extend(egui::Shape::dashed_line(&[q0, q1], Stroke::new(w, col), 4.0, 2.0));
+        }
+        BorderStyle::Dotted | BorderStyle::Hair => {
+            p.extend(egui::Shape::dotted_line(&[q0, q1], col, 2.0, w * 0.5));
+        }
+        _ => {
+            p.line_segment([q0, q1], Stroke::new(w, col));
+        }
+    }
 }
 
 pub(super) fn col32(c: Color, wb: &Workbook, default: Color32) -> Color32 {
@@ -92,7 +224,7 @@ pub(super) fn look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut Cf
     {
         fill = Some(theme::color32(rgb));
     }
-    let text_color = col32(style.font.color, wb, Color32::BLACK);
+    let text_color = col32(style.font.color, wb, crate::theme::SHEET_TEXT);
     (Look { style, fill, text_color }, cfl)
 }
 
@@ -236,6 +368,117 @@ pub(super) fn cell_job(ctx: &egui::Context, text: String, font: FontId, color: C
     crate::text_thai::cell_job(ctx, text, font, color, wrap, slant)
 }
 
+pub(super) struct RichJob<'a> {
+    pub text: &'a str,
+    pub runs: &'a [RichRun],
+    pub style: &'a Style,
+    pub base_color: Color32,
+    pub wrap: f32,
+    pub px_per_pt: f32,
+    pub ppp: f32,
+    pub wb: &'a Workbook,
+}
+
+/// A rich-text cell's layout job: one `TextFormat` section per [`RichRun`] (plus default-format
+/// gaps), carrying bold/italic/underline/strikethrough/colour/size/family/vertical alignment.
+/// `px_per_pt` is the base pixel size per point (96/72 * zoom * shrink).
+fn rich_cell_job(job: RichJob<'_>) -> LayoutJob {
+    let RichJob { text, runs, style, base_color, wrap, px_per_pt, ppp, wb } = job;
+    let underline_w = (1.0 / ppp.max(0.01)).max(0.8);
+    let base = &style.font;
+    let format_for = |run: Option<&RunFont>| -> TextFormat {
+        let bold = run.and_then(|f| f.bold).unwrap_or(base.bold);
+        let italic = run.and_then(|f| f.italic).unwrap_or(base.italic);
+        let underline = run.and_then(|f| f.underline).unwrap_or(base.underline);
+        let strike = run.and_then(|f| f.strikethrough).unwrap_or(base.strike);
+        let name = run.and_then(|f| f.family.as_deref()).unwrap_or(base.name.as_str());
+        let size_pt = run.and_then(|f| f.size).unwrap_or(base.size);
+        let color = run.and_then(|f| f.color).and_then(|c| c.resolve(&wb.theme).map(theme::color32)).unwrap_or(base_color);
+        let vert = run.and_then(|f| f.vert_align).unwrap_or(base.vert);
+        let mut size = size_pt * px_per_pt;
+        if matches!(vert, VertAlign::Superscript | VertAlign::Subscript) {
+            size *= 0.7;
+        }
+        let family = theme::cell_family(name, bold, italic);
+        let italics = italic && crate::fonts::is_slanted(name, bold);
+        TextFormat {
+            font_id: FontId::new(size, family),
+            color,
+            italics,
+            underline: if underline != Underline::None { Stroke::new(underline_w, color) } else { Stroke::NONE },
+            strikethrough: if strike { Stroke::new(underline_w, color) } else { Stroke::NONE },
+            valign: match vert {
+                VertAlign::Superscript => egui::Align::TOP,
+                VertAlign::Subscript => egui::Align::BOTTOM,
+                VertAlign::Baseline => egui::Align::BOTTOM,
+            },
+            ..Default::default()
+        }
+    };
+    let mut job = LayoutJob { text: text.to_string(), wrap: TextWrapping { max_width: wrap, ..Default::default() }, ..Default::default() };
+    let mut pos = 0usize;
+    for run in runs {
+        let start = run.start_byte.min(text.len());
+        let end = run.end_byte.min(text.len());
+        if start < pos || start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if start > pos {
+            job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(pos)..ByteIndex(start), format: format_for(None) });
+        }
+        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(start)..ByteIndex(end), format: format_for(run.font.as_ref()) });
+        pos = end;
+    }
+    if pos < text.len() {
+        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(pos)..ByteIndex(text.len()), format: format_for(None) });
+    }
+    if job.sections.is_empty() {
+        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(0)..ByteIndex(0), format: format_for(None) });
+    }
+    job
+}
+
+/// Everything needed to build one cell's text layout job: either the rich-run job or the plain
+/// script-split job, with the same direction and alignment options.
+pub(super) struct CellJobSpec<'a> {
+    pub text: &'a str,
+    pub runs: Option<&'a [RichRun]>,
+    pub scale: f32,
+    pub style: &'a Style,
+    pub base_color: Color32,
+    pub ink_color: Color32,
+    pub font: &'a FontId,
+    pub wrap: f32,
+    pub slant: bool,
+    pub direction: egui::epaint::text::TextDirection,
+    pub halign: Option<egui::Align>,
+    pub px_per_pt: f32,
+    pub ppp: f32,
+    pub wb: &'a Workbook,
+}
+
+pub(super) fn build_cell_job(p: &Painter, spec: CellJobSpec<'_>) -> LayoutJob {
+    let mut job = match spec.runs {
+        Some(runs) => rich_cell_job(RichJob {
+            text: spec.text,
+            runs,
+            style: spec.style,
+            base_color: spec.base_color,
+            wrap: spec.wrap,
+            px_per_pt: spec.px_per_pt * spec.scale,
+            ppp: spec.ppp,
+            wb: spec.wb,
+        }),
+        None => cell_job(p.ctx(), spec.text.to_string(), spec.font.clone(), spec.ink_color, spec.wrap, spec.slant),
+    };
+    job.direction = spec.direction;
+    job.halign_min_is_start = false;
+    if let Some(halign) = spec.halign {
+        job.halign = halign;
+    }
+    job
+}
+
 /// Paints one cell's text; `bold_dx` > 0 paints it again that far right, to thicken a bold cell
 /// whose font has no bold face (see [`crate::fonts::is_emboldened`]).
 pub(super) fn paint_cell_galley(p: &Painter, pos: Pos2, galley: std::sync::Arc<egui::Galley>, color: Color32, bold_dx: f32) {
@@ -268,46 +511,14 @@ pub(super) fn shrink_font(p: &Painter, text: &str, font: &FontId, room: f32) -> 
     Some(fitted)
 }
 
-/// Worksheet edges use a tighter double line. Keep the center distance in whole pixels so
-/// egui's snapping preserves it as the cell edge moves between pixels.
+/// Worksheet edges snap to whole physical pixels: 1 px for thin/hair/dashed/dotted, 2 px for
+/// medium, 3 px for thick and a 1 px-gap double pair for Double.
 pub(super) fn paint_worksheet_edge(p: &Painter, pts: [Pos2; 2], style: BorderStyle, col: Color32) {
-    if style == BorderStyle::Double {
-        let pixels_per_point = p.ctx().pixels_per_point();
-        let center_distance_px = (2.0 * pixels_per_point).round().max(2.0);
-        paint_double_border(p, pts, 0.5 * center_distance_px / pixels_per_point, col);
-    } else {
-        paint_border(p, pts, style, col);
-    }
-}
-
-fn paint_double_border(p: &Painter, [a, b]: [Pos2; 2], offset: f32, col: Color32) {
-    let horiz = (a.y - b.y).abs() < 0.5;
-    let off = if horiz { vec2(0.0, offset) } else { vec2(offset, 0.0) };
-    p.line_segment([a - off, b - off], Stroke::new(1.0, col));
-    p.line_segment([a + off, b + off], Stroke::new(1.0, col));
+    paint_crisp_edge(p, pts, style, col);
 }
 
 pub(crate) fn paint_border(p: &Painter, pts: [Pos2; 2], style: BorderStyle, col: Color32) {
-    let w = style.width();
-    let (a, b) = (pts[0], pts[1]);
-    match style {
-        BorderStyle::Double => paint_double_border(p, pts, 1.5, col),
-        BorderStyle::Dashed
-        | BorderStyle::MediumDashed
-        | BorderStyle::DashDot
-        | BorderStyle::MediumDashDot
-        | BorderStyle::DashDotDot
-        | BorderStyle::MediumDashDotDot
-        | BorderStyle::SlantDashDot => {
-            p.extend(egui::Shape::dashed_line(&[a, b], Stroke::new(w, col), 4.0, 2.0));
-        }
-        BorderStyle::Dotted | BorderStyle::Hair => {
-            p.extend(egui::Shape::dotted_line(&[a, b], col, 2.0, w * 0.5));
-        }
-        _ => {
-            p.line_segment([a, b], Stroke::new(w, col));
-        }
-    }
+    paint_crisp_edge(p, pts, style, col);
 }
 
 pub(super) fn paint_cf_icon(p: &Painter, r: Rect, set: &str, idx: usize) {

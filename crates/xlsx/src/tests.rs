@@ -38,6 +38,7 @@ mod pivot_model_tests;
 mod pivot_tests;
 mod python_notices;
 mod python_pictures;
+mod rich_text;
 mod richdata_tests;
 mod roundtrip;
 mod shape_flip_alpha;

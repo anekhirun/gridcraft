@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::io::BufRead;
 
 use gridcraft_core::MAX_CELL_CHARS;
-use gridcraft_model::{PhoneticProps, PhoneticRun, PhoneticString};
+use gridcraft_model::{Color, PhoneticProps, PhoneticRun, PhoneticString, RichRun, RunFont, Underline, VertAlign, valid_rich_runs};
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
@@ -127,6 +127,172 @@ pub fn rich_text(e: &El) -> String {
         }
         None => decode_xstring(&s),
     }
+}
+
+/// The formatted runs of a string item (`<si>` / `<is>`), with byte ranges into its decoded
+/// plain text ([`rich_text`]). `None` when no run carries an `<rPr>` (a plain string).
+pub fn string_runs(e: &El, palette: &[u32]) -> Option<Vec<RichRun>> {
+    if e.children.iter().any(|c| c.text_gap_before) {
+        return None;
+    }
+    let mut segments: Vec<(String, Option<RunFont>)> = Vec::new();
+    let mut has_font = false;
+    for c in &e.children {
+        match c.name.as_str() {
+            "t" => segments.push((c.text.clone(), None)),
+            "r" => {
+                let raw: String = c.kids("t").map(|t| t.text.as_str()).collect();
+                let font = c.child("rPr").map(|p| parse_run_font(p, palette));
+                has_font |= font.is_some();
+                segments.push((raw, font));
+            }
+            _ => {}
+        }
+    }
+    if !has_font {
+        return None;
+    }
+    let mut plain = String::new();
+    let mut runs = Vec::new();
+    for (raw, font) in segments {
+        let decoded = decode_xstring(&raw);
+        let start = plain.len();
+        plain.push_str(&decoded);
+        let end = plain.len();
+        if end > start {
+            runs.push(RichRun::new(start, end, font));
+        }
+    }
+    // A split `_xHHHH_` escape across runs can decode differently when joined; keep plain text
+    // then, so the cell's text and run offsets always agree.
+    if plain != rich_text(e) || runs.is_empty() {
+        return None;
+    }
+    Some(runs)
+}
+
+fn parse_run_font(e: &El, palette: &[u32]) -> RunFont {
+    let flag = |n: &str| e.child(n).map(|c| c.flag("val", true));
+    RunFont {
+        bold: flag("b"),
+        italic: flag("i"),
+        strikethrough: flag("strike"),
+        underline: e.child("u").map(|u| match u.attr("val").map(str::trim) {
+            None | Some("single") => Underline::Single,
+            Some("double") => Underline::Double,
+            Some("singleAccounting") => Underline::SingleAccounting,
+            Some("doubleAccounting") => Underline::DoubleAccounting,
+            Some("none") => Underline::None,
+            _ => Underline::Single,
+        }),
+        color: e.child("color").map(|c| crate::styles::read_color(c, palette)),
+        size: e.child("sz").and_then(|s| s.attr_f64("val")).map(|v| v.clamp(1.0, 409.0) as f32),
+        family: e
+            .child("rFont")
+            .or_else(|| e.child("name"))
+            .and_then(|f| f.attr("val"))
+            .map(|v| v.chars().take(crate::styles::MAX_FONT_NAME_CHARS).collect()),
+        vert_align: e.child("vertAlign").and_then(|v| v.attr("val")).and_then(|v| match v.trim() {
+            "superscript" => Some(VertAlign::Superscript),
+            "subscript" => Some(VertAlign::Subscript),
+            "baseline" => Some(VertAlign::Baseline),
+            _ => None,
+        }),
+    }
+}
+
+/// `<rPr>` children for a run's explicit font properties.
+pub fn run_font_xml(f: &RunFont) -> String {
+    let mut s = String::new();
+    if let Some(name) = &f.family {
+        let name: String = name.chars().take(crate::styles::MAX_FONT_NAME_CHARS).collect();
+        let _ = write!(s, "<rFont val=\"{}\"/>", esc_attr(&name));
+    }
+    for (tag, value) in [("b", f.bold), ("i", f.italic), ("strike", f.strikethrough)] {
+        match value {
+            Some(true) => {
+                let _ = write!(s, "<{tag}/>");
+            }
+            Some(false) => {
+                let _ = write!(s, "<{tag} val=\"0\"/>");
+            }
+            None => {}
+        }
+    }
+    if let Some(color) = &f.color {
+        match color {
+            Color::Auto => s.push_str("<color auto=\"1\"/>"),
+            Color::Rgb(v) => {
+                let _ = write!(s, "<color rgb=\"{:08X}\"/>", 0xFF00_0000 | (v & 0xFF_FFFF));
+            }
+            Color::Theme(i, tint) => {
+                let _ = write!(s, "<color theme=\"{i}\"");
+                if *tint != 0 {
+                    let _ = write!(s, " tint=\"{}\"", num(f64::from(*tint) / 1000.0));
+                }
+                s.push_str("/>");
+            }
+        }
+    }
+    if let Some(size) = f.size {
+        let _ = write!(s, "<sz val=\"{}\"/>", num(f64::from(size)));
+    }
+    if let Some(u) = f.underline {
+        match u {
+            Underline::Single => s.push_str("<u/>"),
+            Underline::None => s.push_str("<u val=\"none\"/>"),
+            Underline::Double => s.push_str("<u val=\"double\"/>"),
+            Underline::SingleAccounting => s.push_str("<u val=\"singleAccounting\"/>"),
+            Underline::DoubleAccounting => s.push_str("<u val=\"doubleAccounting\"/>"),
+        }
+    }
+    if let Some(v) = f.vert_align {
+        match v {
+            VertAlign::Baseline => s.push_str("<vertAlign val=\"baseline\"/>"),
+            VertAlign::Superscript => s.push_str("<vertAlign val=\"superscript\"/>"),
+            VertAlign::Subscript => s.push_str("<vertAlign val=\"subscript\"/>"),
+        }
+    }
+    s
+}
+
+fn push_run(s: &mut String, part: &str, font: Option<&RunFont>) {
+    s.push_str("<r>");
+    if let Some(font) = font {
+        let inner = run_font_xml(font);
+        if inner.is_empty() {
+            s.push_str("<rPr/>");
+        } else {
+            let _ = write!(s, "<rPr>{inner}</rPr>");
+        }
+    }
+    s.push_str(&t_el(part));
+    s.push_str("</r>");
+}
+
+/// `<si>` contents for a string with optional formatted runs, then its phonetic data. Plain
+/// strings (no runs) produce exactly [`si_body`]'s output.
+pub fn si_body_rich(text: &str, runs: Option<&[RichRun]>, phonetic: Option<&PhoneticString>) -> String {
+    let Some(runs) = runs.filter(|runs| !runs.is_empty() && valid_rich_runs(text, runs)) else {
+        return si_body(text, phonetic);
+    };
+    let mut s = String::new();
+    let mut pos = 0usize;
+    for run in runs {
+        if run.start_byte > pos {
+            push_run(&mut s, &text[pos..run.start_byte], None);
+        }
+        push_run(&mut s, &text[run.start_byte..run.end_byte], run.font.as_ref());
+        pos = run.end_byte;
+    }
+    if pos < text.len() {
+        push_run(&mut s, &text[pos..], None);
+    }
+    if s.is_empty() {
+        s.push_str(&t_el(text));
+    }
+    push_phonetics(&mut s, text, phonetic);
+    s
 }
 
 /// The phonetic (furigana) data of a string item: its `<rPh>` runs in document order, and its
@@ -803,7 +969,12 @@ pub fn t_el(s: &str) -> String {
 /// all dropped still keeps its settings.
 pub fn si_body(text: &str, phonetic: Option<&PhoneticString>) -> String {
     let mut s = t_el(text);
-    let Some(p) = phonetic else { return s };
+    push_phonetics(&mut s, text, phonetic);
+    s
+}
+
+fn push_phonetics(s: &mut String, text: &str, phonetic: Option<&PhoneticString>) {
+    let Some(p) = phonetic else { return };
     // The model is public and restored from GridCraft JSON too, so the reader's checks are not the
     // only way data gets here: validate again and write only what the schema allows (§18.4.6: an
     // `sb` before `eb`, both inside the base text, a non-empty reading; §18.18.56/57: a known enum
@@ -827,7 +998,6 @@ pub fn si_body(text: &str, phonetic: Option<&PhoneticString>) -> String {
         }
         s.push_str("/>");
     }
-    s
 }
 
 /// Formats a number for an XML attribute/value (shortest round-trip form).

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gridcraft_core::{CellRef, RangeRef, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::cell::{Cell, CellPicture};
+use crate::cell::{Cell, CellPicture, RichRun};
 use crate::features::{
     Anchor, AutoFilter, Chart, Comment, CondFormat, FormControl, Hyperlink, Image, LineInfo, ObjKind, ObjRef, ObjectGroup, PivotTable, PrintSettings,
     Shape, ShapeKind, SheetProtection, Slicer, Sparkline, Table, Validation,
@@ -244,6 +244,10 @@ pub struct Sheet {
     /// Static pictures are sparse rich content. Ordinary cells carry no picture pointer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "picture_map")]
     pub cell_pictures: BTreeMap<CellRef, Arc<CellPicture>>,
+    /// Formatted text runs of cells read from `<si><r>` / `<is><r>`, keyed by cell. Sparse:
+    /// ordinary cells without formatted runs have no entry, so they carry no extra memory.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::cellmap")]
+    pub rich_runs: BTreeMap<CellRef, Arc<Vec<RichRun>>>,
     /// Values spilled by dynamic-array formulas (maintained by calc), keyed by cell.
     #[serde(skip)]
     pub spill: BTreeMap<CellRef, Value>,
@@ -401,6 +405,7 @@ impl Sheet {
             cells: CellStore::new(),
             csv_min_columns: 0,
             cell_pictures: BTreeMap::new(),
+            rich_runs: BTreeMap::new(),
             spill: BTreeMap::new(),
             spill_ranges: BTreeMap::new(),
             cols: BTreeMap::new(),
@@ -498,7 +503,10 @@ impl Sheet {
             }
             match self.cells.get_mut(c) {
                 Some(cell) if cell.has_content() => {}
-                Some(cell) => cell.value = v,
+                Some(cell) => {
+                    cell.value = v;
+                    self.rich_runs.remove(&c);
+                }
                 None => {
                     let style = self.style_id(c);
                     self.cells.set(c, Cell::styled(v, style));
@@ -664,23 +672,42 @@ impl Sheet {
         let style = self.style_id(c);
         self.set_cell(c, Cell { value: v, formula: None, style, py: None });
     }
+    /// Formatted runs of the text cell `c`, if the file gave it any `<rPr>` rich runs.
+    pub fn rich_runs(&self, c: CellRef) -> Option<&[RichRun]> {
+        self.rich_runs.get(&c).map(|runs| runs.as_slice())
+    }
+    /// Replaces (or clears, with `None` or an empty list) the formatted runs of `c`.
+    pub fn set_rich_runs(&mut self, c: CellRef, runs: Option<Arc<Vec<RichRun>>>) {
+        match runs {
+            Some(runs) if !runs.is_empty() => {
+                self.rich_runs.insert(c, runs);
+            }
+            _ => {
+                self.rich_runs.remove(&c);
+            }
+        }
+    }
     /// Replaces content, removing any picture at this address. Style-only edits use set_style.
     pub fn set_cell(&mut self, c: CellRef, cell: Cell) {
         self.cell_pictures.remove(&c);
+        self.rich_runs.remove(&c);
         self.cells.set(c, cell);
     }
     pub fn remove_cell(&mut self, c: CellRef) -> Option<Cell> {
         self.cell_pictures.remove(&c);
+        self.rich_runs.remove(&c);
         self.cells.remove(c)
     }
     /// Removes content in a range; returns scalar cells, with pictures removed from the side map.
     pub fn take_cells(&mut self, range: RangeRef) -> Vec<(CellRef, Cell)> {
         self.cell_pictures.retain(|c, _| !range.contains(*c));
+        self.rich_runs.retain(|c, _| !range.contains(*c));
         self.cells.take_range(range)
     }
     /// Pictures retain a scalar fallback for calculation and unsupported consumers.
     pub fn set_picture(&mut self, c: CellRef, picture: Arc<CellPicture>) {
         let style = self.style_id(c);
+        self.rich_runs.remove(&c);
         self.cells.set(c, Cell { value: Value::Error(gridcraft_core::CellError::Value), formula: None, style, py: None });
         self.cell_pictures.insert(c, picture);
     }

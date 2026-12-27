@@ -357,6 +357,7 @@ struct StreamRows {
     rows: u64,
     dropped: u64,
     dropped_cells: u64,
+    palette: Vec<u32>,
 }
 
 impl StreamRows {
@@ -408,13 +409,13 @@ impl StreamRows {
                 }
             };
             next_col = at.col + 1;
-            row.cells.push(stream_cell(c, at));
+            row.cells.push(stream_cell(c, at, &self.palette));
         }
         Some(row)
     }
 }
 
-fn stream_cell(c: &El, at: craft_xlsx::CellRef) -> CraftCell {
+fn stream_cell(c: &El, at: craft_xlsx::CellRef, palette: &[u32]) -> CraftCell {
     let v = c.child("v").map(|v| v.text.clone());
     let v = v.as_deref();
     let value = match c.attr("t").unwrap_or("n") {
@@ -424,7 +425,12 @@ fn stream_cell(c: &El, at: craft_xlsx::CellRef) -> CraftCell {
         },
         "str" => v.map_or(CraftValue::Empty, |v| CraftValue::Text(craft_xlsx::decode_xstring(v).into())),
         "inlineStr" => match c.child("is") {
-            Some(is) => CraftValue::Inline(CraftStringItem { text: crate::xml::rich_text(is).into(), ..Default::default() }),
+            Some(is) => {
+                let text = crate::xml::rich_text(is);
+                let runs = crate::xml::string_runs(is, palette);
+                let runs = runs.map(|runs| crate::styles::craft_runs_from_model(&text, &runs)).unwrap_or_default();
+                CraftValue::Inline(CraftStringItem { text: text.into(), runs, ..Default::default() })
+            }
             None => v.map_or(CraftValue::Empty, |v| CraftValue::Text(craft_xlsx::decode_xstring(v).into())),
         },
         "b" => v.map_or(CraftValue::Empty, |v| CraftValue::Bool(matches!(v.trim(), "1" | "true" | "TRUE"))),
@@ -487,7 +493,7 @@ fn read_sheet_streamed(
     st: &mut RowState,
     remaining_cells: &mut u64,
 ) -> Result<(CraftSheetPart, u64), IoError> {
-    let mut rows = StreamRows::default();
+    let mut rows = StreamRows { palette: cx.palette.clone(), ..StreamRows::default() };
     let mut total_cells: u64 = 0;
     let parsed = {
         let mut each = |row_el: El| -> Result<(), IoError> {
@@ -1330,12 +1336,14 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     // Text longer than Excel allows is kept whole, since cutting it would lose the user's data at
     // the next save; it is counted for the warning as the cell is read (see below).
     let mut long = false;
+    let mut rich: Option<std::sync::Arc<Vec<gridcraft_model::RichRun>>> = None;
     let value = match &c.value {
         CraftValue::Empty => Value::Empty,
         CraftValue::Shared(i) => match cx.sst.get(*i as usize).and_then(Option::as_ref) {
             Some(s) => {
                 // A text within the limit in bytes is within it in units; only longer ones are looked up.
                 long = s.len() > gridcraft_core::MAX_CELL_CHARS as usize && cx.long_strings.contains(&(*i as usize));
+                rich = cx.sst_runs.get(*i as usize).and_then(|runs| runs.clone());
                 Value::Text(s.clone())
             }
             // Past the table, or a string that lost text at the element cap and kept none.
@@ -1351,6 +1359,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
         }
         CraftValue::Inline(s) => {
             long = xml::exceeds_cell_text(&s.text);
+            rich = crate::styles::runs_from_craft_item(s, &cx.palette);
             Value::Text(s.text.as_ref().into())
         }
         CraftValue::Bool(b) => Value::Bool(*b),
@@ -1465,6 +1474,15 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     // keeps its cached text, and is counted).
     if long && formula.as_ref().is_none_or(|f| f.expr.is_none()) && matches!(value, Value::Text(_)) {
         st.long = st.long.saturating_add(1);
+    }
+    if let Some(runs) = rich
+        && matches!(&value, Value::Text(_))
+        && formula.is_none()
+        && py.is_none()
+    {
+        sheet.rich_runs.insert(pos, runs);
+    } else {
+        sheet.rich_runs.remove(&pos);
     }
     sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
 }
@@ -1873,6 +1891,7 @@ mod tests {
             pkg,
             report: Default::default(),
             sst: vec![],
+            sst_runs: vec![],
             long_strings: Default::default(),
             phonetics: vec![],
             xf_map: vec![],

@@ -803,13 +803,17 @@ fn a_string_that_loses_an_empty_t_at_the_element_cap_is_taken_to_have_lost_text_
 }
 
 #[test]
-fn run_formatting_and_unknown_elements_inside_a_run_are_left_out_without_a_warning_as_on_main() {
-    // Only the direct children of a string are counted by name: the run's formatting and an
-    // unknown element inside a run are read with it and not kept, with no warning, as on main,
-    // and a save writes the text alone.
+fn run_formatting_is_kept_and_unknown_elements_inside_a_run_are_left_out_without_a_warning() {
+    // Only the direct children of a string are counted by name: the run's formatting (`rPr`) is
+    // now kept as a rich-text run, while an unknown element inside a run is left out with no
+    // warning, as on main.
     let sst = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><rPr><b/></rPr><t>bold</t></r><r><t>x</t><unknown/></r></si></sst>"#;
     let (wb, rep) = read_sst(sst.to_string());
     assert_eq!(a1(&wb), Value::Text("boldx".into()));
+    let runs = wb.sheet(0).unwrap().rich_runs(CellRef::new(0, 0)).expect("run formatting is kept");
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].font.as_ref().is_some_and(|f| f.bold == Some(true)));
+    assert!(runs[1].font.is_none());
     assert!(rep.warnings.iter().all(|w| !w.starts_with("shared strings")), "{:?}", rep.warnings);
     let saved = crate::write_xlsx(&wb).unwrap();
     let mut part = String::new();
@@ -818,8 +822,8 @@ fn run_formatting_and_unknown_elements_inside_a_run_are_left_out_without_a_warni
         &mut part,
     )
     .unwrap();
-    assert!(part.contains("<si><t>boldx</t></si>"), "{part}");
-    assert!(!part.contains("rPr") && !part.contains("unknown"), "{part}");
+    assert!(part.contains(r#"<si><r><rPr><b/></rPr><t>bold</t></r><r><t>x</t></r></si>"#), "{part}");
+    assert!(!part.contains("unknown"), "{part}");
 }
 
 /// The count a warning made with `warning` reports, whatever it is, or 0 when there is none; the

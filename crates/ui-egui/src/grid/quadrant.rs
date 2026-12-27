@@ -1,13 +1,14 @@
 use super::active_row::paint_active_row;
 use super::cell_paint::{
-    Look, MergedArea, cell_job, cell_text_y, center_across_end, col32, display_text, galley_baseline_bounds, look, merged_edges, paint_border,
-    paint_cell_galley, paint_cf_icon, paint_worksheet_edge, painted_halign, rotated_text_pos, shrink_font, wrapped_cell_text_y,
+    CellJobSpec, Look, MergedArea, build_cell_job, cell_text_y, center_across_end, col32, display_text, galley_baseline_bounds, look, merged_edges,
+    paint_border, paint_cell_galley, paint_cf_icon, paint_worksheet_edge, painted_halign, rotated_text_pos, shared_border_line, shrink_font,
+    snap_1px, wrapped_cell_text_y,
 };
 use super::geo::Geo;
 use super::tables::{filter_button_rect, paint_filter_button};
 use super::{
-    CellRef, CfCache, CfLook, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, StrokeKind, Tokens, Underline, VAlign,
-    Value, Workbook, pos2, theme, vec2,
+    BorderLine, CellRef, CfCache, CfLook, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, RichRun, Sheet, Stroke, StrokeKind,
+    Tokens, Underline, VAlign, Value, Workbook, pos2, theme, vec2,
 };
 
 /// Mirror what the grid painted into `layer` (the shape indices in `range`) for a right-to-left
@@ -176,14 +177,15 @@ pub(crate) fn paint_quadrant(mut quadrant: QuadrantPaint<'_>) {
     let (c0, c1) = quadrant.cols;
     let range = RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1));
     let merges = visible_merges(&quadrant, range);
-    paint_gridlines(&quadrant);
     let cells = visible_cells(&quadrant);
     let looks = paint_backgrounds(&mut quadrant, &cells, &merges);
+    let borders = plan_borders(&mut quadrant, &looks, &merges);
+    paint_gridlines(&quadrant, &looks, &merges, &borders);
     let outside = outside_text_cells(&mut quadrant, &merges);
     // Over the fills and under the text and borders.
     paint_active_row(&quadrant, None);
     paint_cells(&mut quadrant, &looks, &outside, &merges);
-    paint_borders(&mut quadrant, &looks, &merges);
+    paint_borders(&mut quadrant, &looks, &borders);
     paint_sparklines(&quadrant, range);
     paint_filter_buttons(&quadrant, range);
 }
@@ -195,31 +197,194 @@ fn visible_merges(q: &QuadrantPaint<'_>, range: RangeRef) -> Vec<RangeRef> {
     q.sheet.merges.iter().filter(|m| m.intersects(&near)).copied().collect()
 }
 
-fn paint_gridlines(q: &QuadrantPaint<'_>) {
+/// Geometry-based key for one cell-border segment; adjacent cells' shared edge maps to one key
+/// so the chosen border is painted once.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeKey {
+    /// 0 horizontal, 1 vertical, 2 anything else (diagonal).
+    axis: u8,
+    line: i64,
+    start: i64,
+    end: i64,
+}
+
+fn quant(v: f32) -> i64 {
+    (f64::from(v) * 1000.0).round() as i64
+}
+
+fn edge_key([a, b]: [Pos2; 2]) -> EdgeKey {
+    if (a.y - b.y).abs() < 0.01 {
+        EdgeKey { axis: 0, line: quant(a.y), start: quant(a.x.min(b.x)), end: quant(a.x.max(b.x)) }
+    } else if (a.x - b.x).abs() < 0.01 {
+        EdgeKey { axis: 1, line: quant(a.x), start: quant(a.y.min(b.y)), end: quant(a.y.max(b.y)) }
+    } else {
+        EdgeKey { axis: 2, line: quant(a.y), start: quant(a.x), end: quant(b.x) }
+    }
+}
+
+#[derive(Default)]
+struct BorderPlan {
+    edges: std::collections::BTreeMap<EdgeKey, (BorderLine, [Pos2; 2])>,
+}
+
+impl BorderPlan {
+    fn add(&mut self, line: BorderLine, pts: [Pos2; 2], wb: &Workbook) {
+        if line.is_none() {
+            return;
+        }
+        let key = edge_key(pts);
+        match self.edges.get_mut(&key) {
+            Some((current, _)) => *current = shared_border_line(*current, line, wb),
+            None => {
+                self.edges.insert(key, (line, pts));
+            }
+        }
+    }
+    fn has(&self, pts: [Pos2; 2]) -> bool {
+        self.edges.contains_key(&edge_key(pts))
+    }
+}
+
+fn plan_borders(q: &mut QuadrantPaint<'_>, looks: &[(CellRef, Rect, Look, Option<CfLook>)], merges: &[RangeRef]) -> BorderPlan {
+    let wb = q.workbook;
+    let si = q.sheet_index;
+    let geo = q.geo;
+    let sh = q.sheet;
+    let (r0, r1) = q.rows;
+    let (c0, c1) = q.cols;
+    let cf = &mut *q.cf;
+    let mut plan = BorderPlan::default();
+    for (c, rect, lk, _) in looks {
+        let b = &lk.style.borders;
+        match merges.iter().find(|m| m.start == *c) {
+            // A merged area's outline lives on the cells along each of its edges (Excel writes the
+            // right edge on the last column's cells and the bottom edge on the last row's), so each
+            // edge is drawn cell by cell from the cell it belongs to.
+            Some(m) => {
+                for (line, pts) in merged_edges(wb, si, sh, geo, MergedArea { m: *m, rect: *rect, rows: (r0, r1), cols: (c0, c1) }, cf) {
+                    plan.add(line, pts, wb);
+                }
+            }
+            None => {
+                plan.add(b.top, [rect.left_top(), rect.right_top()], wb);
+                plan.add(b.bottom, [rect.left_bottom(), rect.right_bottom()], wb);
+                plan.add(b.left, [rect.left_top(), rect.left_bottom()], wb);
+                plan.add(b.right, [rect.right_top(), rect.right_bottom()], wb);
+            }
+        }
+    }
+    plan
+}
+
+fn paint_gridlines(q: &QuadrantPaint<'_>, looks: &[(CellRef, Rect, Look, Option<CfLook>)], merges: &[RangeRef], borders: &BorderPlan) {
     let p = q.painter;
     let geo = q.geo;
     let sh = q.sheet;
     let t = q.tokens;
     let (r0, r1) = q.rows;
     let (c0, c1) = q.cols;
-    // Gridlines.
-    if sh.show_gridlines {
-        let stroke = Stroke::new(1.0, t.gridline);
-        let top = geo.y(sh, r0);
-        let bottom = geo.y_end(sh, r1);
-        let left = geo.x(sh, c0);
-        let right = geo.x_end(sh, c1);
-        let xs = geo.shown_cols(c0, c1).map(|c| geo.x(sh, c)).chain([right]);
-        for x in xs {
-            let x = x.round() - 0.5;
-            p.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
-        }
-        let ys = geo.shown_rows(r0, r1).map(|r| geo.y(sh, r)).chain([bottom]);
-        for y in ys {
-            let y = y.round() - 0.5;
-            p.line_segment([pos2(left, y), pos2(right, y)], stroke);
-        }
+    // Gridlines: one physical pixel, snapped to the pixel centre, skipped over fills, cell
+    // borders and internal merged-cell edges.
+    if !sh.show_gridlines {
+        return;
     }
+    let ppp = p.ctx().pixels_per_point().max(0.01);
+    let px = 1.0 / ppp;
+    let stroke = Stroke::new(px, t.gridline);
+    let rows: Vec<u32> = geo.shown_rows(r0, r1).collect();
+    let cols: Vec<u32> = geo.shown_cols(c0, c1).collect();
+    let by_cell: std::collections::HashMap<CellRef, &Look> = looks.iter().map(|(c, _, lk, _)| (*c, lk)).collect();
+    let look_of = |c: CellRef| -> Option<&Look> {
+        if let Some(lk) = by_cell.get(&c) {
+            return Some(*lk);
+        }
+        let m = merges.iter().find(|m| m.contains(c))?;
+        by_cell.get(&m.start).copied()
+    };
+    let filled = |c: CellRef| look_of(c).is_some_and(|lk| lk.fill.is_some());
+    let same_merge = |a: CellRef, b: CellRef| merges.iter().any(|m| m.contains(a) && m.contains(b));
+
+    let vertical = |x: f32, left_col: Option<u32>, right_col: Option<u32>| {
+        let snapped = snap_1px(x, ppp);
+        let mut run: Option<(f32, f32)> = None;
+        let flush = |run: &mut Option<(f32, f32)>| {
+            if let Some((y0, y1)) = run.take() {
+                p.line_segment([pos2(snapped, y0), pos2(snapped, y1)], stroke);
+            }
+        };
+        for &r in &rows {
+            let y0 = geo.y(sh, r);
+            let y1 = geo.y_end(sh, r);
+            let left = left_col.map(|c| CellRef::new(r, c));
+            let right = right_col.map(|c| CellRef::new(r, c));
+            let mut skip = borders.has([pos2(x, y0), pos2(x, y1)]);
+            if let (Some(a), Some(b)) = (left, right)
+                && same_merge(a, b)
+            {
+                skip = true;
+            }
+            if left.is_some_and(filled) || right.is_some_and(filled) {
+                skip = true;
+            }
+            if skip {
+                flush(&mut run);
+            } else {
+                match &mut run {
+                    Some((_, end)) if (*end - y0).abs() < 0.5 => *end = y1,
+                    _ => {
+                        flush(&mut run);
+                        run = Some((y0, y1));
+                    }
+                }
+            }
+        }
+        flush(&mut run);
+    };
+    for &c in &cols {
+        vertical(geo.x(sh, c), c.checked_sub(1), Some(c));
+    }
+    vertical(geo.x_end(sh, c1), Some(c1), c1.checked_add(1));
+
+    let horizontal = |y: f32, above_row: Option<u32>, below_row: Option<u32>| {
+        let snapped = snap_1px(y, ppp);
+        let mut run: Option<(f32, f32)> = None;
+        let flush = |run: &mut Option<(f32, f32)>| {
+            if let Some((x0, x1)) = run.take() {
+                p.line_segment([pos2(x0, snapped), pos2(x1, snapped)], stroke);
+            }
+        };
+        for &c in &cols {
+            let x0 = geo.x(sh, c);
+            let x1 = geo.x_end(sh, c);
+            let above = above_row.map(|r| CellRef::new(r, c));
+            let below = below_row.map(|r| CellRef::new(r, c));
+            let mut skip = borders.has([pos2(x0, y), pos2(x1, y)]);
+            if let (Some(a), Some(b)) = (above, below)
+                && same_merge(a, b)
+            {
+                skip = true;
+            }
+            if above.is_some_and(filled) || below.is_some_and(filled) {
+                skip = true;
+            }
+            if skip {
+                flush(&mut run);
+            } else {
+                match &mut run {
+                    Some((_, end)) if (*end - x0).abs() < 0.5 => *end = x1,
+                    _ => {
+                        flush(&mut run);
+                        run = Some((x0, x1));
+                    }
+                }
+            }
+        }
+        flush(&mut run);
+    };
+    for &r in &rows {
+        horizontal(geo.y(sh, r), r.checked_sub(1), Some(r));
+    }
+    horizontal(geo.y_end(sh, r1), Some(r1), r1.checked_add(1));
 }
 
 fn visible_cells(q: &QuadrantPaint<'_>) -> Vec<CellRef> {
@@ -437,6 +602,28 @@ fn cell_text_font(q: &QuadrantPaint<'_>, c: CellRef, python: bool, v: &Value, lk
     }
 }
 
+/// The rich runs of a cell only while it still displays its plain text unchanged.
+fn shown_rich_runs<'a>(
+    sh: &'a Sheet,
+    c: CellRef,
+    v: &Value,
+    text: &str,
+    ncolor: Option<Color32>,
+    fill_char: Option<(char, usize)>,
+) -> Option<&'a [RichRun]> {
+    if sh.show_formulas || ncolor.is_some() || fill_char.is_some() {
+        return None;
+    }
+    match v {
+        Value::Text(t) if t.as_ref() == text => sh.rich_runs(c),
+        _ => None,
+    }
+}
+
+fn runs_for_line<'a>(shown: Option<&'a [RichRun]>, line: &str, text: &str) -> Option<&'a [RichRun]> {
+    if line == text { shown } else { None }
+}
+
 fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLook>), merges: &[RangeRef]) {
     let (cell, rect, lk, cfl) = painted;
     let c = *cell;
@@ -474,12 +661,13 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     let text_rect = Rect::from_min_max(text_min, pos2((rect.right() - filter_space).max(text_min.x), rect.bottom()));
     let rect = &text_rect;
     let st = &lk.style;
-    let size = st.font.size * 96.0 / 72.0 * z;
+    let ppp = p.ctx().pixels_per_point();
+    let px_per_pt = 96.0 / 72.0 * z;
+    let size = st.font.size * px_per_pt;
     let font = cell_text_font(q, c, python, &v, lk, size);
     let slant = st.font.italic && crate::fonts::is_slanted(&st.font.name, st.font.bold);
     let embolden = st.font.bold && crate::fonts::is_emboldened(&st.font.name, st.font.italic);
     // How far the second impression of imitated bold sits from the first, by the size painted.
-    let ppp = p.ctx().pixels_per_point();
     let bold_dx = |size: f32| if embolden { (size / 36.0).max(1.0 / ppp) } else { 0.0 };
     // Digits fit by the cell's own font and size, not the default 11pt (9pt marks in narrow columns).
     let char_w = p.layout_no_wrap("0".to_string(), font.clone(), Color32::PLACEHOLDER).size().x.max(1.0);
@@ -493,6 +681,8 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
         return;
     }
     let color = ncolor.unwrap_or(lk.text_color);
+    // Rich-text runs apply only when the cell still displays its plain text unchanged.
+    let shown_rich = shown_rich_runs(sh, c, &v, &text, ncolor, fill_char);
     let direction = crate::text_direction::cell_direction(st.align.reading_order, &text);
     let halign = match st.align.h {
         HAlign::General => match v {
@@ -511,14 +701,29 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     // Rotated text wraps along its own direction (below), not across the column width.
     if !rotated && can_wrap && (st.align.wrap || st.align.h == HAlign::Justify) {
         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
-        let mut job = cell_job(p.ctx(), text.clone(), font.clone(), color, wrap_w, slant);
-        job.direction = direction;
-        job.halign_min_is_start = false;
-        job.halign = match painted_halign(halign, geo.rtl) {
-            HAlign::Center | HAlign::CenterAcross => egui::Align::Center,
-            HAlign::Right => egui::Align::RIGHT,
-            _ => egui::Align::LEFT,
-        };
+        let job = build_cell_job(
+            p,
+            CellJobSpec {
+                text: &text,
+                runs: shown_rich,
+                scale: 1.0,
+                style: st,
+                base_color: lk.text_color,
+                ink_color: color,
+                font: &font,
+                wrap: wrap_w,
+                slant,
+                direction,
+                halign: Some(match painted_halign(halign, geo.rtl) {
+                    HAlign::Center | HAlign::CenterAcross => egui::Align::Center,
+                    HAlign::Right => egui::Align::RIGHT,
+                    _ => egui::Align::LEFT,
+                }),
+                px_per_pt,
+                ppp,
+                wb,
+            },
+        );
         let galley = p.layout_job(job);
         let x = match halign {
             HAlign::Center | HAlign::CenterAcross => rect.center().x - galley.rect.center().x,
@@ -543,14 +748,32 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
         .then(|| shrink_font(p, &first_line, &font, avail_w - 2.0 * pad - indent))
         .flatten();
     let shrunk = small.is_some();
+    let shrink_scale = small.as_ref().map(|f| f.size / size.max(0.01)).unwrap_or(1.0);
     let font = small.unwrap_or(font);
-    let layout = |text: String| {
-        let mut job = cell_job(p.ctx(), text, font.clone(), color, f32::INFINITY, slant);
-        job.direction = direction;
-        job.halign_min_is_start = false;
-        p.layout_job(job)
+    let rich_first = runs_for_line(shown_rich, &first_line, &text);
+    let layout = |text: &str, runs: Option<&[RichRun]>| {
+        p.layout_job(build_cell_job(
+            p,
+            CellJobSpec {
+                text,
+                runs,
+                scale: shrink_scale,
+                style: st,
+                base_color: lk.text_color,
+                ink_color: color,
+                font: &font,
+                wrap: f32::INFINITY,
+                slant,
+                direction,
+                halign: None,
+                px_per_pt,
+                ppp,
+                wb,
+            },
+        ))
     };
-    let mut galley = layout(first_line.clone());
+    let mut rich_used = rich_first.is_some();
+    let mut galley = layout(&first_line, rich_first);
     let mut w = galley.size().x;
     // Wrapped upright numbers fit along the cell's height. Repeat fills keep their column span.
     let number_avail = fill_char.map_or(fit_span, |_| avail_w) - 2.0 * pad;
@@ -559,7 +782,9 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
         // Measured on `#` itself: it is wider than `0` in some fonts, and #### must fit its cell.
         let hash_w = p.layout_no_wrap("#".to_string(), font.clone(), color).size().x.max(1.0);
         let n = (number_avail / hash_w).floor().max(1.0) as usize;
-        galley = layout("#".repeat(n));
+        let shown = "#".repeat(n);
+        rich_used = false;
+        galley = layout(&shown, None);
         w = galley.size().x;
     }
     // Repeat fill (`*` in number formats) / Fill alignment. A number already shown as #### keeps
@@ -576,7 +801,8 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
         if first_line.is_char_boundary(pos) {
             s.insert_str(pos, &ch.to_string().repeat(n));
         }
-        galley = layout(s);
+        galley = layout(&s, None);
+        rich_used = false;
         w = galley.size().x;
     }
     // Center Across Selection: the text is centred over this cell and the empty cells to its right that also use it.
@@ -639,13 +865,32 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     let text_height = text_bottom - text_top;
     let y = cell_text_y(st.align.v, *rect, text_height, z) - text_top;
     let cp = p.with_clip_rect(clip.intersect(p.clip_rect()));
+    let mut final_rich = rich_used;
     if rotated {
         let angle = -(st.align.rotation as f32).to_radians();
         // Upright (±90°) wrapped text wraps to the row height: lines then stack across the column.
         let galley = if can_wrap && st.align.wrap && st.align.rotation.abs() == 90 {
-            let mut job = cell_job(p.ctx(), text.clone(), font.clone(), color, (rect.height() - 2.0 * pad).max(4.0), slant);
-            job.direction = direction;
-            p.layout_job(job)
+            final_rich = shown_rich.is_some();
+            let wrap_h = (rect.height() - 2.0 * pad).max(4.0);
+            p.layout_job(build_cell_job(
+                p,
+                CellJobSpec {
+                    text: &text,
+                    runs: shown_rich,
+                    scale: 1.0,
+                    style: st,
+                    base_color: lk.text_color,
+                    ink_color: color,
+                    font: &font,
+                    wrap: wrap_h,
+                    slant,
+                    direction,
+                    halign: None,
+                    px_per_pt,
+                    ppp,
+                    wb,
+                },
+            ))
         } else {
             galley.clone()
         };
@@ -655,10 +900,17 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
         let text_x = unwrapped_cell_text_x(x, &galley, geo.rtl);
         q.label_hit.paint(c, &cp, || paint_cell_galley(&cp, pos2(text_x, y), galley, color, bold_dx(font.size)));
     }
-    paint_text_decorations(
-        &cp,
-        TextDecoration { x, y: y + text_top, width: w, height: text_height, color, underline: st.font.underline, strike: st.font.strike },
-    );
+    let decoration =
+        TextDecoration { x, y: y + text_top, width: w, height: text_height, color, underline: st.font.underline, strike: st.font.strike };
+    paint_text_decorations_unless_rich(&cp, decoration, final_rich);
+}
+
+/// Decorations for plain cells; rich-text runs carry their own underline and strikethrough in
+/// each `TextFormat`, so drawing them over the whole cell would double or widen them.
+fn paint_text_decorations_unless_rich(p: &Painter, decoration: TextDecoration, rich: bool) {
+    if !rich {
+        paint_text_decorations(p, decoration);
+    }
 }
 
 /// Cancel the RTL paint pass's ink offset so it reflects the logical alignment box.
@@ -714,40 +966,19 @@ fn paint_text_decorations(p: &Painter, decoration: TextDecoration) {
     }
 }
 
-fn paint_borders(q: &mut QuadrantPaint<'_>, looks: &[(CellRef, Rect, Look, Option<CfLook>)], merges: &[RangeRef]) {
+fn paint_borders(q: &mut QuadrantPaint<'_>, looks: &[(CellRef, Rect, Look, Option<CfLook>)], plan: &BorderPlan) {
     let p = q.painter;
-    let geo = q.geo;
     let wb = q.workbook;
-    let si = q.sheet_index;
     let sh = q.sheet;
-    let cf = &mut *q.cf;
     let t = q.tokens;
-    let z = geo.z;
-    let (r0, r1) = q.rows;
-    let (c0, c1) = q.cols;
-    // Borders (over fills and text).
+    let z = q.geo.z;
+    // Borders (over fills and text): each shared edge is in the plan once, with the winning line.
+    for (line, pts) in plan.edges.values() {
+        let col = col32(line.color, wb, Color32::BLACK);
+        paint_worksheet_edge(p, *pts, line.style, col);
+    }
     for (c, rect, lk, _) in looks {
         let b = &lk.style.borders;
-        let merge = merges.iter().find(|m| m.start == *c);
-        let edges = match merge {
-            // A merged area's outline lives on the cells along each of its edges (Excel writes the
-            // right edge on the last column's cells and the bottom edge on the last row's), so each
-            // edge is drawn cell by cell from the cell it belongs to.
-            Some(m) => merged_edges(wb, si, sh, geo, MergedArea { m: *m, rect: *rect, rows: (r0, r1), cols: (c0, c1) }, cf),
-            None => vec![
-                (b.top, [rect.left_top(), rect.right_top()]),
-                (b.bottom, [rect.left_bottom(), rect.right_bottom()]),
-                (b.left, [rect.left_top(), rect.left_bottom()]),
-                (b.right, [rect.right_top(), rect.right_bottom()]),
-            ],
-        };
-        for (line, pts) in edges {
-            if line.is_none() {
-                continue;
-            }
-            let col = col32(line.color, wb, Color32::BLACK);
-            paint_worksheet_edge(p, pts, line.style, col);
-        }
         if !b.diag_down.is_none() {
             paint_border(p, [rect.left_top(), rect.right_bottom()], b.diag_down.style, col32(b.diag_down.color, wb, Color32::BLACK));
         }

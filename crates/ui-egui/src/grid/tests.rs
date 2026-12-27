@@ -526,6 +526,178 @@ fn grid_frame(app: &mut crate::SheetApp) {
 /// frames are rebuilt after every change of the sheet, whichever way it is changed, and match
 /// what a fresh build gives.
 #[test]
+fn shared_border_priority_and_1px_snapping_follow_excel() {
+    use super::cell_paint::{border_priority, physical_pixel, shared_border_line, snap_1px};
+    use gridcraft_engine::model::{BorderLine, BorderStyle, Color, Workbook};
+    let wb = Workbook::new();
+    let line = |style, color| BorderLine { style, color };
+    let black = Color::Rgb(0x000000);
+    assert!(border_priority(BorderStyle::Double) > border_priority(BorderStyle::Thick));
+    assert!(border_priority(BorderStyle::Thick) > border_priority(BorderStyle::Medium));
+    assert!(border_priority(BorderStyle::Medium) > border_priority(BorderStyle::Dashed));
+    assert!(border_priority(BorderStyle::Dashed) > border_priority(BorderStyle::Hair));
+    assert!(border_priority(BorderStyle::Hair) > border_priority(BorderStyle::Thin));
+    assert!(border_priority(BorderStyle::Thin) > border_priority(BorderStyle::None));
+
+    let thin = line(BorderStyle::Thin, black);
+    let medium = line(BorderStyle::Medium, black);
+    let thick = line(BorderStyle::Thick, black);
+    let double = line(BorderStyle::Double, black);
+    assert_eq!(shared_border_line(thin, medium, &wb).style, BorderStyle::Medium);
+    assert_eq!(shared_border_line(medium, thin, &wb).style, BorderStyle::Medium);
+    assert_eq!(shared_border_line(medium, thick, &wb).style, BorderStyle::Thick);
+    assert_eq!(shared_border_line(thick, medium, &wb).style, BorderStyle::Thick);
+    assert_eq!(shared_border_line(thick, double, &wb).style, BorderStyle::Double);
+    // Same priority: the darker resolved colour wins, in either order.
+    let red = line(BorderStyle::Thin, Color::Rgb(0xC81E1E));
+    let dark = line(BorderStyle::Thin, Color::Rgb(0x202020));
+    assert_eq!(shared_border_line(red, dark, &wb).color, Color::Rgb(0x202020));
+    assert_eq!(shared_border_line(dark, red, &wb).color, Color::Rgb(0x202020));
+
+    for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+        assert!((physical_pixel(ppp) * ppp - 1.0).abs() < 1e-6);
+        for coord in [10.0_f32, 10.2, 10.49, 10.9, 37.33] {
+            let snapped = snap_1px(coord, ppp);
+            let n = (coord * ppp).floor();
+            assert!((snapped - (n + 0.5) / ppp).abs() < 1e-5, "{coord} at {ppp}");
+        }
+    }
+}
+
+#[test]
+fn crisp_gridline_and_sheet_ink_tokens_match_the_spec() {
+    use crate::theme::{SHEET_TEXT, Tokens, contrast};
+    let t = Tokens::light();
+    assert_eq!(t.gridline, Color32::from_rgb(0xD4, 0xD4, 0xD4));
+    assert_eq!(t.cell_text, SHEET_TEXT);
+    assert!(contrast(t.cell_text, Color32::WHITE) > 15.0, "charcoal ink keeps >15:1 contrast");
+}
+
+#[test]
+fn shared_cell_borders_paint_once_at_the_winning_width() {
+    use super::cell_paint::shared_border_line; // ensure helper module is linked
+    use gridcraft_engine::model::{BorderLine, BorderStyle, Color, StyleId};
+    let mut session = gridcraft_engine::Session::new();
+    session.new_workbook();
+    let mut app = crate::SheetApp::new(session, Default::default());
+    app.run("range.setValues", json!({"range": "A1:E2", "values": [[1,2,3,4,5],[6,7,8,9,10]]})).unwrap();
+    let doc = app.session.active_mut().unwrap();
+    let wb = std::sync::Arc::make_mut(&mut doc.wb);
+    let red = BorderLine { style: BorderStyle::Thin, color: Color::Rgb(0xC81E1E) };
+    let blue = BorderLine { style: BorderStyle::Thick, color: Color::Rgb(0x1E4EC8) };
+    let green = BorderLine { style: BorderStyle::Thin, color: Color::Rgb(0x1E9E4C) };
+    let style = |wb: &mut gridcraft_engine::model::Workbook, f: &dyn Fn(&mut gridcraft_engine::model::Borders)| {
+        wb.styles.derive(StyleId::DEFAULT, |s| f(&mut s.borders))
+    };
+    // A1 bottom + A2 top both thin red: one shared horizontal line.
+    let a_bottom = style(wb, &|b| b.bottom = red);
+    let a_top = style(wb, &|b| b.top = red);
+    // B1 bottom thin red, B2 top thick blue: only the thick blue line wins.
+    let b_bottom = style(wb, &|b| b.bottom = red);
+    let b_top = style(wb, &|b| b.top = blue);
+    // C1 right + D1 left both thin green: one shared vertical line.
+    let c_right = style(wb, &|b| b.right = green);
+    let d_left = style(wb, &|b| b.left = green);
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_style(CellRef::new(0, 0), a_bottom);
+    sh.set_style(CellRef::new(1, 0), a_top);
+    sh.set_style(CellRef::new(0, 1), b_bottom);
+    sh.set_style(CellRef::new(1, 1), b_top);
+    sh.set_style(CellRef::new(0, 2), c_right);
+    sh.set_style(CellRef::new(0, 3), d_left);
+    let _ = shared_border_line(red, blue, wb);
+
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 500.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| super::show(&mut app, ui));
+    out.textures_delta.clear();
+    let ppp = out.pixels_per_point;
+    let segments = |rgb: Color32| -> Vec<(f32, [egui::Pos2; 2])> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == rgb => Some((stroke.width, *points)),
+                _ => None,
+            })
+            .collect()
+    };
+    let red_segs = segments(Color32::from_rgb(0xC8, 0x1E, 0x1E));
+    assert_eq!(red_segs.len(), 1, "A1/A2 shared bottom+top border paints once: {red_segs:?}");
+    assert!((red_segs[0].0 - 1.0 / ppp).abs() < 1e-4, "thin is 1 physical pixel");
+    assert!((red_segs[0].1[0].y - red_segs[0].1[1].y).abs() < 0.01, "horizontal shared edge");
+    let blue_segs = segments(Color32::from_rgb(0x1E, 0x4E, 0xC8));
+    assert_eq!(blue_segs.len(), 1, "B1/B2 shared edge paints only the winning thick border: {blue_segs:?}");
+    assert!((blue_segs[0].0 - 3.0 / ppp).abs() < 1e-4, "thick is 3 physical pixels");
+    let green_segs = segments(Color32::from_rgb(0x1E, 0x9E, 0x4C));
+    assert_eq!(green_segs.len(), 1, "C1/D1 shared left+right border paints once: {green_segs:?}");
+    assert!((green_segs[0].1[0].x - green_segs[0].1[1].x).abs() < 0.01, "vertical shared edge");
+}
+
+#[test]
+fn rich_text_cell_renders_underline_only_on_its_runs() {
+    use crate::theme::SHEET_TEXT;
+    let mut session = gridcraft_engine::Session::new();
+    session.new_workbook();
+    let mut app = crate::SheetApp::new(session, Default::default());
+    let text = "ผู้ใช้รถ นายรัฐพล เอนกหิรัญ ยี่ห้อรถ HONDA ประจำเดือน พฤศจิกายน 2569";
+    let run_text = |needle: &str| {
+        let start = text.find(needle).expect("substring");
+        (start, start + needle.len())
+    };
+    let (n0, n1) = run_text("นายรัฐพล เอนกหิรัญ");
+    let (h0, h1) = run_text("HONDA");
+    let (p0, p1) = run_text("พฤศจิกายน 2569");
+    let underline = Some(gridcraft_engine::model::RunFont { underline: Some(gridcraft_engine::model::Underline::Single), ..Default::default() });
+    let runs: Vec<gridcraft_engine::model::RichRun> = [
+        (0, n0, None),
+        (n0, n1, underline.clone()),
+        (n1, h0, None),
+        (h0, h1, underline.clone()),
+        (h1, p0, None),
+        (p0, p1, underline),
+        (p1, text.len(), None),
+    ]
+    .into_iter()
+    .filter(|(a, b, _)| a < b)
+    .map(|(a, b, f)| gridcraft_engine::model::RichRun::new(a, b, f))
+    .collect();
+    {
+        let d = app.session.active_mut().unwrap();
+        let sheet = std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap();
+        sheet.set_value(CellRef::new(0, 0), gridcraft_engine::core::Value::text(text));
+        sheet.set_rich_runs(CellRef::new(0, 0), Some(std::sync::Arc::new(runs.clone())));
+    }
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 500.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| super::show(&mut app, ui));
+    out.textures_delta.clear();
+    let painted = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == text => Some(t.clone()),
+        _ => None,
+    });
+    let painted = painted.expect("rich cell text is painted");
+    let job = &painted.galley.job;
+    let mut underlined: Vec<&str> = Vec::new();
+    let mut plain = 0usize;
+    for section in &job.sections {
+        let slice = &text[section.byte_range.start.0..section.byte_range.end.0];
+        if section.format.underline != egui::Stroke::NONE {
+            assert!(section.format.underline.width >= 0.8, "underline is at least 0.8 pt");
+            underlined.push(slice);
+        } else {
+            plain += slice.len();
+        }
+    }
+    assert_eq!(underlined, ["นายรัฐพล เอนกหิรัญ", "HONDA", "พฤศจิกายน 2569"]);
+    assert_eq!(plain, text.len() - underlined.iter().map(|s| s.len()).sum::<usize>());
+    assert_eq!(job.sections[0].format.color, SHEET_TEXT, "unformatted run inherits charcoal sheet ink");
+    // The painted galley covers the whole Thai + Latin text in one cell.
+    assert!(painted.galley.size().x > 0.0);
+}
+
+#[test]
 fn kept_sheet_geometry_and_cf_statistics_follow_every_change() {
     use gridcraft_engine::cf::CfCache;
     use gridcraft_engine::core::CellRef;

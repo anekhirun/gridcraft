@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use gridcraft_model::style::{DxfStated, Protection};
 use gridcraft_model::{
-    Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, Style, Underline, VAlign, VertAlign,
-    Workbook,
+    Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, RichRun, RunFont, Style, Underline,
+    VAlign, VertAlign, Workbook,
 };
 
 use crate::tables::{INDEXED, builtin_format, builtin_id};
@@ -63,6 +63,104 @@ const MAX_FONT_FAMILY: u8 = 14;
 
 pub fn read_font(e: &El, palette: &[u32]) -> Font {
     model_font(&craft_xlsx::Font::read(&crate::chart::to_craft_el(e)), palette)
+}
+
+/// One rich-text run's `<rPr>` as the model's optional font overrides.
+pub(crate) fn run_font_from_craft(f: &craft_xlsx::Font, palette: &[u32]) -> RunFont {
+    let color = f.color.map(|c| match (c.source, c.tint) {
+        (craft_xlsx::ColorSource::Auto, _) => Color::Auto,
+        (craft_xlsx::ColorSource::Rgb(v), _) => Color::Rgb(v & 0xFF_FFFF),
+        (craft_xlsx::ColorSource::Theme(t), tint) if t <= 11 => Color::Theme(t as u8, (tint * 1000.0).round().clamp(-1000.0, 1000.0) as i16),
+        (craft_xlsx::ColorSource::Indexed(i), _) => palette.get(i as usize).copied().map(Color::Rgb).unwrap_or(Color::Auto),
+        _ => Color::Auto,
+    });
+    RunFont {
+        bold: f.bold,
+        italic: f.italic,
+        underline: f.underline.map(|u| match u {
+            craft_xlsx::Underline::Single => Underline::Single,
+            craft_xlsx::Underline::Double => Underline::Double,
+            craft_xlsx::Underline::SingleAccounting => Underline::SingleAccounting,
+            craft_xlsx::Underline::DoubleAccounting => Underline::DoubleAccounting,
+            craft_xlsx::Underline::None => Underline::None,
+        }),
+        strikethrough: f.strike,
+        color,
+        size: f.size.map(|s| s.clamp(1.0, 409.0) as f32),
+        family: f.name.as_ref().map(|n| n.chars().take(MAX_FONT_NAME_CHARS).collect()),
+        vert_align: f.vert_align.map(|v| match v {
+            craft_xlsx::Script::Superscript => VertAlign::Superscript,
+            craft_xlsx::Script::Subscript => VertAlign::Subscript,
+            craft_xlsx::Script::Baseline => VertAlign::Baseline,
+        }),
+    }
+}
+
+/// The `craft_xlsx::Font` a model run font writes/carries.
+pub(crate) fn craft_font_from_run(f: &RunFont) -> craft_xlsx::Font {
+    craft_xlsx::Font {
+        name: f.family.clone(),
+        size: f.size.map(f64::from),
+        bold: f.bold,
+        italic: f.italic,
+        strike: f.strikethrough,
+        underline: f.underline.map(|u| match u {
+            Underline::Single => craft_xlsx::Underline::Single,
+            Underline::Double => craft_xlsx::Underline::Double,
+            Underline::SingleAccounting => craft_xlsx::Underline::SingleAccounting,
+            Underline::DoubleAccounting => craft_xlsx::Underline::DoubleAccounting,
+            Underline::None => craft_xlsx::Underline::None,
+        }),
+        vert_align: f.vert_align.map(|v| match v {
+            VertAlign::Superscript => craft_xlsx::Script::Superscript,
+            VertAlign::Subscript => craft_xlsx::Script::Subscript,
+            VertAlign::Baseline => craft_xlsx::Script::Baseline,
+        }),
+        color: f.color.map(|c| match c {
+            Color::Auto => craft_xlsx::Color { source: craft_xlsx::ColorSource::Auto, tint: 0.0 },
+            Color::Rgb(v) => craft_xlsx::Color { source: craft_xlsx::ColorSource::Rgb(0xFF00_0000 | (v & 0xFF_FFFF)), tint: 0.0 },
+            Color::Theme(i, tint) => craft_xlsx::Color { source: craft_xlsx::ColorSource::Theme(u32::from(i)), tint: f64::from(tint) / 1000.0 },
+        }),
+        ..craft_xlsx::Font::default()
+    }
+}
+
+/// Model runs from a parsed inline string item, when it carries formatted runs.
+pub(crate) fn runs_from_craft_item(item: &craft_xlsx::StringItem, palette: &[u32]) -> Option<std::sync::Arc<Vec<RichRun>>> {
+    if !item.runs.iter().any(|run| run.font.is_some()) {
+        return None;
+    }
+    let mut plain = String::new();
+    let mut runs = Vec::new();
+    for run in &item.runs {
+        let start = plain.len();
+        plain.push_str(&run.text);
+        let end = plain.len();
+        if end > start {
+            runs.push(RichRun::new(start, end, run.font.as_ref().map(|f| run_font_from_craft(f, palette))));
+        }
+    }
+    (plain == item.text.as_ref() && !runs.is_empty()).then(|| std::sync::Arc::new(runs))
+}
+
+/// Model runs as `craft_xlsx::TextRun`s for the streamed worksheet reader's inline strings.
+pub(crate) fn craft_runs_from_model(text: &str, runs: &[RichRun]) -> Vec<craft_xlsx::TextRun> {
+    if runs.is_empty() || !gridcraft_model::valid_rich_runs(text, runs) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for run in runs {
+        if run.start_byte > pos {
+            out.push(craft_xlsx::TextRun { text: text[pos..run.start_byte].to_string(), font: None });
+        }
+        out.push(craft_xlsx::TextRun { text: text[run.start_byte..run.end_byte].to_string(), font: run.font.as_ref().map(craft_font_from_run) });
+        pos = run.end_byte;
+    }
+    if pos < text.len() {
+        out.push(craft_xlsx::TextRun { text: text[pos..].to_string(), font: None });
+    }
+    out
 }
 
 /// The format reader owns SpreadsheetML spelling and presence; the app owns its font limits,
