@@ -306,26 +306,40 @@ pub fn file_function_name(name: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- units
 
-/// Column width as stored in a file (characters including padding) → model width (px).
+/// Column width as stored in a file (characters including padding) → model width (px), using the
+/// default Calibri 11 digit width. Callers with a workbook's Normal font use
+/// [`col_width_to_px_with_digit`].
 pub fn col_width_to_px(w: f64) -> f32 {
+    col_width_to_px_with_digit(w, gridcraft_model::DEFAULT_DIGIT_WIDTH)
+}
+
+/// Column width as stored in a file (characters of `digit` px, including padding) → model width (px).
+pub fn col_width_to_px_with_digit(w: f64, digit: f64) -> f32 {
     if !w.is_finite() || w <= 0.0 {
         return 0.0;
     }
+    let digit = if digit.is_finite() && digit >= 1.0 { digit } else { gridcraft_model::DEFAULT_DIGIT_WIDTH };
     let w = w.min(255.0);
-    (((256.0 * w + (128.0f64 / 7.0).trunc()) / 256.0) * 7.0).trunc() as f32
+    (((256.0 * w + (128.0 / digit).trunc()) / 256.0) * digit).trunc() as f32
 }
 
-/// Model width (px) → stored column width.
+/// Model width (px) → stored column width in characters of the default 7 px digit.
 pub fn px_to_col_width(px: f32) -> f64 {
-    let px = (px.max(0.0) as f64).round().min(1790.0);
-    let back = |w: f64| col_width_to_px(w) as f64;
-    let chars = if px > 12.0 { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 } else { px / 12.0 };
-    let w = ((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0;
+    px_to_col_width_with_digit(px, gridcraft_model::DEFAULT_DIGIT_WIDTH)
+}
+
+/// Model width (px) → stored column width in characters of `digit` px.
+pub fn px_to_col_width_with_digit(px: f32, digit: f64) -> f64 {
+    let digit = if digit.is_finite() && digit >= 1.0 { digit } else { gridcraft_model::DEFAULT_DIGIT_WIDTH };
+    let px = (px.max(0.0) as f64).round().min(gridcraft_model::max_col_width(digit));
+    let back = |w: f64| col_width_to_px_with_digit(w, digit) as f64;
+    let chars = if px > digit + 5.0 { ((px - 5.0) / digit * 100.0 + 0.5).trunc() / 100.0 } else { px / (digit + 5.0) };
+    let w = ((chars * digit + 5.0) / digit * 256.0).trunc() / 256.0;
     if back(w) == px {
         return w;
     }
     // Smallest stored width that reads back as `px`.
-    let s = (px * 256.0 / 7.0 - 18.0).ceil().max(0.0);
+    let s = (px * 256.0 / digit - (128.0 / digit).trunc()).ceil().max(0.0);
     s / 256.0
 }
 
@@ -364,9 +378,18 @@ mod tests {
     fn widths() {
         assert_eq!(col_width_to_px(9.140625), 64.0);
         assert_eq!(px_to_col_width(64.0), 9.140625);
-        for px in 0..400 {
-            assert_eq!(col_width_to_px(px_to_col_width(px as f32)), px as f32, "px {px}");
+        // Wider and narrower Normal fonts use the same conversion with their own digit width.
+        assert_eq!(col_width_to_px_with_digit(10.5, 8.0), 84.0);
+        assert_eq!(col_width_to_px_with_digit(10.5, 6.0), 63.0);
+        assert_eq!(gridcraft_model::base_col_width(8.0, 8.0), 72.0);
+        for digit in [6.0, 7.0, 8.0, 9.0, 12.0] {
+            for px in 0..400 {
+                assert_eq!(col_width_to_px_with_digit(px_to_col_width_with_digit(px as f32, digit), digit), px as f32, "px {px} digit {digit}");
+            }
         }
+        assert_eq!(col_width_to_px(f64::NAN), 0.0);
+        assert_eq!(col_width_to_px(1e300), col_width_to_px(255.0));
+        assert!(px_to_col_width(f32::INFINITY).is_finite());
         assert_eq!(pt_to_px(15.0), 20.0);
         assert_eq!(px_to_pt(20.0), 15.0);
     }

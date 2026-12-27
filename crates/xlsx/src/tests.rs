@@ -11,6 +11,7 @@ mod chart_pivot_depth;
 mod chart_read_tests;
 mod chart_ref_offsets;
 mod chart_style_roundtrip;
+mod col_width_font;
 mod controls_tests;
 mod csv_tests;
 mod db_queries_tests;

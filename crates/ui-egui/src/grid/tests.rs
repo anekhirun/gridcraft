@@ -228,6 +228,71 @@ fn german_context_menus_have_no_two_items_alike() {
 }
 
 #[test]
+fn shrink_to_fit_scales_text_to_fit_inside_the_cell() {
+    use super::cell_paint::shrink_font;
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        let p = ui.painter();
+        let font = FontId::proportional(14.67);
+        let room = 64.0;
+        for text in ["Executive Producer", "123,456,789,012"] {
+            let natural = p.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
+            assert!(natural > room, "{text:?} must be wider than the cell to exercise shrink");
+            let small = shrink_font(p, text, &font, room).expect("too-wide text shrinks");
+            assert!(small.size < font.size, "{text:?}: shrunk font is smaller");
+            assert!(small.size >= 4.5, "{text:?}: never below the readable minimum");
+            let galley = p.layout_no_wrap(text.to_string(), small.clone(), Color32::BLACK);
+            assert!(galley.size().x <= room, "{text:?}: {} fits in {room}", galley.size().x);
+        }
+        assert!(shrink_font(p, "short", &font, room).is_none());
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+fn shrink_to_fit_cell_galley_shrinks_and_never_shows_hashes() {
+    let mut session = gridcraft_engine::Session::new();
+    session.new_workbook();
+    session.execute("cell.set", json!({"cell": "A1", "input": "Executive Producer"})).unwrap();
+    session.execute("home.formatCells", json!({"range": "A1", "style": {"align": {"shrink": true}}})).unwrap();
+    session.execute("cell.set", json!({"cell": "A2", "input": "123456789012"})).unwrap();
+    session.execute("home.formatCells", json!({"range": "A2", "style": {"num_fmt": "#,##0", "align": {"shrink": true}}})).unwrap();
+    session.execute("cell.set", json!({"cell": "A3", "input": "Control Producer"})).unwrap();
+    session.execute("selection.set", json!({"range": "H20"})).unwrap();
+    let mut app = crate::SheetApp::new(session, Default::default());
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+    let mut last = None;
+    for _ in 0..4 {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.logic(ui.ctx());
+            super::show(&mut app, ui);
+        });
+        out.textures_delta.clear();
+        last = Some(out);
+    }
+    let out = last.expect("a rendered frame");
+    let text = |wanted: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == wanted => {
+                let size = t.galley.job.sections.first()?.format.font_id.size;
+                Some((size, t.galley.size().x))
+            }
+            _ => None,
+        })
+    };
+    let (normal, control_w) = text("Control Producer").expect("control cell is painted");
+    let (shrink_size, shrink_w) = text("Executive Producer").expect("shrunk text is painted");
+    assert!(shrink_size < normal, "text font shrinks ({shrink_size} < {normal})");
+    assert!(control_w > 64.0, "control text is wider than the default 64 px column");
+    assert!(shrink_w <= 59.0, "shrunk text fits inside the cell's padded width ({shrink_w} px)");
+    let (number_size, number_w) = text("123,456,789,012").expect("shrunk number is painted");
+    assert!(number_size < normal && number_w <= 59.0, "the number shrinks to fit");
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.starts_with("##"))));
+}
+
+#[test]
 fn galley_baseline_bounds_preserves_empty_edge_rows() {
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(Default::default(), |_| {});

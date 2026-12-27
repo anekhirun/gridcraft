@@ -28,6 +28,9 @@ pub struct Ctx<'a> {
     pub phonetics: Vec<PhoneticString>,
     /// Cell format index → model style.
     pub xf_map: Vec<StyleId>,
+    /// Maximum digit width (px at 96 dpi) of `fonts[0]` (the Normal font): the unit column widths
+    /// are counted in (ECMA-376 §18.3.1.13).
+    pub digit_width: f64,
     pub dxfs: Vec<Style>,
     pub palette: Vec<u32>,
     pub(crate) shape_outline_theme: Option<crate::drawing::OutlineTheme>,
@@ -360,7 +363,11 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
     if let Some(r) = find_rel(wb_rels, "styles").cloned() {
         let part = cx.pkg.read_xml_with_source(&r.target);
         if let Some((x, bytes)) = cx.optional_part(&r.target, part)? {
-            let StylesIn { xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
+            let StylesIn { xfs, dxfs, palette, named, num_fmts, first_font } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
+            let normal_font = first_font.as_ref().or_else(|| xfs.first().map(|s| &s.font));
+            if let Some(f) = normal_font {
+                cx.digit_width = gridcraft_model::max_digit_width(&f.name, f.size);
+            }
             if x.child("tableStyles").and_then(|styles| styles.child("tableStyle")).is_some() {
                 match crate::table_styles::read(&bytes, &palette) {
                     Ok(styles) => wb.preserved_table_styles = styles.map(Arc::new),
@@ -618,6 +625,7 @@ pub(crate) fn read_xlsx_mode<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, 
         long_strings: Default::default(),
         phonetics: vec![],
         xf_map: vec![],
+        digit_width: gridcraft_model::DEFAULT_DIGIT_WIDTH,
         dxfs: vec![],
         palette: crate::tables::INDEXED.to_vec(),
         shape_outline_theme: None,

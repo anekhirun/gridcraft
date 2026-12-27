@@ -343,6 +343,48 @@ fn yes() -> bool {
 /// Default width of a column and height of a row (pixels at 96 dpi) for the default font.
 pub const DEFAULT_COL_WIDTH: f32 = 64.0;
 pub const DEFAULT_ROW_HEIGHT: f32 = 20.0;
+/// Maximum digit width (px at 96 dpi) of Calibri 11, the unit `DEFAULT_COL_WIDTH` uses.
+pub const DEFAULT_DIGIT_WIDTH: f64 = 7.0;
+
+/// Digit advance (fraction of the em) of fonts whose widths are known. The Thai faces use the
+/// digit advance of their installed metric-compatible counterparts; the Latin faces cover the
+/// common Normal-style defaults found in engineering and office workbooks.
+fn digit_em(name: &str) -> f64 {
+    let key: String = name.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    match key.as_str() {
+        "calibri" | "carlito" | "aptos" | "aptosnarrow" => 0.5068,
+        "arial" | "helvetica" | "helveticaneue" | "liberationsans" | "arimo" => 0.45,
+        "timesnewroman" | "liberationserif" | "tinos" => 0.4375,
+        "tahoma" => 0.5459,
+        "thsarabunnew" | "thsarabunpsk" | "thsarabun" | "sarabun" => 0.362,
+        "browallianew" | "browalliaupc" => 0.3633,
+        "cordianew" | "cordiaupc" => 0.3645,
+        "angsananew" | "angsanaupc" => 0.3301,
+        _ => 0.5068,
+    }
+}
+
+/// Maximum digit width (whole pixels at 96 dpi) of a font, as ECMA-376 §18.3.1.13 uses it for
+/// `<col width>`. Unknown fonts count like Calibri; hostile sizes fall back to 11 pt or stay in
+/// the format's 1–409 pt range.
+pub fn max_digit_width(name: &str, size_pt: f32) -> f64 {
+    let size = if size_pt.is_finite() && size_pt > 0.0 { f64::from(size_pt.min(409.0)) } else { 11.0 };
+    (size * 4.0 / 3.0 * digit_em(name)).round().max(1.0)
+}
+
+/// Widest column (px) in `digit`-pixel characters: 255 characters plus 5 px of cell padding.
+pub fn max_col_width(digit: f64) -> f64 {
+    let digit = if digit.is_finite() && digit >= 1.0 { digit } else { DEFAULT_DIGIT_WIDTH };
+    255.0 * digit + 5.0
+}
+
+/// Default column width (px) for a sheet whose `baseColWidth` is `base` characters: the
+/// characters plus padding, rounded up to 8 px and capped at what a file can store.
+pub fn base_col_width(base: f64, digit: f64) -> f32 {
+    let digit = if digit.is_finite() && digit >= 1.0 { digit } else { DEFAULT_DIGIT_WIDTH };
+    let base = if base.is_finite() { base.clamp(0.0, 255.0) } else { 8.0 };
+    (((base * digit + 5.0) / 8.0).ceil() * 8.0).min(max_col_width(digit)) as f32
+}
 
 /// Column width (points) → characters of the default font's digit width (7 px), without the
 /// cell padding: the value the Column Width dialog shows.
@@ -885,6 +927,43 @@ fn line_at(pos: f64, default: f64, custom: &BTreeMap<u32, LineInfo>, max: u32) -
 mod tests {
     use super::*;
     use crate::cell::Formula;
+
+    #[test]
+    fn maximum_digit_width_follows_the_normal_font() {
+        // Calibri 11 is the format's 7 px example; the other common Normal fonts in the task
+        // cover Latin and Thai workbook defaults.
+        assert_eq!(max_digit_width("Calibri", 11.0), 7.0);
+        assert_eq!(max_digit_width("Aptos Narrow", 11.0), 7.0);
+        assert_eq!(max_digit_width("Aptos", 11.0), 7.0);
+        assert_eq!(max_digit_width("Arial", 10.0), 6.0);
+        assert_eq!(max_digit_width("Tahoma", 8.0), 6.0);
+        assert_eq!(max_digit_width("Times New Roman", 12.0), 7.0);
+        assert_eq!(max_digit_width("TH Sarabun New", 16.0), 8.0);
+        assert_eq!(max_digit_width("TH SarabunPSK", 16.0), 8.0);
+        assert_eq!(max_digit_width("Browallia New", 14.0), 7.0);
+        assert_eq!(max_digit_width("Cordia New", 14.0), 7.0);
+        assert_eq!(max_digit_width("Angsana New", 14.0), 6.0);
+        // Case and spacing variants name the same family; unknown fonts count like Calibri.
+        assert_eq!(max_digit_width(" th sarabun new ", 16.0), 8.0);
+        assert_eq!(max_digit_width("Unknown Font", 11.0), 7.0);
+        // Hostile sizes stay finite and at least one pixel.
+        assert_eq!(max_digit_width("Calibri", f32::NAN), 7.0);
+        assert_eq!(max_digit_width("Calibri", -3.0), 7.0);
+        assert_eq!(max_digit_width("Calibri", 0.01), 1.0);
+        assert!(max_digit_width("Calibri", f32::MAX).is_finite());
+        // Default column widths and limits follow the digit width.
+        assert_eq!(base_col_width(8.0, 7.0), DEFAULT_COL_WIDTH);
+        assert_eq!(base_col_width(8.0, 8.0), 72.0);
+        assert_eq!(base_col_width(8.0, 6.0), 56.0);
+        assert!(base_col_width(255.0, 8.0) <= max_col_width(8.0) as f32);
+        assert_eq!(max_col_width(7.0), 1790.0);
+        let mut wb = crate::Workbook::new();
+        wb.styles = crate::StyleTable::with_default(crate::Style {
+            font: crate::Font { name: "TH Sarabun New".into(), size: 16.0, ..Default::default() },
+            ..Default::default()
+        });
+        assert_eq!(wb.digit_width(), 8.0);
+    }
 
     /// `LineIndex::visible` lists exactly the lines a line-by-line size check shows, for hidden
     /// runs at the start, in the middle and up to the end of the axis, custom sizes (zero and

@@ -246,16 +246,26 @@ pub(super) fn paint_cell_galley(p: &Painter, pos: Pos2, galley: std::sync::Arc<e
 }
 
 /// The smaller font that makes `text` fit in `room` points of width (Shrink to fit), or `None`
-/// when it already fits at its own size.
+/// when it already fits at its own size. OOXML's shrink-to-fit scales down by the ratio that
+/// fits, never below 35% of the base size or the readable 4.5 pt minimum.
 pub(super) fn shrink_font(p: &Painter, text: &str, font: &FontId, room: f32) -> Option<FontId> {
     let natural = p.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
     let room = room.max(1.0);
     if natural.is_nan() || natural <= room {
         return None;
     }
-    // Glyph advances don't scale exactly linearly (rounding), so leave a little slack.
-    let size = (font.size * room / natural * 0.97).max(1.0);
-    Some(FontId::new(size, font.family.clone()))
+    let scale = (room / natural).clamp(0.35, 1.0);
+    let min_size = (font.size * 0.35).max(4.5);
+    let size = (font.size * scale).max(min_size);
+    let mut fitted = FontId::new(size, font.family.clone());
+    // Glyph advances round to whole pixels; tighten once more when rounding leaves the fitted
+    // galley a fraction over the cell, unless the size is already at the clamp.
+    let width = p.layout_no_wrap(text.to_string(), fitted.clone(), Color32::PLACEHOLDER).size().x;
+    if size > min_size && width.is_finite() && width > room {
+        let tightened = (size * (room / width) * 0.99).max(min_size);
+        fitted = FontId::new(tightened, font.family.clone());
+    }
+    Some(fitted)
 }
 
 /// Worksheet edges use a tighter double line. Keep the center distance in whole pixels so

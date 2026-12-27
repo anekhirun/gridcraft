@@ -30,6 +30,8 @@ pub struct StylesIn {
     pub named: Vec<(String, Style)>,
     /// Custom number formats (`numFmts`) by id.
     pub num_fmts: HashMap<u32, String>,
+    /// Font 0 (`fonts[0]`), the file's Normal default font, used for column-width units.
+    pub first_font: Option<Font>,
 }
 
 pub fn read_color(e: &El, palette: &[u32]) -> Color {
@@ -371,6 +373,7 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
         f
     };
     let fonts: Vec<Font> = root.child("fonts").map(|f| f.kids("font").map(body_font).collect()).unwrap_or_default();
+    let first_font = fonts.first().cloned();
     let fills: Vec<Fill> = root.child("fills").map(|f| f.kids("fill").map(|e| read_fill(e, &palette, false)).collect()).unwrap_or_default();
     let borders: Vec<Borders> = root.child("borders").map(|f| f.kids("border").map(|e| read_border(e, &palette)).collect()).unwrap_or_default();
     let xfs = root
@@ -395,7 +398,7 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
     let mut inline_fmts = HashMap::new();
     let dxfs: Vec<_> =
         root.child("dxfs").map(|d| d.kids("dxf").map(|x| read_dxf(x, &palette, &shared_fmts, &mut inline_fmts)).collect()).unwrap_or_default();
-    StylesIn { xfs, dxfs, palette, named, num_fmts: fmts }
+    StylesIn { xfs, dxfs, palette, named, num_fmts: fmts, first_font }
 }
 
 /// One differential format (`dxf`): the style it sets over a cell's own.

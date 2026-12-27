@@ -29,8 +29,8 @@ pub use password::PasswordHash;
 pub use preserved::{DroppedPart, Preserved, PreservedChart, PreservedPart, PreservedRel, PreservedSheet, PreservedXml};
 pub use python::{PyCode, PyDateKind, PyDates, PyEnvironment, PyEnvironmentXml, PyImage, PyOutput, PyTable};
 pub use sheet::{
-    DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, PaneView, Sheet, SheetUid, SheetViewMode, SheetViewZooms, SplitPane, Visibility,
-    points_to_chars,
+    DEFAULT_COL_WIDTH, DEFAULT_DIGIT_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, PaneView, Sheet, SheetUid, SheetViewMode, SheetViewZooms, SplitPane,
+    Visibility, base_col_width, max_col_width, max_digit_width, points_to_chars,
 };
 pub use store::CellStore;
 pub use style::{

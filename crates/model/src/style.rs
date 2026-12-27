@@ -545,6 +545,12 @@ impl StyleTable {
     pub fn get(&self, id: StyleId) -> &Style {
         self.styles.get(id.0 as usize).or_else(|| self.styles.first()).unwrap_or(&DEFAULT_STYLE)
     }
+    /// Maximum digit width (px at 96 dpi) of the Normal style's font: the unit XLSX column
+    /// widths are counted in.
+    pub fn digit_width(&self) -> f64 {
+        let font = &self.get(StyleId::DEFAULT).font;
+        crate::sheet::max_digit_width(&font.name, font.size)
+    }
     pub fn intern(&mut self, s: Style) -> StyleId {
         if self.index.is_empty() && !self.styles.is_empty() {
             self.rebuild_index();
