@@ -39,6 +39,7 @@ mod python_notices;
 mod python_pictures;
 mod richdata_tests;
 mod roundtrip;
+mod shape_flip_alpha;
 mod shape_outline;
 mod shape_text_rtl;
 mod shared_media;

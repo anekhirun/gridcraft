@@ -36,7 +36,16 @@ pub(super) fn python_cell(sheet: &mut Sheet, cell: &str, py: PyCode, value: Valu
 
 fn linked_picture(id: u32, source: &str, alt: &str, data: &[u8]) -> Image {
     let anchor = Anchor { cell: at("B2"), width: 40.0, height: 30.0, ..Default::default() };
-    Image { id, anchor, data: data.to_vec().into(), mime: "image/png".into(), alt: alt.into(), python_source: Some(source.into()), rendered: None }
+    Image {
+        id,
+        anchor,
+        data: data.to_vec().into(),
+        mime: "image/png".into(),
+        alt: alt.into(),
+        python_source: Some(source.into()),
+        alpha: None,
+        rendered: None,
+    }
 }
 
 pub(super) fn book(sheets: Vec<Sheet>) -> Workbook {

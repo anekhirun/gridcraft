@@ -172,6 +172,7 @@ fn workbook() -> Session {
         mime: "image/png".into(),
         alt: "Python result of G5".into(),
         python_source: Some(REFERENCE.into()),
+        alpha: None,
         rendered: None,
     });
     s

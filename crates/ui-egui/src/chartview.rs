@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use egui::epaint::{PathShape, PathStroke};
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
-use gridcraft_engine::model::{Anchor, ObjKind, ObjRef, ShapeKind, Sheet, TimelineRange, Workbook};
+use gridcraft_engine::model::{Anchor, ObjKind, ObjRef, Shape, ShapeKind, Sheet, TimelineRange, Workbook};
 
 use crate::SheetApp;
 use crate::grid::Geo;
@@ -14,6 +14,104 @@ use crate::theme::{self, Tokens};
 
 fn rgba(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+/// Multiplies a colour's alpha channel by a DrawingML opacity fraction.
+fn alpha_color(c: Color32, alpha: Option<f32>) -> Color32 {
+    let Some(a) = alpha.filter(|a| a.is_finite()) else { return c };
+    let a = (c.a() as f32 * a.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Snaps a coordinate to the centre of a physical pixel so a thin stroke lands on whole pixels.
+fn snap_to_pixel_center(v: f32, ppp: f32) -> f32 {
+    let ppp = ppp.max(f32::EPSILON);
+    ((v * ppp).floor() + 0.5) / ppp
+}
+
+/// Snaps a rectangle's edges to physical-pixel centres (at least one pixel wide/tall).
+fn snap_rect(r: Rect, ppp: f32) -> Rect {
+    let ppp = ppp.max(f32::EPSILON);
+    let one = ppp.recip();
+    let mut x0 = snap_to_pixel_center(r.left(), ppp);
+    let mut y0 = snap_to_pixel_center(r.top(), ppp);
+    let mut x1 = snap_to_pixel_center(r.right(), ppp);
+    let mut y1 = snap_to_pixel_center(r.bottom(), ppp);
+    if x1 <= x0 {
+        x0 = (r.left() * ppp).floor() / ppp + 0.5 * one;
+        x1 = x0 + one;
+    }
+    if y1 <= y0 {
+        y0 = (r.top() * ppp).floor() / ppp + 0.5 * one;
+        y1 = y0 + one;
+    }
+    Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+}
+
+/// The rendered line/arrow endpoints after `a:xfrm` flips: the default runs from the top-left
+/// corner to the bottom-right (`\`); `flipV` makes it run from the bottom-left to the top-right
+/// (`/`), and `flipH` mirrors it left-to-right.
+fn shape_line_points(r: Rect, flip_h: bool, flip_v: bool) -> (Pos2, Pos2) {
+    let mut a = r.left_top();
+    let mut b = r.right_bottom();
+    if flip_h {
+        a.x = r.right();
+        b.x = r.left();
+    }
+    if flip_v {
+        a.y = r.bottom();
+        b.y = r.top();
+    }
+    (a, b)
+}
+
+/// Mirrors a point within `r` about the vertical/horizontal centre lines.
+fn flip_point(r: Rect, p: Pos2, flip_h: bool, flip_v: bool) -> Pos2 {
+    pos2(if flip_h { r.left() + r.right() - p.x } else { p.x }, if flip_v { r.top() + r.bottom() - p.y } else { p.y })
+}
+
+/// Effective outline width in logical points: DrawingML zero width is a hairline and any visible
+/// outline is at least one physical pixel so thin rules (e.g. 0.25 pt checkbox frames) stay crisp.
+fn effective_stroke_width(width_pt: Option<f64>, z: f32, ppp: f32, no_line: bool) -> Option<f32> {
+    if no_line {
+        return None;
+    }
+    let min = 1.0 / ppp.max(f32::EPSILON);
+    match width_pt {
+        Some(0.0) => Some(min),
+        Some(width) => Some((width as f32 * (4.0 / 3.0) * z).max(min)),
+        None => None,
+    }
+}
+
+fn paint_arrow_head(p: &Painter, tip: Pos2, dir: Vec2, color: Color32) {
+    let n = vec2(-dir.y, dir.x);
+    p.add(PathShape::convex_polygon(vec![tip, tip - dir * 10.0 + n * 5.0, tip - dir * 10.0 - n * 5.0], color, Stroke::NONE));
+}
+
+fn ctx_has_family(ctx: &egui::Context, family: &FontFamily) -> bool {
+    ctx.fonts_mut(|fonts| fonts.families().contains(family))
+}
+
+/// The typeface family for shape text: a face bound into this egui context when available,
+/// else the built-in role fallback that the context actually has.
+fn shape_font_family(ctx: &egui::Context, name: &str, bold: bool, italic: bool) -> FontFamily {
+    if !name.is_empty() {
+        let role = crate::fonts::role_key(name, bold, italic);
+        let candidate = FontFamily::Name(role.into());
+        if ctx_has_family(ctx, &candidate) {
+            return candidate;
+        }
+    }
+    let family = theme::cell_family(name, bold, italic);
+    if ctx_has_family(ctx, &family) {
+        return family;
+    }
+    let fallback = theme::cell_family("", bold, italic);
+    if ctx_has_family(ctx, &fallback) {
+        return fallback;
+    }
+    FontFamily::Proportional
 }
 
 struct EguiMeasure<'a> {
@@ -211,9 +309,11 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     let anchor = f.anchor.unwrap_or(if text_box { ShapeTextAnchor::Top } else { ShapeTextAnchor::Middle });
     let default_color = if text_box || word_art { Color32::BLACK } else { Color32::WHITE };
     let color = f.text_color.and_then(|c| c.resolve(&wb.theme)).map(theme::color32).unwrap_or(default_color);
+    let color = alpha_color(color, f.text_alpha);
     // Default 14 px (as before); a set size is in points.
     let size = f.font_size.map_or(14.0, |pt| pt * 96.0 / 72.0).clamp(1.0, 2000.0) * z;
-    let family = theme::cell_family(f.font.as_deref().unwrap_or(""), f.bold, f.italic);
+    let font_name = f.font.as_deref().filter(|s| !s.is_empty()).unwrap_or(wb.theme.minor_font.as_str());
+    let family = shape_font_family(p.ctx(), font_name, f.bold, f.italic);
     let inset = 4.0;
     let width = (r.width() - 2.0 * inset).max(1.0);
     let mut job = egui::text::LayoutJob::simple(sp.text.clone(), FontId::new(size, family), color, width);
@@ -238,12 +338,12 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     // WordArt's drop shadow: the text again, offset down and right, under everything else.
     if let Some(sc) = f.text_shadow.and_then(|c| c.resolve(&wb.theme)).map(theme::color32) {
         let d = (size * 0.05).clamp(1.0, 24.0);
-        clip.galley_with_override_text_color(pos + vec2(d, d), g.clone(), sc);
+        clip.galley_with_override_text_color(pos + vec2(d, d), g.clone(), alpha_color(sc, f.text_alpha));
     }
     // egui has no stroked text: the outline is the text drawn in the outline colour, offset in
     // eight directions by the outline width, under the filled text.
     if let Some((c, w)) = f.text_outline
-        && let Some(oc) = c.resolve(&wb.theme).map(theme::color32)
+        && let Some(oc) = c.resolve(&wb.theme).map(theme::color32).map(|c| alpha_color(c, f.text_alpha))
     {
         let d = (w * 96.0 / 72.0 * z / 2.0).clamp(0.5, 20.0);
         for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
@@ -299,6 +399,106 @@ pub(crate) fn objects_hidden(wb: &Workbook) -> bool {
     wb.show_objects == gridcraft_engine::model::ShowObjects::None
 }
 
+/// Paints one floating shape (its geometry, outline and text) in screen rect `r`, honouring
+/// DrawingML flips, colour opacity and the one-physical-pixel minimum outline.
+fn paint_shape(app: &SheetApp, p: &Painter, wb: &Workbook, geo: &Geo, sp: &Shape, r: Rect) {
+    let mut label = true;
+    let ppp = p.ctx().pixels_per_point().max(f32::EPSILON);
+    let min_stroke = ppp.recip();
+    let fill = alpha_color(sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT), sp.format.fill_alpha);
+    let line_base =
+        if sp.format.no_line { Color32::TRANSPARENT } else { sp.line.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::DARK_GRAY) };
+    let line = alpha_color(line_base, sp.format.line_alpha);
+    let stroke_on = !sp.format.no_line && line.a() > 0;
+    // DrawingML zero width is a device hairline (MS-OI29500, Part 1, 20.1.2.2.24), and every
+    // visible outline is at least one physical pixel wide so 0.25 pt rules stay crisp.
+    let line_width = effective_stroke_width(sp.format.stroke_width_pt(), geo.z, ppp, sp.format.no_line);
+    let default_width = if matches!(sp.kind, ShapeKind::Line | ShapeKind::Arrow) { 2.0 } else { 1.0 };
+    let stroke_width = line_width.unwrap_or(default_width).max(min_stroke);
+    let outline = if stroke_on { Stroke::new(stroke_width, line) } else { Stroke::NONE };
+    // Snap the frame to physical pixel centres when an outline is drawn: a centred one-pixel
+    // stroke then covers exactly one physical pixel row/column.
+    let pr = if stroke_on { snap_rect(r, ppp) } else { r };
+    match sp.kind {
+        // WordArt is only its text (no fill or outline of its own).
+        ShapeKind::WordArt => {}
+        ShapeKind::Rectangle | ShapeKind::TextBox => {
+            p.rect_filled(pr, 0.0, fill);
+            if stroke_on {
+                p.rect_stroke(pr, 0.0, outline, StrokeKind::Middle);
+            }
+        }
+        ShapeKind::RoundedRectangle => {
+            p.rect_filled(pr, 10.0 * geo.z, fill);
+            if stroke_on {
+                p.rect_stroke(pr, 10.0 * geo.z, outline, StrokeKind::Middle);
+            }
+        }
+        ShapeKind::Ellipse => {
+            let pts: Vec<Pos2> = (0..64)
+                .map(|i| {
+                    let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                    pos2(pr.center().x + pr.width() / 2.0 * a.cos(), pr.center().y + pr.height() / 2.0 * a.sin())
+                })
+                .collect();
+            p.add(PathShape::convex_polygon(pts, fill, if stroke_on { outline } else { Stroke::NONE }));
+        }
+        ShapeKind::Triangle => {
+            let pts = [pos2(pr.center().x, pr.top()), pr.right_bottom(), pr.left_bottom()].map(|q| flip_point(pr, q, sp.flip_h, sp.flip_v)).to_vec();
+            p.add(PathShape::convex_polygon(pts, fill, if stroke_on { outline } else { Stroke::NONE }));
+        }
+        ShapeKind::Ink => {
+            let pt = gridcraft_engine::cmd::draw::ink_width(sp);
+            let w = pt * geo.z;
+            let pts: Vec<Pos2> = gridcraft_engine::cmd::draw::ink_points(sp)
+                .iter()
+                .map(|q| {
+                    let x = if sp.flip_h { sp.anchor.width.max(0.0) - q[0] } else { q[0] };
+                    let y = if sp.flip_v { sp.anchor.height.max(0.0) - q[1] } else { q[1] };
+                    pos2(pr.left() + x * geo.z, pr.top() + y * geo.z)
+                })
+                .collect();
+            if pts.len() >= 2 {
+                let col = ink_color(line, pt);
+                p.add(PathShape::line(pts, PathStroke::new(w, col)));
+            }
+            label = false;
+        }
+        ShapeKind::Icon => {
+            if let Some(icon) = crate::icons::from_name(&sp.text) {
+                let t = Tokens::get(p.ctx());
+                crate::icons::paint_on_sheet(p, pr, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
+            }
+            label = false;
+        }
+        ShapeKind::Equation => {
+            crate::equation::paint_shape(p, pr, sp, wb, geo.z);
+            label = false;
+        }
+        ShapeKind::Line | ShapeKind::Arrow => {
+            let (a, b) = shape_line_points(pr, sp.flip_h, sp.flip_v);
+            p.line_segment([a, b], Stroke::new(stroke_width, line));
+            if sp.kind == ShapeKind::Arrow {
+                let v = b - a;
+                if v.length_sq() > 1e-6 {
+                    let d = v.normalized();
+                    let (head, tail) =
+                        if sp.format.arrow_head || sp.format.arrow_tail { (sp.format.arrow_head, sp.format.arrow_tail) } else { (false, true) };
+                    if tail {
+                        paint_arrow_head(p, b, d, line);
+                    }
+                    if head {
+                        paint_arrow_head(p, a, -d, line);
+                    }
+                }
+            }
+        }
+    }
+    if label && !sp.text.is_empty() && !app.editing_text_box(sp.id) {
+        paint_shape_text(p, wb, sp, pr, geo.z);
+    }
+}
+
 pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Workbook>, si: usize, sh: &Sheet) -> Vec<PaintedObject> {
     let mut painted = Vec::new();
     if objects_hidden(wb) {
@@ -333,75 +533,7 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
             continue;
         }
         let start = p.add(egui::Shape::Noop);
-        let mut label = true;
-        let fill = sp.fill.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::TRANSPARENT);
-        let line =
-            if sp.format.no_line { Color32::TRANSPARENT } else { sp.line.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::DARK_GRAY) };
-        // DrawingML zero width is a device hairline (MS-OI29500, Part 1, 20.1.2.2.24).
-        let line_width = if sp.format.stroke_width_pt() == Some(0.0) {
-            Some(p.pixels_per_point().recip())
-        } else {
-            sp.format.stroke_width_pt().map(|width| width as f32 * (4.0 / 3.0) * geo.z)
-        };
-        let outline = Stroke::new(line_width.unwrap_or(1.0), line);
-        match sp.kind {
-            // WordArt is only its text (no fill or outline of its own).
-            ShapeKind::WordArt => {}
-            ShapeKind::Rectangle | ShapeKind::TextBox => {
-                p.rect_filled(r, 0.0, fill);
-                p.rect_stroke(r, 0.0, outline, StrokeKind::Inside);
-            }
-            ShapeKind::RoundedRectangle => {
-                p.rect_filled(r, 10.0 * geo.z, fill);
-                p.rect_stroke(r, 10.0 * geo.z, outline, StrokeKind::Inside);
-            }
-            ShapeKind::Ellipse => {
-                let pts: Vec<Pos2> = (0..64)
-                    .map(|i| {
-                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
-                        pos2(r.center().x + r.width() / 2.0 * a.cos(), r.center().y + r.height() / 2.0 * a.sin())
-                    })
-                    .collect();
-                p.add(PathShape::convex_polygon(pts, fill, outline));
-            }
-            ShapeKind::Triangle => {
-                p.add(PathShape::convex_polygon(vec![pos2(r.center().x, r.top()), r.right_bottom(), r.left_bottom()], fill, outline));
-            }
-            ShapeKind::Ink => {
-                let pt = gridcraft_engine::cmd::draw::ink_width(sp);
-                let w = pt * geo.z;
-                let pts: Vec<Pos2> =
-                    gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(r.left() + q[0] * geo.z, r.top() + q[1] * geo.z)).collect();
-                if pts.len() >= 2 {
-                    let col = ink_color(line, pt);
-                    p.add(PathShape::line(pts, PathStroke::new(w, col)));
-                }
-                label = false;
-            }
-            ShapeKind::Icon => {
-                if let Some(icon) = crate::icons::from_name(&sp.text) {
-                    let t = Tokens::get(p.ctx());
-                    crate::icons::paint_on_sheet(p, r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
-                }
-                label = false;
-            }
-            ShapeKind::Equation => {
-                crate::equation::paint_shape(p, r, sp, wb, geo.z);
-                label = false;
-            }
-            ShapeKind::Line | ShapeKind::Arrow => {
-                p.line_segment([r.left_top(), r.right_bottom()], Stroke::new(line_width.unwrap_or(2.0), line));
-                if sp.kind == ShapeKind::Arrow {
-                    let d = (r.right_bottom() - r.left_top()).normalized();
-                    let n = vec2(-d.y, d.x);
-                    let tip = r.right_bottom();
-                    p.add(PathShape::convex_polygon(vec![tip, tip - d * 10.0 + n * 5.0, tip - d * 10.0 - n * 5.0], line, Stroke::NONE));
-                }
-            }
-        }
-        if label && !sp.text.is_empty() && !app.editing_text_box(sp.id) {
-            paint_shape_text(p, wb, sp, r, geo.z);
-        }
+        paint_shape(app, p, wb, geo, sp, r);
         if sp.rotation != 0.0 {
             turn_painted(p, start, r.center(), sp.rotation);
         }
@@ -413,8 +545,12 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
             continue;
         }
         let start = p.add(egui::Shape::Noop);
+        let tint = match im.alpha.filter(|a| a.is_finite()) {
+            Some(a) => Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0).round() as u8),
+            None => Color32::WHITE,
+        };
         if let Some(tex) = crate::floating_pictures::texture(p.ctx(), doc, im, r) {
-            p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         } else {
             p.rect_filled(r, 0.0, Tokens::get(p.ctx()).sheet_track);
         }
@@ -1004,6 +1140,85 @@ pub(crate) mod tests {
             out.textures_delta.clear();
         }
         assert!(checked);
+    }
+
+    #[test]
+    fn flipped_line_runs_lower_left_to_upper_right_and_thin_strokes_stay_one_pixel() {
+        let r = Rect::from_min_max(pos2(10.0, 20.0), pos2(110.0, 70.0));
+        // Default diagonal is "\"; flipV turns it into "/".
+        let (a, b) = shape_line_points(r, false, false);
+        assert!((a - r.left_top()).length() < 1e-4 && (b - r.right_bottom()).length() < 1e-4);
+        let (a, b) = shape_line_points(r, false, true);
+        assert!((a - r.left_bottom()).length() < 1e-4, "flipV starts at lower-left: {a:?}");
+        assert!((b - r.right_top()).length() < 1e-4, "flipV ends at upper-right: {b:?}");
+        // flipH mirrors left/right too, and both flips restore the "\" direction.
+        let (a, b) = shape_line_points(r, true, false);
+        assert!((a - r.right_top()).length() < 1e-4 && (b - r.left_bottom()).length() < 1e-4);
+        let (a, b) = shape_line_points(r, true, true);
+        assert!((a - r.right_bottom()).length() < 1e-4 && (b - r.left_top()).length() < 1e-4);
+        // A 0.25 pt outline is clamped to one physical pixel at any device scale.
+        for ppp in [1.0_f32, 1.25, 2.0] {
+            let w = effective_stroke_width(Some(0.25), 1.0, ppp, false).expect("visible stroke");
+            assert!(w >= 1.0 / ppp - 1e-6, "{w} at ppp {ppp} is thinner than one physical pixel");
+        }
+        assert!(effective_stroke_width(Some(2.0), 1.0, 1.0, false).is_some_and(|w| (w - 8.0 / 3.0).abs() < 1e-5));
+        assert!(effective_stroke_width(Some(0.0), 1.0, 2.0, false).is_some_and(|w| (w - 0.5).abs() < 1e-6));
+        assert!(effective_stroke_width(Some(0.25), 1.0, 1.0, true).is_none(), "noFill on a:ln draws no outline");
+        // Snapped rectangles sit on physical pixel centres so a one-pixel stroke is crisp.
+        let snapped = snap_rect(Rect::from_min_max(pos2(10.2, 20.7), pos2(30.1, 40.8)), 1.0);
+        for v in [snapped.left(), snapped.right(), snapped.top(), snapped.bottom()] {
+            assert!((v.fract() - 0.5).abs() < 1e-5, "edge {v} is not on a pixel centre");
+        }
+    }
+
+    #[test]
+    fn shape_text_uses_a_face_bound_in_the_context() {
+        let role = crate::fonts::role_key("Borrowed Face", false, false);
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("test-face".into(), Arc::new(egui::FontData::from_static(epaint_default_fonts::UBUNTU_LIGHT)));
+        fonts.families.insert(FontFamily::Name(role.clone().into()), vec!["test-face".into()]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let mut picked = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                picked = Some(shape_font_family(ui.ctx(), "Borrowed Face", false, false));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(picked, Some(FontFamily::Name(role.into())));
+    }
+
+    #[test]
+    fn shape_text_paints_with_the_workbook_font_when_the_shape_sets_none() {
+        use gridcraft_engine::model::{Anchor, Color, Shape, ShapeFormat, ShapeKind, Workbook};
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::pinned_font_definitions());
+        let mut wb = Workbook::new();
+        wb.theme.minor_font = "Calibri".into();
+        let shape = Shape {
+            id: 1,
+            kind: ShapeKind::TextBox,
+            anchor: Anchor { width: 160.0, height: 40.0, ..Default::default() },
+            fill: Color::Auto,
+            line: Color::Auto,
+            text: "Hello".into(),
+            format: ShapeFormat::default(),
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+            math: Default::default(),
+        };
+        let mut picked = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let p = ui.painter();
+                paint_shape_text(p, &wb, &shape, Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 40.0)), 1.0);
+                picked = Some(shape_font_family(ui.ctx(), &wb.theme.minor_font, false, false));
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(picked, Some(theme::cell_family("Calibri", false, false)));
     }
 
     #[test]

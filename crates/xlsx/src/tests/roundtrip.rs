@@ -422,6 +422,7 @@ fn sample() -> Workbook {
         mime: "image/png".into(),
         alt: "Logo \"x\"".into(),
         python_source: None,
+        alpha: None,
         rendered: None,
     });
     s.shapes.push(Shape {
@@ -434,6 +435,8 @@ fn sample() -> Workbook {
         text: "Hi\nthere".into(),
         format: ShapeFormat { line_width_pt: Some(0.75), ..Default::default() },
         rotation: 30.0,
+        flip_h: false,
+        flip_v: false,
     });
     s.shapes.push(Shape {
         math: Default::default(),
@@ -445,6 +448,8 @@ fn sample() -> Workbook {
         text: String::new(),
         format: ShapeFormat { line_width_pt: Some(0.75), ..Default::default() },
         rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
     });
     s.shapes.push(Shape {
         math: Default::default(),
@@ -469,6 +474,8 @@ fn sample() -> Workbook {
             ..Default::default()
         },
         rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
     });
     let base_chart = Chart {
         id: 20,
@@ -2880,6 +2887,8 @@ fn issue_778_xlsx_xml_import_save_reopen_roundtrip() {
         text: "Box".into(),
         format: Default::default(),
         rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
         math: Default::default(),
     });
     s.charts.push(Chart {

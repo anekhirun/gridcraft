@@ -1200,6 +1200,7 @@ fn charts_and_images_are_drawn() {
         mime: "image/png".into(),
         alt: String::new(),
         python_source: None,
+        alpha: None,
         rendered: None,
     });
     let charts = s.doc().unwrap().wb.active().unwrap().charts.len();
@@ -1274,6 +1275,7 @@ fn picture_copies_across_pages_stay_within_the_image_budget() {
         mime: "image/png".into(),
         alt: String::new(),
         python_source: None,
+        alpha: None,
         rendered: None,
     });
     // `set_picture` gives C1 the cell value `draw_block` needs to reach the picture at all.
@@ -1327,6 +1329,7 @@ fn draft_print_omits_graphics_but_keeps_text_and_page_setup() {
         mime: "image/png".into(),
         alt: String::new(),
         python_source: None,
+        alpha: None,
         rendered: None,
     });
     sh.set_picture(CellRef::new(8, 2), std::sync::Arc::new(CellPicture { data: png, mime: "image/png".into(), alt: String::new() }));

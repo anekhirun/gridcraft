@@ -1359,6 +1359,9 @@ pub struct Image {
     /// changes when that cell's result does, and goes when the cell can no longer give one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python_source: Option<String>,
+    /// Opacity from `<a:alphaModFix amt="..."/>` on the picture's blip (`none` = fully opaque).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f32>,
     /// The size a linked picture's figure was last drawn at, when that isn't its natural size. A state
     /// of this session, never saved: only the worker that ran the cell has the figure.
     #[serde(skip)]
@@ -1402,6 +1405,12 @@ pub struct Shape {
     /// Degrees clockwise about the anchor rect's centre, in `[0, 360)`.
     #[serde(default)]
     pub rotation: f32,
+    /// Mirrored left-to-right within the anchor rect (`a:xfrm flipH`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip_h: bool,
+    /// Mirrored top-to-bottom within the anchor rect (`a:xfrm flipV`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip_v: bool,
     /// An equation's layout, rebuilt from `text` and never saved.
     #[serde(skip)]
     pub math: EquationCache,
@@ -1802,6 +1811,21 @@ pub struct ShapeFormat {
     /// Outline width in points. Absent for shapes with the existing default outline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_width_pt: Option<f64>,
+    /// Fill opacity from the colour's `<a:alpha val>` (`None` = opaque).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_alpha: Option<f32>,
+    /// Outline colour opacity from `<a:ln>`'s `<a:alpha val>` (`None` = opaque).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_alpha: Option<f32>,
+    /// Text fill opacity from `<a:rPr>`'s `<a:alpha val>` (`None` = opaque).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_alpha: Option<f32>,
+    /// Arrowhead at the outline's start (`a:headEnd`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arrow_head: bool,
+    /// Arrowhead at the outline's end (`a:tailEnd`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arrow_tail: bool,
     /// Text size in points (`a:rPr sz` / 100); `None` is the default size.
     pub font_size: Option<f32>,
     pub bold: bool,

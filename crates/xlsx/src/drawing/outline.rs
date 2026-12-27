@@ -6,7 +6,7 @@ use craft_drawingml::read as dml;
 use craft_drawingml::style::{Compound, Dash, Fill, Line};
 use gridcraft_model::Color;
 
-use super::dml_color;
+use super::dml_color_with_alpha;
 use crate::chart::to_craft_el;
 use crate::xml::El;
 
@@ -19,6 +19,7 @@ pub(super) struct Outline {
     pub(super) color: Color,
     pub(super) no_line: bool,
     pub(super) width_pt: Option<f64>,
+    pub(super) alpha: Option<f32>,
 }
 
 fn valid_width(width: Option<f64>) -> Option<f64> {
@@ -34,9 +35,13 @@ pub(super) fn read(line: Option<&El>, reference: Option<&El>, theme: Option<&Out
     let has_fill = line.is_some_and(|l| l.children.iter().any(|c| matches!(c.name.as_str(), "noFill" | "solidFill" | "gradFill" | "pattFill")));
     // Zero selects no themed outline. A direct line declaration that declares no paint inherits that.
     if !has_fill && reference.is_some_and(|r| r.attr_u32("idx") == Some(0)) {
-        return Outline { color: Color::Auto, no_line: true, width_pt: None };
+        return Outline { color: Color::Auto, no_line: true, width_pt: None, alpha: None };
     }
-    let color = line.and_then(|l| l.child("solidFill")).and_then(dml_color);
+    let solid = line.and_then(|l| l.child("solidFill")).and_then(dml_color_with_alpha);
+    let (color, alpha) = match solid {
+        Some((c, a)) => (Some(c), a),
+        None => (None, None),
+    };
     let no_line = line.is_some_and(|l| l.child("noFill").is_some());
     let width = line.and_then(|l| l.attr_i64("w")).map(craft_drawingml::emu_to_pt);
     let width_pt = if !has_fill {
@@ -48,7 +53,7 @@ pub(super) fn read(line: Option<&El>, reference: Option<&El>, theme: Option<&Out
         // Unsupported explicit paint keeps no width, so the saved file does not get a solid outline.
         None
     };
-    let explicit = Outline { color: color.unwrap_or_default(), no_line, width_pt };
+    let explicit = Outline { color: color.unwrap_or_default(), no_line, width_pt, alpha };
     if explicit.no_line {
         return explicit;
     }
@@ -67,7 +72,7 @@ impl OutlineTheme {
         line.inherit(inherited);
         let width_pt = stored_width(line.width);
         match line.fill? {
-            Fill::None => Some(Outline { color: Color::Auto, no_line: true, width_pt: None }),
+            Fill::None => Some(Outline { color: Color::Auto, no_line: true, width_pt: None, alpha: None }),
             Fill::Solid { color }
                 if line.compound.is_none_or(|compound| compound == Compound::Single)
                     && line.dash.as_ref().is_none_or(|dash| matches!(dash, Dash::Preset { name } if name == "solid")) =>
@@ -75,12 +80,12 @@ impl OutlineTheme {
                 let placeholder = dml::color(&to_craft_el(reference)).map(|color| color.resolve(&self.colors, None));
                 let rgba = color.resolve(&self.colors, placeholder);
                 match rgba.a {
-                    0 => Some(Outline { color: Color::Auto, no_line: true, width_pt: None }),
-                    255 => {
+                    0 => Some(Outline { color: Color::Auto, no_line: true, width_pt: None, alpha: None }),
+                    a => {
                         let rgb = u32::from_be_bytes([0, rgba.r, rgba.g, rgba.b]);
-                        Some(Outline { color: Color::Rgb(rgb), no_line: false, width_pt })
+                        let alpha = (a < 255).then_some(a as f32 / 255.0);
+                        Some(Outline { color: Color::Rgb(rgb), no_line: false, width_pt, alpha })
                     }
-                    _ => None,
                 }
             }
             _ => None,

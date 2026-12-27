@@ -129,6 +129,25 @@ pub fn dml_color(e: &El) -> Option<Color> {
     None
 }
 
+/// A DrawingML opacity (`100000` = 100%) as a fraction in `[0, 1)`; `None` for opaque or invalid.
+fn alpha_fraction(v: f64) -> Option<f32> {
+    if !v.is_finite() || v >= 100_000.0 {
+        return None;
+    }
+    Some((v.max(0.0) / 100_000.0) as f32)
+}
+
+/// `<a:alpha val>` inside the colour choice of `e` (e.g. a `solidFill` or `a:ln`'s `solidFill`).
+fn dml_alpha(e: &El) -> Option<f32> {
+    let color = e.child("srgbClr").or_else(|| e.child("sysClr")).or_else(|| e.child("schemeClr"))?;
+    alpha_fraction(color.child("alpha").or_else(|| e.child("alpha"))?.attr_f64("val")?)
+}
+
+/// Colour and optional opacity of a DrawingML colour choice inside `e`.
+pub(super) fn dml_color_with_alpha(e: &El) -> Option<(Color, Option<f32>)> {
+    Some((dml_color(e)?, dml_alpha(e)))
+}
+
 fn mime_for(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -275,7 +294,8 @@ fn read_object(at: &mut ObjectAt<'_, '_>, obj: &El, anchor: Anchor, sheet: &mut 
             };
             let id = cx.next_object_id();
             let mime = mime_for(&target).to_string();
-            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt: alt.to_string(), python_source, rendered: None });
+            let alpha = obj.path(&["blipFill", "blip"]).and_then(|b| b.child("alphaModFix")).and_then(|a| a.attr_f64("amt")).and_then(alpha_fraction);
+            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt: alt.to_string(), python_source, alpha, rendered: None });
             return Ok(Some(id));
         }
         "graphicFrame" => {
@@ -503,10 +523,21 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>, in_group: 
     if let Some(shape) = ink::read(obj, anchor, in_group) {
         return Some(shape);
     }
+    let xf = sp.child("xfrm");
+    let rotation = xf
+        .and_then(|x| x.attr("rot"))
+        .and_then(|r| r.parse::<f64>().ok())
+        .filter(|r| r.is_finite())
+        .map_or(0.0, |r| ((r / 60000.0).rem_euclid(360.0)) as f32);
+    let flip_h = xf.is_some_and(|x| x.flag("flipH", false));
+    let flip_v = xf.is_some_and(|x| x.flag("flipV", false));
     let prst = sp.child("prstGeom").and_then(|g| g.attr("prst")).unwrap_or("rect");
     let tx_box = obj.path(&["nvSpPr", "cNvSpPr"]).is_some_and(|c| c.flag("txBox", false));
     let ln = sp.child("ln");
-    let arrow = ln.is_some_and(|l| l.child("tailEnd").or_else(|| l.child("headEnd")).is_some_and(|t| t.attr("type").is_some_and(|v| v != "none")));
+    let end_kind = |name: &str| ln.and_then(|l| l.child(name)).and_then(|t| t.attr("type")).is_some_and(|v| v != "none");
+    let arrow_head = end_kind("headEnd");
+    let arrow_tail = arrow_head && end_kind("tailEnd");
+    let arrow = end_kind("headEnd") || end_kind("tailEnd");
     // WordArt: our marker, a text body with the non-warping text warp `textNoShape`, on a rectangle
     // that is a text box (as the writer saves it) or has no fill and no outline of its own (as
     // WordArt usually comes). `textNoShape` is the standard "no warp" value, so on an ordinary
@@ -556,24 +587,43 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>, in_group: 
             line: ink,
             text,
             format: Default::default(),
-            rotation: 0.0,
+            rotation,
+            flip_h,
+            flip_v,
             math: Default::default(),
         });
     }
-    let fill = sp.child("solidFill").and_then(dml_color).unwrap_or_default();
+    let solid_fill = sp.child("solidFill");
+    let no_fill = sp.child("noFill").is_some();
+    let fill_ref = obj.path(&["style", "fillRef"]);
+    let (fill, fill_alpha, ref_no_fill) = if let Some(sf) = solid_fill {
+        let (color, alpha) = dml_color_with_alpha(sf).unwrap_or((Color::default(), None));
+        (color, alpha, false)
+    } else if no_fill {
+        (Color::Auto, None, true)
+    } else if let Some(fr) = fill_ref {
+        if fr.attr_u32("idx").unwrap_or(0) == 0 {
+            (Color::Auto, None, true)
+        } else {
+            match dml_color_with_alpha(fr) {
+                Some((color, alpha)) => (color, alpha, false),
+                None => (Color::Theme(4, 0), None, false),
+            }
+        }
+    } else {
+        (Color::Auto, None, false)
+    };
     let outline = outline::read(ln, obj.path(&["style", "lnRef"]), theme);
     let text = tb.map(|tb| if has_math { math_body_text(tb) } else { body_text(tb) }).unwrap_or_default();
     let mut format = read_text_format(obj.child("txBody"));
-    format.no_fill = sp.child("noFill").is_some();
+    format.no_fill = no_fill || ref_no_fill;
     format.no_line = outline.no_line;
     format.line_width_pt = outline.width_pt;
-    let rotation = sp
-        .child("xfrm")
-        .and_then(|x| x.attr("rot"))
-        .and_then(|r| r.parse::<f64>().ok())
-        .filter(|r| r.is_finite())
-        .map_or(0.0, |r| ((r / 60000.0).rem_euclid(360.0)) as f32);
-    Some(Shape { id: 0, kind, anchor, fill, line: outline.color, text, format, rotation, math: Default::default() })
+    format.fill_alpha = fill_alpha;
+    format.line_alpha = outline.alpha;
+    format.arrow_head = arrow_head;
+    format.arrow_tail = arrow_tail;
+    Some(Shape { id: 0, kind, anchor, fill, line: outline.color, text, format, rotation, flip_h, flip_v, math: Default::default() })
 }
 
 /// A shape's text formatting: vertical anchor (`a:bodyPr anchor`), the first paragraph's
@@ -600,8 +650,12 @@ fn read_text_format(body: Option<&El>) -> ShapeFormat {
         f.font_size = r.attr_f64("sz").filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(1.0, 4000.0) as f32);
         f.bold = r.flag("b", false);
         f.italic = r.flag("i", false);
-        f.font = r.child("latin").and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty() && !t.starts_with('+')).map(str::to_string);
-        f.text_color = r.child("solidFill").and_then(dml_color);
+        f.font = ["latin", "ea", "cs"]
+            .iter()
+            .find_map(|kind| r.child(kind).and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty() && !t.starts_with('+')).map(str::to_string));
+        let text_fill = r.child("solidFill");
+        f.text_color = text_fill.and_then(dml_color);
+        f.text_alpha = text_fill.and_then(dml_alpha);
         f.text_shadow = r.child("effectLst").and_then(|e| e.child("outerShdw")).and_then(dml_color);
         f.text_outline = r.child("ln").and_then(|l| {
             let c = l.child("solidFill").and_then(dml_color)?;
@@ -883,15 +937,38 @@ fn xfrm(a: &Anchor, tag: &str) -> String {
 
 /// `deg` is written as `rot`, in 60000ths of a degree.
 fn xfrm_rot(a: &Anchor, tag: &str, deg: f32) -> String {
+    xfrm_transform(a, tag, deg, false, false)
+}
+
+fn xfrm_transform(a: &Anchor, tag: &str, deg: f32, flip_h: bool, flip_v: bool) -> String {
     let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
     let rot = (f64::from(deg.rem_euclid(360.0)) * 60000.0).round() as i64;
-    let rot = if rot > 0 { format!(" rot=\"{rot}\"") } else { String::new() };
-    format!("<{tag}{rot}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></{tag}>", e(a.width), e(a.height))
+    let mut attrs = String::new();
+    if rot > 0 {
+        let _ = write!(attrs, " rot=\"{rot}\"");
+    }
+    if flip_h {
+        attrs.push_str(" flipH=\"1\"");
+    }
+    if flip_v {
+        attrs.push_str(" flipV=\"1\"");
+    }
+    format!("<{tag}{attrs}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></{tag}>", e(a.width), e(a.height))
 }
 
 pub fn srgb(c: &Color, theme: &Theme) -> Option<String> {
     let [r, g, b] = c.resolve(theme)?;
     Some(format!("<a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/>"))
+}
+
+/// An `<a:srgbClr>` element with an optional `<a:alpha>` child.
+fn srgb_with_alpha(c: &Color, alpha: Option<f32>, theme: &Theme) -> Option<String> {
+    let [r, g, b] = c.resolve(theme)?;
+    let alpha = alpha.filter(|a| a.is_finite() && *a < 1.0).map(|a| (a.clamp(0.0, 1.0) * 100_000.0).round() as u32);
+    match alpha {
+        Some(v) => Some(format!("<a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"><a:alpha val=\"{v}\"/></a:srgbClr>")),
+        None => Some(format!("<a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/>")),
+    }
 }
 
 /// One drawing object to write.
@@ -1021,6 +1098,11 @@ fn object_el(o: &Obj<'_>, id: usize, theme: &Theme) -> Option<craft_xml::El> {
             if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
                 ext.set_attr("cx", e(img.anchor.width));
                 ext.set_attr("cy", e(img.anchor.height));
+            }
+            if let Some(amt) = img.alpha.filter(|a| a.is_finite() && *a < 1.0).map(|a| (a.clamp(0.0, 1.0) * 100_000.0).round() as u32)
+                && let Some(blip) = anchor.object.child_mut("xdr:blipFill").and_then(|b| b.child_mut("a:blip"))
+            {
+                blip.push(craft_xml::El::new("a:alphaModFix").with_attr("amt", amt));
             }
             Some(anchor.object)
         }
@@ -1213,14 +1295,14 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: usize, theme: &Theme) {
         "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"Shape {}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
         id - 1,
         if tx { " txBox=\"1\"" } else { "" },
-        xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation)
+        xfrm_transform(&sh.anchor, "a:xfrm", sh.rotation, sh.flip_h, sh.flip_v)
     );
-    if let Some(c) = srgb(&sh.fill, theme) {
+    if let Some(c) = srgb_with_alpha(&sh.fill, sh.format.fill_alpha, theme) {
         let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
     } else if sh.format.no_fill {
         s.push_str("<a:noFill/>");
     }
-    let line_c = srgb(&sh.line, theme);
+    let line_c = srgb_with_alpha(&sh.line, sh.format.line_alpha, theme);
     let line_width = sh.format.stroke_width_pt();
     if sh.format.no_line {
         s.push_str("<a:ln><a:noFill/></a:ln>");
@@ -1238,7 +1320,16 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: usize, theme: &Theme) {
             None => {}
         }
         if sh.kind == ShapeKind::Arrow {
-            s.push_str("<a:tailEnd type=\"triangle\"/>");
+            let (head, tail) = match (sh.format.arrow_head, sh.format.arrow_tail) {
+                (false, false) => (false, true),
+                pair => pair,
+            };
+            if head {
+                s.push_str("<a:headEnd type=\"triangle\"/>");
+            }
+            if tail {
+                s.push_str("<a:tailEnd type=\"triangle\"/>");
+            }
         }
         s.push_str("</a:ln>");
     }
@@ -1300,12 +1391,12 @@ fn run_props(f: &ShapeFormat, theme: &Theme) -> (String, String) {
     }
     let mut body = String::new();
     if let Some((c, w)) = &f.text_outline
-        && let Some(c) = srgb(c, theme)
+        && let Some(c) = srgb_with_alpha(c, f.text_alpha, theme)
     {
         let emu = (w.clamp(0.0, 100.0) * 12700.0).round() as u32;
         let _ = write!(body, "<a:ln w=\"{emu}\"><a:solidFill>{c}</a:solidFill></a:ln>");
     }
-    if let Some(c) = f.text_color.as_ref().and_then(|c| srgb(c, theme)) {
+    if let Some(c) = f.text_color.as_ref().and_then(|c| srgb_with_alpha(c, f.text_alpha, theme)) {
         let _ = write!(body, "<a:solidFill>{c}</a:solidFill>");
     }
     if let Some(c) = f.text_shadow.as_ref().and_then(|c| srgb(c, theme)) {

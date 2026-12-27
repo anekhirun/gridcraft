@@ -313,6 +313,7 @@ pub(crate) fn new_picture(wb: &Workbook, sheet: usize, at: CellRef, image: &grid
         mime: image.picture.mime.clone(),
         alt: format!("Python result of {}", at.a1()),
         python_source: Some(reference(name, at)),
+        alpha: None,
         rendered: None,
     })
 }

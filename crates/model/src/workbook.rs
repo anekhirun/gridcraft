@@ -1402,6 +1402,7 @@ mod tests {
             mime: String::new(),
             alt: String::new(),
             python_source: None,
+            alpha: None,
             rendered: None,
         };
         assert_eq!(wb.next_object_id(), 1);
@@ -1457,6 +1458,7 @@ mod tests {
             mime: String::new(),
             alt: String::new(),
             python_source: None,
+            alpha: None,
             rendered: None,
         };
         if let Some(sh) = wb.sheet_mut(0) {

@@ -166,6 +166,8 @@ fn objects_outside_a_group_stay_outside_it_and_a_deleted_member_is_left_out() {
             text: String::new(),
             format: Default::default(),
             rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
             math: Default::default(),
         });
     }
@@ -198,6 +200,8 @@ fn ink_in_a_group_stays_ink() {
         text: text.into(),
         format: Default::default(),
         rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
         math: Default::default(),
     };
     sheet.shapes.push(shape(1, ShapeKind::Ink, anchor, "-10.0,5.0;50.0,40.0;90.0,10.0"));
@@ -242,6 +246,8 @@ fn rect(id: u32, anchor: Anchor) -> Shape {
         text: String::new(),
         format: Default::default(),
         rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
         math: Default::default(),
     }
 }
@@ -280,6 +286,8 @@ fn ink_in_a_group_another_application_resized_stays_ink_and_grows() {
         text: "-10.0,5.0;50.0,40.0;90.0,10.0".into(),
         format: Default::default(),
         rotation: 0.0,
+        flip_h: false,
+        flip_v: false,
         math: Default::default(),
     });
     sheet.shapes.push(rect(2, Anchor { dx: 300.0, ..anchor }));

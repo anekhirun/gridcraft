@@ -1151,6 +1151,7 @@ mod tests {
                 mime: String::new(),
                 alt: String::new(),
                 python_source: None,
+                alpha: None,
                 rendered: None,
             }),
             ObjKind::Shape | ObjKind::Equation => s.shapes.push(Shape {
@@ -1161,6 +1162,8 @@ mod tests {
                 line: Color::default(),
                 text: String::new(),
                 rotation: 0.0,
+                flip_h: false,
+                flip_v: false,
                 format: ShapeFormat::default(),
                 math: EquationCache::default(),
             }),

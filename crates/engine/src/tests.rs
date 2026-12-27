@@ -6187,6 +6187,7 @@ fn add_image(s: &mut Session, cell: &str, mode: gridcraft_model::AnchorMode) -> 
         mime: "image/png".into(),
         alt: String::new(),
         python_source: None,
+        alpha: None,
         rendered: None,
     });
     id
