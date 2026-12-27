@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A font file is skipped by the scan past this size: a catalog only needs each face's name, and a
 /// damaged or enormous file must not turn startup into a long read.
@@ -80,7 +81,11 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
             let root = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
             dirs.push(root.join("Fonts"));
             if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-                dirs.push(PathBuf::from(l).join("Microsoft\\Windows\\Fonts"));
+                let local = PathBuf::from(l);
+                dirs.push(local.join("Microsoft\\Windows\\Fonts"));
+                // Microsoft 365 cloud fonts (Aptos, Aptos Narrow, extra Thai faces) cached by
+                // Office: read-only, and only when present. A missing folder contributes nothing.
+                dirs.push(local.join("Microsoft\\FontCache\\4\\CloudFonts"));
             }
         } else {
             dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts", "/usr/share/fonts/TTF"].map(Into::into));
@@ -216,19 +221,34 @@ fn catalog_now() -> Option<&'static [Face]> {
     CATALOG.get().map(Vec::as_slice)
 }
 
+/// Whether `start_scan` has been called in this process.
+static SCAN_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Whether the background scan is running between its spawn and completion.
+static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// Start cataloging the installed fonts on a background thread, so the first frame doesn't wait for
 /// it. A no-op on wasm and after the scan has started.
 pub fn start_scan() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
+    SCAN_STARTED.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
         if CATALOG.get().is_none() {
+            SCAN_RUNNING.store(true, Ordering::Release);
             // A failed spawn leaves the scan to the first blocking lookup.
-            let _ = std::thread::Builder::new().name("font-scan".into()).spawn(|| {
+            let spawned = std::thread::Builder::new().name("font-scan".into()).spawn(|| {
                 catalog();
+                SCAN_RUNNING.store(false, Ordering::Release);
             });
+            if spawned.is_err() {
+                SCAN_RUNNING.store(false, Ordering::Release);
+            }
         }
     });
+}
+
+/// Whether the background font scan is running (never true on wasm or before [`start_scan`]).
+pub fn scan_in_progress() -> bool {
+    SCAN_RUNNING.load(Ordering::Acquire)
 }
 
 /// Whether the background scan has finished.
@@ -242,11 +262,51 @@ pub fn faces_of(family: &str) -> Vec<Face> {
     catalog_now().map(|cat| faces_named(cat, family)).unwrap_or_default()
 }
 
-/// The faces in `cat` that go by `wanted`. When two families claim one name the winner is fixed,
-/// not left to the scan's directory order: a family whose own (English) name it is wins, else the
-/// family of the first claiming face by path and index. Only the faces that carry the name are
-/// kept, so a legacy name (`"Arial Black"`, name ID 1) picks its own face out of its family.
-fn faces_named(cat: &[Face], wanted: &str) -> Vec<Face> {
+/// Metric-compatible Thai office/royal font families. A workbook naming one face renders with
+/// its installed twin, which has the same advance widths (so columns stay the intended width).
+const THAI_FONT_ALIASES: &[&[&str]] = &[
+    &["TH Sarabun New", "TH SarabunPSK", "THSarabunNew", "THSarabun", "Sarabun"],
+    &["Browallia New", "BrowalliaUPC"],
+    &["Cordia New", "CordiaUPC"],
+    &["Angsana New", "AngsanaUPC"],
+    &["Dillenia New", "DilleniaUPC"],
+    &["Eucrosia New", "EucrosiaUPC"],
+    &["Freesia New", "FreesiaUPC"],
+    &["Iris New", "IrisUPC"],
+    &["Jasmine New", "JasmineUPC"],
+    &["Kodchiang New", "KodchiangUPC"],
+    &["Lily New", "LilyUPC"],
+];
+
+/// Microsoft 365 cloud fonts fall back to a clean installed sans-serif when their read-only
+/// Office cache is absent (`Aptos Narrow` is condensed, so it gets the condensed standard face).
+const OFFICE_FONT_FALLBACKS: &[&[&str]] = &[&["Aptos Narrow", "Arial Narrow"], &["Aptos", "Arial"]];
+
+/// Case- and whitespace-insensitive key for font family alias matching (`"TH Sarabun New"`,
+/// `"th sarabunnew"` and `"THSarabun  New"` all fold to one key).
+fn normalized_font_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
+/// The alias group `wanted` belongs to, if any. Group order is the lookup preference order.
+fn alias_group(wanted: &str) -> Option<&'static [&'static str]> {
+    let key = normalized_font_name(wanted);
+    if key.is_empty() {
+        return None;
+    }
+    THAI_FONT_ALIASES.iter().chain(OFFICE_FONT_FALLBACKS).find(|group| group.iter().any(|name| normalized_font_name(name) == key)).copied()
+}
+
+fn sort_faces(v: &mut [Face]) {
+    v.sort_by(|a, b| a.weight.total_cmp(&b.weight).then(a.italic.cmp(&b.italic)).then(a.index.cmp(&b.index)));
+}
+
+/// The faces in `cat` that go by `wanted` exactly (case-insensitive). When two families claim
+/// one name the winner is fixed, not left to the scan's directory order: a family whose own
+/// (English) name it is wins, else the family of the first claiming face by path and index. Only
+/// the faces that carry the name are kept, so a legacy name (`"Arial Black"`, name ID 1) picks
+/// its own face out of its family.
+fn faces_named_direct(cat: &[Face], wanted: &str) -> Vec<Face> {
     let mut v: Vec<Face> = if cat.iter().any(|f| f.family.eq_ignore_ascii_case(wanted)) {
         cat.iter().filter(|f| f.family.eq_ignore_ascii_case(wanted)).cloned().collect()
     } else {
@@ -256,8 +316,55 @@ fn faces_named(cat: &[Face], wanted: &str) -> Vec<Face> {
             None => Vec::new(),
         }
     };
-    v.sort_by(|a, b| a.weight.total_cmp(&b.weight).then(a.italic.cmp(&b.italic)).then(a.index.cmp(&b.index)));
+    sort_faces(&mut v);
     v
+}
+
+/// [`faces_named_direct`] ignoring case and whitespace differences in family names.
+fn faces_named_normalized(cat: &[Face], wanted: &str) -> Vec<Face> {
+    let key = normalized_font_name(wanted);
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let matches = |s: &str| normalized_font_name(s) == key;
+    let mut v: Vec<Face> = if cat.iter().any(|f| matches(&f.family)) {
+        cat.iter().filter(|f| matches(&f.family)).cloned().collect()
+    } else {
+        let owner = cat.iter().filter(|f| f.names.iter().any(|name| matches(name))).min_by(|a, b| a.path.cmp(&b.path).then(a.index.cmp(&b.index)));
+        match owner {
+            Some(o) => {
+                let family = normalized_font_name(&o.family);
+                cat.iter().filter(|f| normalized_font_name(&f.family) == family && f.names.iter().any(|name| matches(name))).cloned().collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    sort_faces(&mut v);
+    v
+}
+
+/// The faces in `cat` that go by `wanted` directly, else the faces of an installed metric-
+/// compatible twin (Thai office fonts and Office cloud-font fallbacks), case- and whitespace-
+/// insensitive. Regular weight comes first so roles pick it for plain text.
+fn faces_named(cat: &[Face], wanted: &str) -> Vec<Face> {
+    let direct = faces_named_direct(cat, wanted);
+    if !direct.is_empty() {
+        return direct;
+    }
+    // Same name with only case/spacing differences (`Browallia UPC` vs `BrowalliaUPC`) wins over
+    // the other twins in its group.
+    let normalized = faces_named_normalized(cat, wanted);
+    if !normalized.is_empty() {
+        return normalized;
+    }
+    let Some(group) = alias_group(wanted) else { return Vec::new() };
+    for candidate in group {
+        let found = faces_named_normalized(cat, candidate);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
 }
 
 /// The subset of `names` that is installed, sorted and deduped. These are the families whose files
@@ -275,12 +382,27 @@ fn installed_in(cat: &[Face], names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for wanted in names {
-        if seen.insert(wanted.as_str()) && cat.iter().any(|f| f.answers_to(wanted)) {
+        if seen.insert(wanted.as_str()) && is_installed(cat, wanted) {
             out.push(wanted.clone());
         }
     }
     out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
     out
+}
+
+/// Whether `wanted` (or an installed metric-compatible twin in its alias group) is in `cat`.
+fn is_installed(cat: &[Face], wanted: &str) -> bool {
+    if cat.iter().any(|f| f.answers_to(wanted)) {
+        return true;
+    }
+    // Same spelling up to case and spacing, as [`faces_named`] resolves it.
+    let key = normalized_font_name(wanted);
+    if !key.is_empty() && cat.iter().any(|f| f.names.iter().any(|name| normalized_font_name(name) == key)) {
+        return true;
+    }
+    let Some(group) = alias_group(wanted) else { return false };
+    let candidates: Vec<String> = group.iter().map(|name| normalized_font_name(name)).collect();
+    cat.iter().any(|f| f.names.iter().any(|name| candidates.contains(&normalized_font_name(name))))
 }
 
 /// The font list a combo box shows: the standard [`crate::ribbon::FONTS`] names first (what Excel
@@ -713,5 +835,150 @@ mod tests {
         let Ok(data) = std::fs::read(root.join("Fonts").join("malgun.ttf")) else { return };
         let faces = file_faces(&data);
         assert!(faces.iter().any(|(_, family, names, _)| family == "Malgun Gothic" && names.iter().any(|n| n == "맑은 고딕")), "{faces:?}");
+    }
+
+    #[test]
+    fn thai_office_font_twins_alias_in_every_direction_and_spelling() {
+        // Every twin in a group resolves to the installed one, whatever the workbook called it:
+        // case and spacing differences fold together (TH Sarabun New / th sarabunpsk / …).
+        for group in THAI_FONT_ALIASES {
+            for &installed in *group {
+                let cat = [face(installed, &[installed], "twin.ttf", 400.0)];
+                for &wanted in *group {
+                    let found = faces_named(&cat, wanted);
+                    assert_eq!(found.len(), 1, "{wanted:?} should use installed {installed:?}");
+                    assert_eq!(found[0].family, installed);
+                    let spelled = format!("  {}  ", wanted.to_lowercase().replace(' ', "  "));
+                    assert_eq!(faces_named(&cat, &spelled).len(), 1, "{spelled:?} should use installed {installed:?}");
+                    let expected = vec![spelled.clone()];
+                    assert_eq!(installed_in(&cat, std::slice::from_ref(&spelled)), expected, "installed honors {installed:?} as its twin");
+                }
+            }
+        }
+        let cat = [face("Browallia New", &["Browallia New"], "browalia.ttc", 400.0)];
+        assert!(faces_named(&cat, "Browallia Old").is_empty());
+        assert!(installed_in(&cat, &["Browallia Old".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_directly_installed_font_beats_its_alias_twin() {
+        let cat = [
+            face("TH SarabunPSK", &["TH SarabunPSK"], "THSarabun.ttf", 400.0),
+            face("TH Sarabun New", &["TH Sarabun New"], "THSarabunNew.ttf", 400.0),
+        ];
+        assert_eq!(faces_named(&cat, "TH Sarabun New")[0].family, "TH Sarabun New");
+        assert_eq!(faces_named(&cat, "TH SarabunPSK")[0].family, "TH SarabunPSK");
+        assert_eq!(faces_named(&cat, "thsarabunnew")[0].family, "TH Sarabun New");
+    }
+
+    #[test]
+    fn office_cloud_fonts_fall_back_to_clean_sans_serif() {
+        let arial_narrow = [face("Arial Narrow", &["Arial Narrow"], "arialn.ttf", 400.0)];
+        assert_eq!(faces_named(&arial_narrow, "Aptos Narrow")[0].family, "Arial Narrow");
+        let arial = [face("Arial", &["Arial"], "arial.ttf", 400.0)];
+        assert_eq!(faces_named(&arial, "Aptos")[0].family, "Arial");
+        // When the Microsoft 365 CloudFont cache is present, the exact face wins over the fallback.
+        let exact = [face("Aptos Narrow", &["Aptos Narrow"], "cloud.ttf", 400.0), face("Arial Narrow", &["Arial Narrow"], "arialn.ttf", 400.0)];
+        assert_eq!(faces_named(&exact, "Aptos Narrow")[0].family, "Aptos Narrow");
+        assert!(faces_named(&[], "Aptos Narrow").is_empty(), "no installed fallback still resolves to no faces, not a panic");
+    }
+
+    /// A TrueType collection wrapping single-table test fonts (each from [`font_with_names`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn font_collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+        let header_len = 12 + 4 * fonts.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(fonts.len() as u32).to_be_bytes());
+        let mut body: Vec<u8> = Vec::new();
+        let mut cursor = header_len;
+        for font in fonts {
+            assert!(font.len() >= 28, "a single-table sfnt has a 28-byte header and one record");
+            out.extend_from_slice(&(cursor as u32).to_be_bytes());
+            let table_len = font.len() - 28;
+            body.extend_from_slice(&font[..20]);
+            body.extend_from_slice(&((cursor + 28) as u32).to_be_bytes());
+            body.extend_from_slice(&(table_len as u32).to_be_bytes());
+            body.extend_from_slice(&font[28..]);
+            cursor += 28 + table_len;
+            while !cursor.is_multiple_of(4) {
+                body.push(0);
+                cursor += 1;
+            }
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_ttc_catalog_reads_every_face_index_and_picks_styles_by_weight() {
+        // The TTC order deliberately puts Bold before Italic, with eight faces as Windows' TTC has:
+        // four Browallia New, then four BrowalliaUPC.
+        type Records = &'static [(u16, u16, &'static str)];
+        let new: [Records; 4] = [
+            &[(EN, 1, "Browallia New"), (EN, 2, "Regular")],
+            &[(EN, 1, "Browallia New"), (EN, 2, "Bold")],
+            &[(EN, 1, "Browallia New"), (EN, 2, "Bold Italic")],
+            &[(EN, 1, "Browallia New"), (EN, 2, "Italic")],
+        ];
+        let upc: [Records; 4] = [
+            &[(EN, 1, "BrowalliaUPC"), (EN, 2, "Regular")],
+            &[(EN, 1, "BrowalliaUPC"), (EN, 2, "Bold")],
+            &[(EN, 1, "BrowalliaUPC"), (EN, 2, "Bold Italic")],
+            &[(EN, 1, "BrowalliaUPC"), (EN, 2, "Italic")],
+        ];
+        let fonts: Vec<Vec<u8>> = new.iter().chain(upc.iter()).map(|records| font_with_names(records)).collect();
+        let ttc = font_collection(&fonts);
+        let parsed = file_faces(&ttc);
+        assert_eq!(parsed.len(), 8, "every face index of the collection is read: {parsed:?}");
+        let faces: Vec<Face> = parsed
+            .into_iter()
+            .map(|(index, family, names, style)| Face {
+                family,
+                names,
+                path: PathBuf::from("browalia.ttc"),
+                index,
+                weight: style_weight(&style),
+                italic: style_italic(&style),
+            })
+            .collect();
+        let new = faces_named(&faces, "Browallia New");
+        assert_eq!(new.iter().map(|f| f.index).collect::<Vec<_>>(), [0, 3, 1, 2], "weight then slant order");
+        assert_eq!(pick_face(&new, false, false).map(|f| f.index), Some(0));
+        assert_eq!(pick_face(&new, true, false).map(|f| f.index), Some(1));
+        assert_eq!(pick_face(&new, false, true).map(|f| f.index), Some(3));
+        assert_eq!(pick_face(&new, true, true).map(|f| f.index), Some(2));
+        let upc = faces_named(&faces, "browallia upc");
+        assert_eq!(upc.iter().map(|f| f.index).collect::<Vec<_>>(), [4, 7, 5, 6], "alias family resolves too");
+    }
+
+    #[cfg(windows)]
+    fn windows_fonts_dir() -> PathBuf {
+        let root = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        root.join("Fonts")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scans_browallia_ttc_and_picks_regular_not_bold() {
+        let dir = windows_fonts_dir();
+        if !dir.join("browalia.ttc").is_file() {
+            return;
+        }
+        let faces = scan_dirs(std::slice::from_ref(&dir));
+        let mut new_faces: Vec<Face> = faces.into_iter().filter(|f| f.family == "Browallia New").collect();
+        sort_faces(&mut new_faces);
+        assert_eq!(new_faces.len(), 4, "Regular, Bold, Italic and Bold Italic: {new_faces:?}");
+        let regular = pick_face(&new_faces, false, false).expect("regular face");
+        let bold = pick_face(&new_faces, true, false).expect("bold face");
+        let italic = pick_face(&new_faces, false, true).expect("italic face");
+        let bold_italic = pick_face(&new_faces, true, true).expect("bold italic face");
+        assert_eq!((regular.index, regular.weight, regular.italic), (0, 400.0, false));
+        assert_eq!((bold.index, bold.weight, bold.italic), (1, 700.0, false));
+        assert_eq!((italic.index, italic.weight, italic.italic), (3, 400.0, true));
+        assert_eq!((bold_italic.index, bold_italic.weight, bold_italic.italic), (2, 700.0, true));
     }
 }

@@ -139,7 +139,9 @@ impl SheetApp {
         Self::setup_context_for_language(ctx, dark, i18n::Language::En);
     }
 
-    /// Sets up fonts and visuals for a specific persisted interface language.
+    /// Sets up fonts and visuals for a specific persisted interface language. Native apps start
+    /// the background system-font scan from their real entry point (`fonts::start_scan`), so
+    /// deterministic UI tests never probe the host font folders.
     pub fn setup_context_for_language(ctx: &egui::Context, dark: bool, language: i18n::Language) {
         craft_ui::fonts::load(ctx, theme::font_definitions_for_language(language));
         theme::apply(ctx, dark);

@@ -672,6 +672,10 @@ fn main() -> eframe::Result<()> {
             None => logger.no_file(),
         }
     }
+    // Catalog the machine's installed fonts in the background from startup, so an open workbook
+    // binds its real faces as soon as the scan finishes (~0.3 s) instead of keeping fallbacks.
+    // Deterministic UI tests use their own entry points and pinned font set, never this startup.
+    gridcraft_ui_egui::fonts::start_scan();
     let mut app = SheetApp::new(Session::new(), services());
     app.background_open = true;
     app.watch_desktop_theme();

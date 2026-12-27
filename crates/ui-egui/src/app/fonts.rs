@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::{SheetApp, theme};
 use crate::fonts;
 
@@ -5,7 +7,7 @@ impl SheetApp {
     /// Test-harness setup: mark a deterministic font set (see
     /// [`theme::pinned_font_definitions`]) as already installed, so the first `logic` pass neither
     /// starts the host font scan nor replaces the harness's pinned set. Production uses
-    /// [`Self::setup_context`] instead.
+    /// [`Self::setup_context_for_language`] instead.
     #[doc(hidden)]
     pub fn use_prepared_fonts(&mut self) {
         self.prepared_fonts = true;
@@ -65,10 +67,25 @@ impl SheetApp {
         } else if self.fonts_rebind {
             // A font-set change made last frame is active now.
             self.fonts_rebind = false;
-            self.chart_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            self.invalidate_font_caches(ctx);
         } else if !defer_font_change && !self.prepared_fonts && fonts::scan_done() {
             self.rebind_workbook_fonts(ctx);
         }
+        // Keep polling while the background scan runs, or while its result is waiting to bind
+        // the workbook's fonts (or activate the new role set), so real faces never wait for input.
+        let rebind_pending = fonts::scan_done() && self.fonts_seen != self.fonts_key();
+        if !self.prepared_fonts && (fonts::scan_in_progress() || self.fonts_rebind || rebind_pending) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Drops layout work measured with the previous font set and asks for a fresh paint, so cells
+    /// rebind to the real installed faces immediately (charts, sparklines and cached galleys).
+    fn invalidate_font_caches(&mut self, ctx: &egui::Context) {
+        self.chart_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        *self.spark_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        // A new font set makes egui discard its galley/glyph caches and repaint on the next pass.
+        ctx.request_repaint();
     }
 
     /// Applies the pending font set. New fonts apply from the next frame on: paint nothing until
@@ -76,8 +93,8 @@ impl SheetApp {
     fn start_font_setup(&mut self, ctx: &egui::Context) {
         if self.fonts_set {
             self.fonts_ready = true;
-            // The new set is active now: chart text was measured with the old one.
-            self.chart_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            // The new set is active now: layout text was measured with the old one.
+            self.invalidate_font_caches(ctx);
             return;
         }
         if self.prepared_fonts {
@@ -110,6 +127,7 @@ impl SheetApp {
         craft_ui::fonts::load(ctx, theme::font_definitions_with(self.ui.language, &used));
         self.fonts_bound = used;
         self.fonts_rebind = true;
+        self.invalidate_font_caches(ctx);
         ctx.request_repaint();
     }
 }
